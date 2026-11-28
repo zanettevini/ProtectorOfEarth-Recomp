@@ -14,6 +14,9 @@ WHAT IT MEASURES
         "emulated"      PS2Recomp imitates the hardware (generic, in C++)
         "interpreted"   runs on an interpreter (temporary debt: see
                         docs/KNOWN_ISSUES.md T1/T2)
+        "translated"    translated to C++ at build time, but still run on
+                        the interpreter's state and helpers (decision D14:
+                        counts once it no longer needs them)
         "stub"          only pretends to answer
         "to measure"    not known yet how the boot handles it
 
@@ -47,7 +50,7 @@ MILESTONES = [
     ("Full build", "done",
      "the generated C++ + runtime compile and link on Linux (findings/14) and Windows, MSVC Release (findings/19 s.1)"),
     ("Per-instruction tests", "in progress",
-     "38 end-to-end tests; translator bugs found and fixed: 4 (findings/14), then VF0 writes, 5 MMI permutes and the VU0 macro memory ops (findings/18 s.11-12)"),
+     "109 instruction cases (104 pass, 5 disabled for documented differences) plus PS2Recomp's 454; translator bugs found and fixed: 4 (findings/14), then VF0 writes, 5 MMI permutes, the VU0 macro memory ops (findings/18 s.11-12), 128-bit HI/LO, FPU compares, VU0 DIV/SQRT/RSQRT (findings/14 s.8)"),
     ("Boot", "done",
      "loads the 8 IOP modules and its data, runs past 3,000 frames once the runtime's own data left the game's heap (findings/15 s.15)"),
     ("First frame", "done",
@@ -55,7 +58,7 @@ MILESTONES = [
     ("Main menu", "done",
      "memory card found (libmc bound), save created, title screen and main menu (findings/18)"),
     ("Playable level", "in progress",
-     "the first level is playable from the keyboard: walking, combat, the Omnitrix (Heatblast), the first enemies (findings/18-20); about 4.4 fps there (findings/20 s.5, s.8): the VU1 interpreter and the software GS renderer are the limit"),
+     "the first two levels played to the end on Windows (findings/20 s.43); the first level runs at the game's own 30 fps, with dips to 20-26 in the heaviest fights, where the VU1 work is the limit (findings/20 s.44)"),
 ]
 
 # -----------------------------------------------------------------------------
@@ -74,12 +77,12 @@ PIECES = [
       ("CDARB: ALASD's audio streams", "interpreted"),
       ("ALASD (audio driver, engine's own)", "interpreted")]),
     ("VU microprograms",
-     "C++ translated at build time from the .DVP.ovlytab table (findings/11)",
-     [("program A", "interpreted"), ("program B", "interpreted"),
-      ("program C", "interpreted"), ("program D (VU1)", "interpreted"),
-      ("program E", "interpreted"), ("program F (VU1, the first level's 3D, findings/20)", "interpreted"),
-      ("program G", "interpreted"), ("program H (VU1)", "interpreted"),
-      ("program I (VU1)", "interpreted")]),
+     "C++ translated at build time from the .DVP.ovlytab table (findings/11); all of them already run translated, on the interpreter's state (findings/21)",
+     [("program A", "translated"), ("program B", "translated"),
+      ("program C", "translated"), ("program D (VU1)", "translated"),
+      ("program E", "translated"), ("program F (VU1, the first level's 3D, findings/20)", "translated"),
+      ("program G", "translated"), ("program H (VU1)", "translated"),
+      ("program I (VU1)", "translated")]),
     ("Graphics (GS)",
      "the port's Vulkan renderer",
      [("video output (mode, framebuffer on screen)", "emulated"),

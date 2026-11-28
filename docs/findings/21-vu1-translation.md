@@ -949,3 +949,34 @@ the timing model and is left for a decision of its own.
   (here the largest block, `b39E8_434`, with 8.6% plus its inlined
   helpers) rather than at the total.
 
+
+## 29. Fights: the VU1 worker is the limit again; fight workloads for the replay
+
+- Windows, `run-gs10.bat` after findings/20 s.44 (the GS changes): the
+  VIF1 worker now waits for the GS queue in under 2% of its samples
+  (25% before), but in the fights it is busy 86-89% of the time and the
+  EE still waits for it once a frame (10-13 ms). Its samples in the two
+  busiest windows: translated VU1 code 43% (blocks `b0A68`, `b14F8`,
+  `b0E98`, `b0508` and their upper/lower functions), interpreter helpers
+  11% (`materializeFlags`, `normalizeOperand`, `applyFmacSlow`,
+  `commitReadyPipelines`, `queueClip`), XGKICK/GIF about 5%,
+  `processVIF1Data` 3%.
+- The 40 workloads of `user/vu1_captures` (start of the first level) run
+  none of the fight blocks but `b39E8` and `b3650`. New captures from a
+  fight on Linux (Ben as Four Arms next to a Vilgax drone):
+  `user/vu1_captures_fight`, 120 workloads, one VU1 resume in 23 (a copy
+  of `capture_vu1.gdb` with a counter), 294,593 VU cycles. Interpreted and
+  translated give the same checksums; `b14F8`, `b0E98`, `b39E8`, `b3650`
+  and `b2DC8` run.
+- Under callgrind with `--toggle-collect='VU1Interpreter::run(*'`: 59.8 M
+  instructions, of which the resolver about 16 M (a replay cost, s.28);
+  the rest, about 150 instructions per VU cycle, is spread over the block
+  functions, the pair step inlined into them, XGKICK/GIF and the FMAC
+  helpers, with no part above 3%. As s.12 found, no single queue or
+  helper dominates: what is left is the per-cycle model itself (hazard
+  check, write bookkeeping, commit, flag entries) run for every pair.
+- So the next VU step is s.11's step 4 for the blocks as a whole: code
+  for a block that does not walk the general per-pair model, with the
+  stalls and the order in which results land worked out at translation
+  time when the block starts with nothing pending, the general path kept
+  for the other entries, and the fight workloads' checksums as the test.
