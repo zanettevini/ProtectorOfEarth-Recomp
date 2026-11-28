@@ -21,5 +21,12 @@ namespace ben10::gs_async
     // skip the wake-up call, which on Windows was about 5% of the VIF1
     // worker's time in a fight (findings/20 s.42). It changes no result:
     // only when the dispatcher looks at the queue.
-    std::unique_ptr<GSRasterBackend> makeAsyncBackend(uint32_t bandCount, uint32_t idleSpinMicros = 0);
+    // bandSpinMicros: how long a band thread keeps polling for the next
+    // segment after finishing one, and the dispatcher for the bands to
+    // finish, before they sleep (0 = sleep at once). Segments come thousands
+    // of times a second in a fight; while the threads poll, a segment is
+    // handed over without a system call (findings/20 s.44). It changes no
+    // result either.
+    std::unique_ptr<GSRasterBackend> makeAsyncBackend(uint32_t bandCount, uint32_t idleSpinMicros = 0,
+                                                      uint32_t bandSpinMicros = 0);
 }

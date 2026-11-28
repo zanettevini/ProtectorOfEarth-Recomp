@@ -59,7 +59,13 @@ namespace ben10::gs_async
         uint32_t idleSpinMicros = (hw >= 8u && bands > 1u) ? 100u : 0u;
         if (const char *spin = std::getenv("BEN10_GS_IDLE_SPIN_US"); spin && *spin)
             idleSpinMicros = static_cast<uint32_t>(std::clamp(std::atoi(spin), 0, 10000));
-        std::unique_ptr<GSRasterBackend> backend = makeAsyncBackend(bands, idleSpinMicros);
+        // The bands poll for their next segment (and the dispatcher for the
+        // bands) for 30 us before sleeping, under the same condition;
+        // BEN10_GS_BAND_SPIN_US=N sets it (0 = off). findings/20 s.44.
+        uint32_t bandSpinMicros = (hw >= 8u && bands > 1u) ? 30u : 0u;
+        if (const char *spin = std::getenv("BEN10_GS_BAND_SPIN_US"); spin && *spin)
+            bandSpinMicros = static_cast<uint32_t>(std::clamp(std::atoi(spin), 0, 10000));
+        std::unique_ptr<GSRasterBackend> backend = makeAsyncBackend(bands, idleSpinMicros, bandSpinMicros);
         if (const char *record = std::getenv("BEN10_GS_RECORD"); record && *record)
         {
             backend = std::make_unique<gs_record::RecordingBackend>(
@@ -69,8 +75,8 @@ namespace ben10::gs_async
         }
         runtime.gs().setRasterBackend(std::move(backend));
         std::fprintf(stderr, "[gs] rasteriser off the game thread, %u row band(s) (BEN10_GS_THREADS; BEN10_GS_SYNC=1 turns it off), "
-                             "idle poll %u us (BEN10_GS_IDLE_SPIN_US)\n",
-                     bands, idleSpinMicros);
+                             "idle poll %u us (BEN10_GS_IDLE_SPIN_US), band poll %u us (BEN10_GS_BAND_SPIN_US)\n",
+                     bands, idleSpinMicros, bandSpinMicros);
     }
 }
 

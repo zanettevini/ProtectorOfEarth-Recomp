@@ -1,0 +1,133 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] GS CPU backend: no per-primitive setup in a row band the primitive misses; 4-bit palettes looked up once
+
+What it is for:
+  With SetRowBand(i, n) each of n threads draws every primitive, keeping
+  only its own 16-row strips. DrawTriangle and DrawSprite built their
+  pixel and sampler setup, and refilled the palette cache when the CLUT
+  key had changed, before looking at the primitive's rows, so a band did
+  that work for primitives that have no row in it. In a fight (about
+  360,000 draws a second on Windows) most primitives touch one or two of
+  ten bands. And a palette refill looked up all 256 entries for a 4-bit
+  texture too, though a 4-bit index reads only 16 of them.
+
+The changes:
+  - GSCpuBackend::bandHasRowIn(y0, y1): whether any row of y0..y1 is in
+    this band's strips (always true without bands).
+  - DrawTriangle: after the bounding box is clamped to the scissor, a
+    primitive with no row in the band returns before MakePixelSetup,
+    MakeSamplerSetup and BeginSampling. DrawSprite: the same after its
+    rows are clamped. The pixel loops already skipped those rows, so the
+    band writes the same pixels.
+  - BeginSampling: for a 4-bit texture the 16 entries are looked up and
+    copied over the rest of the table (LookupCLUT reads index & 15), so
+    the table holds the same 256 values.
+
+How it was checked:
+  Linux, tools/gs_replay (findings/20 s.44): the level recording and six
+  random recordings give the same GS memory hashes as before with --sync
+  and with 2, 3, 6, 10 and 16 row bands, each run two or three times.
+  ps2xTest 454/454.
+
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+@@ -55,6 +55,23 @@
+         return m_rowBandCount <= 1u ||
+                ((static_cast<uint32_t>(y) >> kRowBandShift) % m_rowBandCount) == m_rowBandIndex;
+     }
++    // Whether any row y0..y1 (0 <= y0 <= y1) belongs to this band: rows go
++    // to bands in strips of 1 << kRowBandShift, one strip per band in turn.
++    // A primitive with no row here is left out before its per-primitive
++    // setup, which every band otherwise repeated (findings/20 s.44).
++    bool bandHasRowIn(int y0, int y1) const noexcept
++    {
++        if (m_rowBandCount <= 1u || y0 < 0 || y1 < y0)
++            return true; // the per-row checks decide, as before
++        const uint32_t s0 = static_cast<uint32_t>(y0) >> kRowBandShift;
++        const uint32_t s1 = static_cast<uint32_t>(y1) >> kRowBandShift;
++        if (s1 - s0 + 1u >= m_rowBandCount)
++            return true;
++        for (uint32_t s = s0; s <= s1; ++s)
++            if (s % m_rowBandCount == m_rowBandIndex)
++                return true;
++        return false;
++    }
+     uint32_t m_rowBandIndex = 0u;
+     uint32_t m_rowBandCount = 1u;
+ 
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -1417,15 +1417,21 @@
+ // fields, so the entries are the values the texels would get looked up one
+ // by one, and sampling needs no per-texel "already looked up?" check. Keys
+ // change rarely (about 550 times in the first 60,000 records of the level
+-// recording, findings/20 s.36), so filling all 256 costs little.
++// recording, findings/20 s.36), so filling all 256 costs little (a 4-bit
++// texture looks up 16 and repeats them, findings/20 s.44).
+ void GSCpuBackend::BeginSampling(const GSDrawState &state, const SamplerSetup &setup)
+ {
+     if (setup.indexed && setup.paletteKey != m_paletteKey)
+     {
+         m_paletteKey = setup.paletteKey;
+         const auto &tex = state.context.tex0;
+-        for (uint32_t index = 0; index < 256u; ++index)
++        // LookupCLUT reads a 4-bit index as index & 15, so the 16 entries
++        // repeat across the table: looked up once, copied 15 times.
++        const uint32_t looked = isFourBitIndexedPsm(tex.psm) ? 16u : 256u;
++        for (uint32_t index = 0; index < looked; ++index)
+             m_palette[index] = LookupCLUT(state, static_cast<u8>(index), tex.cpsm, tex.csm, tex.csa, tex.psm);
++        for (uint32_t index = looked; index < 256u; index += looked)
++            std::memcpy(&m_palette[index], &m_palette[0], looked * sizeof(m_palette[0]));
+     }
+ }
+ 
+@@ -1610,10 +1616,6 @@
+ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+ {
+     const GSDrawState &state = batch.state;
+-    const PixelSetup pixelSetup = MakePixelSetup(state);
+-    const SamplerSetup samplerSetup = MakeSamplerSetup(state);
+-    if (state.prim.tme)
+-        BeginSampling(state, samplerSetup);
+     const GSVertex &v0 = batch.vertices[0];
+     const GSVertex &v1 = batch.vertices[1];
+     const auto &ctx = state.context;
+@@ -1652,6 +1654,13 @@
+     const bool insideScissor = ctx.scissor.x0 <= ctx.scissor.x1 && ctx.scissor.y0 <= ctx.scissor.y1;
+     const int drawX1 = clampInt(unclippedX1, ctx.scissor.x0, ctx.scissor.x1);
+     const int drawY1 = clampInt(unclippedY1, ctx.scissor.y0, ctx.scissor.y1);
++    // No row of this band: nothing to draw here, so no setup either.
++    if (!bandHasRowIn(drawY0, drawY1))
++        return;
++    const PixelSetup pixelSetup = MakePixelSetup(state);
++    const SamplerSetup samplerSetup = MakeSamplerSetup(state);
++    if (state.prim.tme)
++        BeginSampling(state, samplerSetup);
+ 
+     const uint64_t alphaReg = ctx.alpha;
+     const uint8_t alphaMode = static_cast<uint8_t>(alphaReg & 0xFFu);
+@@ -1768,10 +1777,6 @@
+ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+ {
+     const GSDrawState &state = batch.state;
+-    const PixelSetup pixelSetup = MakePixelSetup(state);
+-    const SamplerSetup samplerSetup = MakeSamplerSetup(state);
+-    if (state.prim.tme)
+-        BeginSampling(state, samplerSetup);
+     const GSVertex &v0 = batch.vertices[0];
+     const GSVertex &v1 = batch.vertices[1];
+     const GSVertex &v2 = batch.vertices[2];
+@@ -1799,6 +1804,13 @@
+     // As in DrawSprite: the pixel loops stay inside these bounds and skip
+     // rows of other bands.
+     const bool insideScissor = ctx.scissor.x0 <= ctx.scissor.x1 && ctx.scissor.y0 <= ctx.scissor.y1;
++    // No row of this band: nothing to draw here, so no setup either.
++    if (!bandHasRowIn(minY, maxY))
++        return;
++    const PixelSetup pixelSetup = MakePixelSetup(state);
++    const SamplerSetup samplerSetup = MakeSamplerSetup(state);
++    if (state.prim.tme)
++        BeginSampling(state, samplerSetup);
+ 
+     float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
+     if (std::fabs(denom) < 0.001f)

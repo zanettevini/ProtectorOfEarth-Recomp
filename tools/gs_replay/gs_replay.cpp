@@ -14,6 +14,9 @@
 //     --idle-spin US  with --bands: the dispatcher polls an empty queue for
 //                US microseconds before sleeping (default 0; the game's
 //                default is 100 on 8+ hardware threads, findings/20 s.42)
+//     --band-spin US  with --bands: band threads poll for their next segment,
+//                     and the dispatcher for the bands, for US microseconds
+//                     before sleeping (findings/20 s.44)
 //     --row-band K N
 //                GSCpuBackend on this thread drawing only row band K of N
 //                (what one band thread does), to time one band's share:
@@ -292,12 +295,13 @@ int main(int argc, char **argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s FILE [--sync | --bands N [--idle-spin US]] [--every N] [--reps N] [--row-band K N] [--dump N FILE] [--list A B] [--limit N]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s FILE [--sync | --bands N [--idle-spin US] [--band-spin US]] [--every N] [--reps N] [--row-band K N] [--dump N FILE] [--list A B] [--limit N]\n", argv[0]);
         return 2;
     }
     bool sync = false;
     uint32_t bands = 1;
     uint32_t idleSpin = 0;
+    uint32_t bandSpin = 0;
     int rowBand = -1;
     uint32_t rowBandCount = 1;
     long long every = 20000;
@@ -317,6 +321,8 @@ int main(int argc, char **argv)
             bands = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (arg == "--idle-spin" && i + 1 < argc)
             idleSpin = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (arg == "--band-spin" && i + 1 < argc)
+            bandSpin = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (arg == "--every" && i + 1 < argc)
             every = std::atoll(argv[++i]);
         else if (arg == "--dump" && i + 2 < argc)
@@ -359,7 +365,7 @@ int main(int argc, char **argv)
             backend = std::move(cpu);
         }
         else
-            backend = ben10::gs_async::makeAsyncBackend(bands, idleSpin);
+            backend = ben10::gs_async::makeAsyncBackend(bands, idleSpin, bandSpin);
         const auto start = std::chrono::steady_clock::now();
         records = replay(recording, *backend, vram, every, rep == 0, draws);
         seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

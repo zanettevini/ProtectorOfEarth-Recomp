@@ -1285,3 +1285,71 @@ per second in one-minute averages in the first level.
   folder) runs the same session with `BEN10_GS_THREADS=10` to see whether
   more bands help; then band 0's double duty (dispatcher and one band).
 
+
+## 44. Fights on Windows with 10 bands; a race between bands; cheaper segments (patch 0065)
+
+- The maintainer played the first level with `run-gs10.bat`
+  (`BEN10_GS_THREADS=10`, the build of s.43). Fights: 19-26 game frames
+  per second for whole 10-second windows; outside them 30.
+- What the fights look like (`[gs-async]`, `[vif1-async]`, the thread
+  table and the VIF1 worker's samples, windows 40-56):
+  - 3.1-3.6 million draws per 10 s (about 11,000 per frame), in 25,000-
+    76,000 segments: most segments end because the queue ran empty
+    ("idle"), at 47-124 draws each.
+  - Band 0 drew 6.6-6.9 s of every 10 s and waited 2.1-2.3 s for the
+    other bands; the other band threads used 550-670 ms per second, the
+    dispatcher thread 750-830.
+  - The VIF1 worker spent 25% of its samples waiting in
+    `AsyncBackend::push` for the GS queue limit, and the EE waited for the
+    worker about 300 times per 10 s, 11-13 ms each time (once a frame).
+    The rest of the worker is VU1 work (translated code 33% of its
+    samples, interpreter helpers 8.5%).
+  - So both matter: the GS holds the worker back for a quarter of its
+    time, and the worker's own VU1 work fills most of the rest.
+- Ten bands did not draw ten times faster. One band's share of the level
+  recording (`--row-band K 10`, callgrind) is 0.70-1.01 G instructions of
+  draws against 9.55 G for the whole, so the drawing itself splits well;
+  what does not shrink with more bands is per-primitive work every band
+  repeats and the hand-over of each segment to every band.
+- Patch 0065 (PS2Recomp): DrawTriangle and DrawSprite return before the
+  pixel setup, the sampler setup and the palette refill when the
+  primitive has no row in the band (`bandHasRowIn`); a 4-bit palette
+  looks up 16 entries and copies them over the table instead of looking
+  up 256. In the level recording the setup skip saves about 1% of a
+  band's instructions (few CLUT changes there); a fight with many CLUT
+  loads saves more, since every band refilled the palette for every CLUT
+  load followed by a draw.
+- `src/gs/gs_async_backend.cpp`: a segment is handed over without the
+  band mutex. The band threads poll an atomic generation for 30 us after
+  finishing a segment (with `pause`) and only then sleep on the
+  condition variable; the dispatcher polls an atomic count of bands still
+  drawing the same way; a thread wakes another only when that one is
+  asleep (counted in `m_bandSleepers` / `m_dispatcherWaiting`, seq_cst
+  pairs so that a thread going to sleep is always seen). Default 30 us on
+  8+ hardware threads with more than one band, `BEN10_GS_BAND_SPIN_US=N`
+  (0 = off); `ben10_gs_replay --band-spin US`. With thousands of
+  segments a second in a fight, this takes several system calls per
+  segment off band 0 and starts the other bands sooner.
+- A race found on the way: replaying `synth3.gsr` several times with 3,
+  4, 10 or 16 bands gave different GS memory from run to run (the
+  reference hashes of PROJECT_STATUS had been taken one run each).
+  Bisecting with `--limit` put the first difference at one record, a
+  textured fan whose frame pages had been read as a texture earlier in
+  the same segment. Bands run a segment at their own pace, so a fast band
+  wrote those pages (its rows of the fan) while a slow band was still on
+  the earlier draw that read them. The dispatcher checked reads against
+  earlier writes in the segment (texture and CLUT barriers) but not
+  writes against earlier reads. Fix: a draw whose written pages were read
+  earlier in the segment (by a texture or a CLUT load) ends the segment
+  first (`Barrier::Reread`, "written after read" in the `[gs-async]`
+  line). The level recording has about 500 such barriers per 10 s,
+  against 586 texture barriers. In the game this could have shown as
+  flickering wrong pixels where an effect reads a buffer that is drawn
+  to again soon after.
+- `[gs-async]` also counts CLUT loads now ("N draws and M CLUT loads").
+- Checked (Linux): the level recording and the six random recordings give
+  the reference hashes with `--sync` and with 2, 3, 6, 10 and 16 bands,
+  with and without `--band-spin 30` and `--idle-spin 100`, each two or
+  three times; `synth3.gsr` up to record 17,800 on 16 bands, 12 runs:
+  12 times the reference (before the fix: 11 different hashes in 12
+  runs). ps2xTest 454/454.

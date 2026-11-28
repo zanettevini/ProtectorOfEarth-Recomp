@@ -56,7 +56,11 @@
 //     backends drawing row bands..."). What a band must never do is read
 //     GS memory that another band has not finished writing: a texture or
 //     CLUT read from a page written by a primitive queued since the last
-//     barrier ends the parallel segment first (all bands catch up). Pages
+//     barrier ends the parallel segment first (all bands catch up). The
+//     other way round too: bands run a segment at their own pace, so a
+//     draw that writes pages a texture or CLUT load of the segment read
+//     before it ends the segment first (Barrier::Reread, findings/20
+//     s.44). Pages
 //     are 8 KB; the page sets are over-estimates: whole rows of pages of
 //     each buffer's own page size (frame and Z rows in the scissor), and
 //     for a texture the rows its texture coordinates can reach
@@ -114,6 +118,12 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#define BEN10_GS_CPU_RELAX() _mm_pause()
+#else
+#define BEN10_GS_CPU_RELAX() std::this_thread::yield()
+#endif
 
 namespace ben10::gs_async
 {
@@ -554,13 +564,15 @@ namespace ben10::gs_async
         Idle,     // the queue ran empty
         Layout,   // frame or Z memory used through two layouts (layoutConflict)
         Serial,   // a draw whose own rows share memory (drawsOverItself)
+        Reread,   // a draw writing pages read earlier in the segment (s.44)
     };
 
     class AsyncBackend final : public GSRasterBackend
     {
     public:
-        AsyncBackend(uint32_t bandCount, uint32_t idleSpinMicros)
-            : m_main(std::make_unique<GSCpuBackend>()), m_idleSpin(std::chrono::microseconds(idleSpinMicros))
+        AsyncBackend(uint32_t bandCount, uint32_t idleSpinMicros, uint32_t bandSpinMicros)
+            : m_main(std::make_unique<GSCpuBackend>()), m_idleSpin(std::chrono::microseconds(idleSpinMicros)),
+              m_bandSpin(std::chrono::microseconds(bandSpinMicros))
         {
             m_queue.reserve(kMaxPending + kSegmentLimit);
             bandCount = std::clamp<uint32_t>(bandCount, 1u, 16u);
@@ -588,7 +600,7 @@ namespace ben10::gs_async
             reportIfDue(true); // the last stretch, however short (the dispatcher has stopped)
             {
                 std::lock_guard<std::mutex> lock(m_bandMutex);
-                m_bandStop = true;
+                m_bandStop.store(true);
             }
             m_bandWork.notify_all();
             for (std::thread &thread : m_bandThreads)
@@ -838,20 +850,34 @@ namespace ben10::gs_async
             }
             else
             {
+                // Hand-over without the mutex when no band sleeps (s.44):
+                // the bands poll m_bandGeneration for m_bandSpin after a
+                // segment, and the dispatcher polls m_bandPending, so a
+                // segment costs no system call while draws keep coming. The
+                // two seq_cst pairs (generation / sleepers, pending /
+                // dispatcher waiting) make sure a thread that goes to sleep
+                // is seen by the one that wakes it.
+                m_bandSegment = &segment;
+                m_bandPending.store(static_cast<uint32_t>(m_bands.size() - 1u));
+                m_bandGeneration.fetch_add(1u);
+                if (m_bandSleepers.load() != 0u)
                 {
                     std::lock_guard<std::mutex> lock(m_bandMutex);
-                    m_bandSegment = &segment;
-                    m_bandPending = static_cast<uint32_t>(m_bands.size() - 1u);
-                    ++m_bandGeneration;
+                    m_bandWork.notify_all();
                 }
-                m_bandWork.notify_all();
                 for (Command *command : segment)
                     runOnBand(*m_bands[0], *command);
                 const auto drawn = Clock::now();
                 m_stats.band0 += drawn - start;
-                std::unique_lock<std::mutex> lock(m_bandMutex);
-                m_bandDone.wait(lock, [this]()
-                                { return m_bandPending == 0u; });
+                if (!pollUntil([this]()
+                               { return m_bandPending.load(std::memory_order_acquire) == 0u; }))
+                {
+                    std::unique_lock<std::mutex> lock(m_bandMutex);
+                    m_dispatcherWaiting.store(true);
+                    m_bandDone.wait(lock, [this]()
+                                    { return m_bandPending.load() == 0u; });
+                    m_dispatcherWaiting.store(false);
+                }
                 m_bandSegment = nullptr;
                 m_stats.otherBands += Clock::now() - drawn;
             }
@@ -867,30 +893,54 @@ namespace ben10::gs_async
             m_layoutMemoValid = false;
         }
 
+        // Polls `ready` for m_bandSpin; returns whether it became true.
+        template <typename Ready>
+        bool pollUntil(Ready ready) const
+        {
+            if (ready())
+                return true;
+            if (m_bandSpin.count() <= 0)
+                return false;
+            const auto until = Clock::now() + m_bandSpin;
+            for (;;)
+            {
+                for (int i = 0; i < 64; ++i)
+                {
+                    BEN10_GS_CPU_RELAX();
+                    if (ready())
+                        return true;
+                }
+                if (Clock::now() >= until)
+                    return false;
+            }
+        }
+
         void bandLoop(uint32_t index)
         {
             uint64_t seen = 0;
             for (;;)
             {
-                std::vector<Command *> *segment = nullptr;
+                const auto fresh = [this, &seen]()
+                { return m_bandStop.load(std::memory_order_acquire) || m_bandGeneration.load(std::memory_order_acquire) != seen; };
+                if (!pollUntil(fresh))
                 {
                     std::unique_lock<std::mutex> lock(m_bandMutex);
+                    m_bandSleepers.fetch_add(1u);
                     m_bandWork.wait(lock, [this, seen]()
-                                    { return m_bandStop || m_bandGeneration != seen; });
-                    if (m_bandStop)
-                        return;
-                    seen = m_bandGeneration;
-                    segment = m_bandSegment;
+                                    { return m_bandStop.load() || m_bandGeneration.load() != seen; });
+                    m_bandSleepers.fetch_sub(1u);
                 }
+                if (m_bandStop.load())
+                    return;
+                seen = m_bandGeneration.load(std::memory_order_acquire);
+                std::vector<Command *> *segment = m_bandSegment;
                 for (Command *command : *segment)
                     runOnBand(*m_bands[index], *command);
-                bool last = false;
+                if (m_bandPending.fetch_sub(1u) == 1u && m_dispatcherWaiting.load())
                 {
                     std::lock_guard<std::mutex> lock(m_bandMutex);
-                    last = --m_bandPending == 0u;
-                }
-                if (last)
                     m_bandDone.notify_one();
+                }
             }
         }
 
@@ -952,6 +1002,12 @@ namespace ben10::gs_async
                                 reportDone(1u);
                                 continue;
                             }
+                            // Bands run a segment at their own pace: a band
+                            // still on an earlier draw (or CLUT load) could
+                            // read a page that a faster band is already
+                            // writing for this draw (findings/20 s.44).
+                            if ((sets.written & m_segmentReads).any())
+                                runSegment(segment, Barrier::Reread);
                             if (texture)
                             {
                                 if ((*texture & m_segmentWrites).any())
@@ -967,6 +1023,7 @@ namespace ben10::gs_async
                     }
                     else if (auto *clut = std::get_if<LoadClutCommand>(&command))
                     {
+                        ++m_stats.clutLoads;
                         if (banded)
                         {
                             const PageSet pages = clutPages(clut->tex0, clut->texclut);
@@ -1250,15 +1307,17 @@ namespace ben10::gs_async
             { return std::chrono::duration<double>(d).count(); };
             const auto &b = m_stats.barriers;
             std::fprintf(stderr,
-                         "[gs-async] last %.1f s: %llu draws in %llu segments (ended by texture %llu, CLUT %llu, "
-                         "transfer %llu, length %llu, idle %llu, layout %llu, serial draw %llu; %llu serial draws; %llu transfer commands ran ahead of the segment, %llu of them with page copies); band 0 drew %.2f s and waited %.2f s for the "
+                         "[gs-async] last %.1f s: %llu draws and %llu CLUT loads in %llu segments (ended by texture %llu, CLUT %llu, "
+                         "transfer %llu, length %llu, idle %llu, layout %llu, serial draw %llu, written after read %llu; %llu serial draws; %llu transfer commands ran ahead of the segment, %llu of them with page copies); band 0 drew %.2f s and waited %.2f s for the "
                          "other bands; producers held by the queue limit %llu times (%.2f s), drains %llu (%.2f s)\n",
                          seconds(elapsed), static_cast<unsigned long long>(m_stats.draws),
+                         static_cast<unsigned long long>(m_stats.clutLoads),
                          static_cast<unsigned long long>(m_stats.segments),
                          static_cast<unsigned long long>(b[0]), static_cast<unsigned long long>(b[1]),
                          static_cast<unsigned long long>(b[2]), static_cast<unsigned long long>(b[3]),
                          static_cast<unsigned long long>(b[4]), static_cast<unsigned long long>(b[5]),
-                         static_cast<unsigned long long>(b[6]), static_cast<unsigned long long>(m_stats.serialDraws),
+                         static_cast<unsigned long long>(b[6]), static_cast<unsigned long long>(b[7]),
+                         static_cast<unsigned long long>(m_stats.serialDraws),
                          static_cast<unsigned long long>(m_stats.transfersAhead + m_stats.transfersOverlaid),
                          static_cast<unsigned long long>(m_stats.transfersOverlaid),
                          seconds(m_stats.band0), seconds(m_stats.otherBands),
@@ -1337,8 +1396,9 @@ namespace ben10::gs_async
         struct DispatchStats
         {
             uint64_t draws = 0;
+            uint64_t clutLoads = 0;
             uint64_t segments = 0;
-            uint64_t barriers[7] = {}; // indexed by Barrier
+            uint64_t barriers[8] = {}; // indexed by Barrier
             uint64_t serialDraws = 0;  // draws made whole on the main backend
             uint64_t transfersAhead = 0; // transfer commands run without a barrier
             uint64_t transfersOverlaid = 0; // of them, with copies of pages queued draws read
@@ -1389,17 +1449,22 @@ namespace ben10::gs_async
         std::mutex m_bandMutex;
         std::condition_variable m_bandWork;
         std::condition_variable m_bandDone;
+        // Set by the dispatcher before m_bandGeneration changes, read by the
+        // bands after they see the change (release/acquire through it).
         std::vector<Command *> *m_bandSegment = nullptr;
-        uint64_t m_bandGeneration = 0;
-        uint32_t m_bandPending = 0;
-        bool m_bandStop = false;
+        std::atomic<uint64_t> m_bandGeneration{0};
+        std::atomic<uint32_t> m_bandPending{0};
+        std::atomic<uint32_t> m_bandSleepers{0};    // bands blocked on m_bandWork
+        std::atomic<bool> m_dispatcherWaiting{false}; // blocked on m_bandDone
+        std::atomic<bool> m_bandStop{false};
+        const Clock::duration m_bandSpin;           // see makeAsyncBackend
         std::vector<std::thread> m_bandThreads;
 
         std::thread m_worker; // started last, in the constructor body
     };
 
-    std::unique_ptr<GSRasterBackend> makeAsyncBackend(uint32_t bandCount, uint32_t idleSpinMicros)
+    std::unique_ptr<GSRasterBackend> makeAsyncBackend(uint32_t bandCount, uint32_t idleSpinMicros, uint32_t bandSpinMicros)
     {
-        return std::make_unique<AsyncBackend>(bandCount, idleSpinMicros);
+        return std::make_unique<AsyncBackend>(bandCount, idleSpinMicros, bandSpinMicros);
     }
 }
