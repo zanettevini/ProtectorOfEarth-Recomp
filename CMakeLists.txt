@@ -313,9 +313,12 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         "${CMAKE_SOURCE_DIR}/thirdparty/PS2Recomp/ps2xRuntime/include/ps2_syscalls.h"
         "${CMAKE_SOURCE_DIR}/thirdparty/PS2Recomp/ps2xRuntime/include/ps2_stubs.h")
 
-    # The sampling profiler includes <windows.h>, which clashes with raylib
-    # and the runtime's own Win32 declarations: compiled on its own.
-    set_source_files_properties("${CMAKE_SOURCE_DIR}/src/diagnostics/sample_profiler.cpp" PROPERTIES
+    # The sampling profiler and the crash report include <windows.h>, which
+    # clashes with raylib and the runtime's own Win32 declarations: compiled
+    # on their own.
+    set_source_files_properties(
+        "${CMAKE_SOURCE_DIR}/src/diagnostics/sample_profiler.cpp"
+        "${CMAKE_SOURCE_DIR}/src/diagnostics/crash_report.cpp" PROPERTIES
         SKIP_UNITY_BUILD_INCLUSION ON
         SKIP_PRECOMPILE_HEADERS ON)
 

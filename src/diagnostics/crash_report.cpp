@@ -6,11 +6,15 @@
 // function names. Without it a crash only left "exit code -1073741819".
 //
 // Installed by a static object of the executable, so it is in place before
-// the game starts. Only the Windows build has it.
+// the game starts. Only the Windows build has it. Compiled outside the
+// unity batches (CMakeLists.txt): <windows.h> clashes with raylib.
 
 #if defined(_WIN32)
 
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 #include <cstdio>
