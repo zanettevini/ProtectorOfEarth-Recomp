@@ -940,17 +940,57 @@ int main(int argc, char **argv)
             // (findings/21 s.34).
             const bool resetBranch = i == 0u;
             const bool recordBranch = i + 2u == count;
-            // What this pair leaves normalised: lanes the lower instruction
-            // writes are not known; the upper's FMAC arithmetic result is,
-            // unless the lower instruction writes the same register.
-            if (d.lowerUsage.vfWrite.reg != 0u)
+            // What this pair leaves normalised (findings/21 s.32, s.36), from
+            // what was known before it (both instructions read the registers
+            // as they were before the pair):
+            // - upper: an FMAC arithmetic result, ITOF (a converted integer
+            //   is a normal number or zero, also after the 2^-4..2^-15
+            //   scaling), ABS (of the normalised operand); MAX/MINI with
+            //   FT or its broadcast lane (not I) give one of their raw
+            //   operands, known if both are;
+            // - lower: MOVE and MR32 copy known lanes; anything else it
+            //   writes is not known;
+            // - a register both write is not known.
+            bool upperKnown[4] = {false, false, false, false};
+            {
+                const uint32_t op = upper & 0x3Fu;
+                const bool special = op >= 0x3Cu;
+                const uint32_t o = special ? ((upper & 3u) | ((upper >> 4) & 0x7Cu)) : op;
+                const uint32_t fsReg = (upper >> 11) & 0x1Fu, ftReg = (upper >> 16) & 0x1Fu;
                 for (uint32_t c = 0; c < 4u; ++c)
-                    if ((d.lowerUsage.vfWrite.lanes & (0x8u >> c)) != 0u)
-                        knownVf[d.lowerUsage.vfWrite.reg][c] = false;
-            if (d.upperUsage.vfWrite.reg != 0u)
+                {
+                    if (form.arith || (special && ((o >= 0x10u && o <= 0x13u) || o == 0x1Du)))
+                        upperKnown[c] = true;
+                    else if (!special && o >= 0x10u && o <= 0x17u) // MAXbc/MINIbc
+                        upperKnown[c] = knownVf[fsReg][c] && knownVf[ftReg][o & 3u];
+                    else if (!special && (o == 0x2Bu || o == 0x2Fu)) // MAX/MINI
+                        upperKnown[c] = knownVf[fsReg][c] && knownVf[ftReg][c];
+                }
+            }
+            bool lowerKnown[4] = {false, false, false, false};
+            if ((upper & 0x80000000u) == 0u && ((lower >> 25) & 0x7Fu) == 0x40u && (lower & 0x3Cu) == 0x3Cu)
+            {
+                const uint32_t funct2 = (lower & 3u) | ((lower >> 4) & 0x7Cu);
+                const uint32_t vfS = (lower >> 11) & 0x1Fu;
+                // (not when the upper instruction writes the source too)
+                for (uint32_t c = 0; c < 4u && d.upperUsage.vfWrite.reg != vfS; ++c)
+                {
+                    if (funct2 == 0x30u) // MOVE
+                        lowerKnown[c] = knownVf[vfS][c];
+                    else if (funct2 == 0x31u) // MR32: lane c from lane c + 1
+                        lowerKnown[c] = knownVf[vfS][(c + 1u) & 3u];
+                }
+            }
+            const auto lw2 = d.lowerUsage.vfWrite;
+            const auto uw2 = d.upperUsage.vfWrite;
+            if (lw2.reg != 0u)
                 for (uint32_t c = 0; c < 4u; ++c)
-                    if ((d.upperUsage.vfWrite.lanes & (0x8u >> c)) != 0u)
-                        knownVf[d.upperUsage.vfWrite.reg][c] = form.arith && d.lowerUsage.vfWrite.reg != d.upperUsage.vfWrite.reg;
+                    if ((lw2.lanes & (0x8u >> c)) != 0u)
+                        knownVf[lw2.reg][c] = lowerKnown[c] && lw2.reg != uw2.reg;
+            if (uw2.reg != 0u)
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if ((uw2.lanes & (0x8u >> c)) != 0u)
+                        knownVf[uw2.reg][c] = upperKnown[c] && lw2.reg != uw2.reg;
             for (uint32_t c = 0; c < 4u; ++c)
                 if ((d.upperUsage.accWrite & (0x8u >> c)) != 0u)
                     knownAcc[c] = form.arith;
@@ -961,19 +1001,22 @@ int main(int argc, char **argv)
                           l1, vi, acc, elide[i] ? "true" : "false", zeroWrite ? "true" : "false", resetBranch ? "true" : "false",
                           recordBranch ? "true" : "false");
             if ((upper & 0x80000000u) != 0u)
-                fb << "        if (!Native::blockPairLocalUpper<" << upperRef << ", k_" << bid << "_" << i
+                fb << "        if (const uint8_t r = Native::blockPairLocalUpper<" << upperRef << ", k_" << bid << "_" << i
                    << ", 0x" << std::hex << pc << std::dec << "u, " << (i == 0 ? "true" : "false") << masks << ">(vu, frame, "
-                   << extraExpr << "))\n";
+                   << extraExpr << "); r != Native::kPairGo) [[unlikely]]\n";
             else
-                fb << "        if (!Native::blockPairLocalUpperLower<" << upperRef
+                fb << "        if (const uint8_t r = Native::blockPairLocalUpperLower<" << upperRef
                    << ", BEN10_VU1_L(" << (ln + 1) << "), k_" << bid << "_" << i
                    << ", 0x" << std::hex << pc << std::dec << "u, " << (i == 0 ? "true" : "false") << masks << ">(vu, frame, "
-                   << extraExpr << "))\n";
-            // Left before pair i ran (a stop request): the writes of pairs
-            // 0 .. i-1, from the table.
-            if (i > 0u && firstRow > 0u)
-                fb << "        {\n            Native::applyMarkRows(vu, kRows_" << bid << ", " << firstRow << "u, issue, "
-                   << i << "u);\n            return Result::Break;\n        }\n";
+                   << extraExpr << "); r != Native::kPairGo) [[unlikely]]\n";
+            // Left early (findings/21 s.36): pair i ran and a stop is
+            // requested (kPairStopAfter), or it did not run: the writes of
+            // the pairs that ran, from the table (all of the block's writes,
+            // applied up to that pair).
+            if (writes || firstRow > 0u)
+                fb << "        {\n            issue[" << i << "] = Native::lastIssueCycle(vu);\n"
+                   << "            Native::applyMarkRows(vu, kRows_" << bid << ", sizeof(kRows_" << bid << ") / sizeof(kRows_" << bid
+                   << "[0]), issue, " << i << "u + (r == Native::kPairStopAfter ? 1u : 0u));\n            return Result::Break;\n        }\n";
             else
                 fb << "            return Result::Break;\n";
             if (writes)
@@ -1015,7 +1058,7 @@ int main(int argc, char **argv)
             if (!inFlight.empty())
                 fb << "        Native::notePending(vu, " << latest(inFlight) << ");\n";
         }
-        if (!rows.empty() && count > 2u)
+        if (!rows.empty())
         {
             o << "    const Native::MarkRow kRows_" << bid << "[] = {";
             for (const Row &r : rows)

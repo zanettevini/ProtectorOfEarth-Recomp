@@ -44,6 +44,29 @@ namespace ps2_vu1_upper_detail
             return std::numeric_limits<int32_t>::min();
         return static_cast<int32_t>(scaled);
     }
+    // vuFloatToInt on four normalised lanes at once (findings/21 s.36). The
+    // scale is a power of two (1, 16, 4096, 32768), so value * scale is exact
+    // in float as in double unless it overflows to infinity; a product of at
+    // least 2^31 (the first float at or above 2147483647) gives INT32_MAX,
+    // and cvttps2dq gives INT32_MIN for -2^31 and below, as the clamp does,
+    // and truncates the rest as the cast does. The operands are normalised
+    // (no NaN).
+    inline void vuFloatToInt4(const float *value, float scale, float *out)
+    {
+#if BEN10_VU_FMAC_SIMD
+        const __m128 scaled = _mm_mul_ps(_mm_loadu_ps(value), _mm_set1_ps(scale));
+        const __m128i truncated = _mm_cvttps_epi32(scaled);
+        const __m128i high = _mm_castps_si128(_mm_cmpge_ps(scaled, _mm_set1_ps(2147483648.0f)));
+        const __m128i r = _mm_or_si128(_mm_andnot_si128(high, truncated), _mm_and_si128(high, _mm_set1_epi32(0x7FFFFFFF)));
+        _mm_storeu_ps(out, _mm_castsi128_ps(r));
+#else
+        for (int c = 0; c < 4; c++)
+        {
+            const int32_t iv = vuFloatToInt(value[c], scale);
+            std::memcpy(&out[c], &iv, 4);
+        }
+#endif
+    }
 
     // MAX/MINI compare the raw 32-bit patterns, as sign-magnitude numbers
     // (the order of IEEE floats), and return one operand unchanged. They do
@@ -579,12 +602,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             case 0x14: // FTOI0
                 if constexpr (BEN10_VU_UPPER_SPECIAL_CASE(0x14))
                 {
-                    BEN10_VU_UNROLL_LANES
-                    for (int c = 0; c < 4; c++)
-                    {
-                        int32_t iv = vuFloatToInt(vs[c], 1.0f);
-                        std::memcpy(&result[c], &iv, 4);
-                    }
+                    vuFloatToInt4(vs, 1.0f, result);
                     applyDest(vtDest, result, dest);
                     return;
                 }
@@ -592,12 +610,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             case 0x15: // FTOI4
                 if constexpr (BEN10_VU_UPPER_SPECIAL_CASE(0x15))
                 {
-                    BEN10_VU_UNROLL_LANES
-                    for (int c = 0; c < 4; c++)
-                    {
-                        int32_t iv = vuFloatToInt(vs[c], 16.0f);
-                        std::memcpy(&result[c], &iv, 4);
-                    }
+                    vuFloatToInt4(vs, 16.0f, result);
                     applyDest(vtDest, result, dest);
                     return;
                 }
@@ -605,12 +618,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             case 0x16: // FTOI12
                 if constexpr (BEN10_VU_UPPER_SPECIAL_CASE(0x16))
                 {
-                    BEN10_VU_UNROLL_LANES
-                    for (int c = 0; c < 4; c++)
-                    {
-                        int32_t iv = vuFloatToInt(vs[c], 4096.0f);
-                        std::memcpy(&result[c], &iv, 4);
-                    }
+                    vuFloatToInt4(vs, 4096.0f, result);
                     applyDest(vtDest, result, dest);
                     return;
                 }
@@ -618,12 +626,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             case 0x17: // FTOI15
                 if constexpr (BEN10_VU_UPPER_SPECIAL_CASE(0x17))
                 {
-                    BEN10_VU_UNROLL_LANES
-                    for (int c = 0; c < 4; c++)
-                    {
-                        int32_t iv = vuFloatToInt(vs[c], 32768.0f);
-                        std::memcpy(&result[c], &iv, 4);
-                    }
+                    vuFloatToInt4(vs, 32768.0f, result);
                     applyDest(vtDest, result, dest);
                     return;
                 }

@@ -162,7 +162,11 @@ public:
     enum class StepResult : uint8_t
     {
         Continue, // go on with the pair at m_state.pc
-        Break     // leave the run loop (budget, stop, end of program, bad PC)
+        Break,    // leave the run loop (budget, stop, end of program, bad PC)
+        // A block body pair run with localMarks that ran, after which a stop
+        // was requested (findings/21 s.36): the block leaves before the
+        // next pair.
+        StopAfter
     };
 
     // Native (translated) VU1 code. A resolver, set by the game, fills one
@@ -600,7 +604,10 @@ private:
         }
     }
     uint64_t earliestPendingReadyCycle() const noexcept;
-    void advanceOneCycle();
+    // Returns whether a stop is requested (seen in the event branch only:
+    // reportReservedInstruction makes the next cycle an event, and the event
+    // cycle stays 0 while the stop is pending; findings/21 s.36).
+    bool advanceOneCycle();
     void advanceTo(uint64_t targetCycle);
     void flushPipelines();
     void progressXgkick();
@@ -1234,7 +1241,8 @@ BEN10_VU_FORCEINLINE Core::StepResult Core::execPairWith(const DecodedInstructio
     // block sets the PC itself (findings/21 s.24).
     if (blockBody)
     {
-        advanceOneCycle();
+        if (advanceOneCycle() && localMarks) [[unlikely]]
+            return StepResult::StopAfter;
         return StepResult::Continue;
     }
 
@@ -1354,7 +1362,7 @@ BEN10_VU_FORCEINLINE void Core::storeOrQueue(uint32_t address, const uint32_t wo
 
 // One VU cycle: inline, with the two common "nothing to do" cases checked
 // here (the calls cost more than the checks: findings/21 s.15).
-BEN10_VU_FORCEINLINE void Core::advanceOneCycle()
+BEN10_VU_FORCEINLINE bool Core::advanceOneCycle()
 {
     ++m_cycle;
     // m_state.cycles is set from m_cycle when run() returns and in
@@ -1367,8 +1375,10 @@ BEN10_VU_FORCEINLINE void Core::advanceOneCycle()
             commitReadyPipelines();
         if (m_cycle >= m_xgkickNextCycle)
             xgkickEvent();
-        m_nextEventCycle = std::min(m_nextCommitCycle, m_xgkickNextCycle);
+        m_nextEventCycle = m_stopRequested ? 0u : std::min(m_nextCommitCycle, m_xgkickNextCycle);
+        return m_stopRequested;
     }
+    return false;
 }
 
 // The flag instructions call this on every read, mostly with nothing due
@@ -1659,6 +1669,12 @@ struct Native
         return false;
     }
 
+    // What blockPairLocal* return (findings/21 s.36): the pair ran; the pair
+    // did not run (PC at it); the pair ran and a stop is requested (PC at the
+    // next pair).
+    static constexpr uint8_t kPairGo = 0u;
+    static constexpr uint8_t kPairBreak = 1u;
+    static constexpr uint8_t kPairStopAfter = 2u;
     // ---- Block bodies with their ready cycles in locals (findings/21 s.31)
     // A block entered with no delayed VF/VI/ACC write queued (by interpreted
     // pairs) runs its body pairs with localMarks: instead of recording each
@@ -1687,53 +1703,49 @@ struct Native
     template <void (*Upper)(Core &), LowerFn Lower, const Pair &P, uint32_t kPc, bool kFirst,
               uint8_t kU0, uint8_t kU1, uint8_t kL0, uint8_t kL1, uint16_t kVi, uint8_t kAcc, bool kElide = false,
               bool kZeroWrite = true, bool kResetBranch = true, bool kRecordBranch = true>
-    static BEN10_VU_FORCEINLINE bool blockPairLocalUpperLower(Core &vu, Frame &frame, uint64_t extra)
+    static BEN10_VU_FORCEINLINE uint8_t blockPairLocalUpperLower(Core &vu, Frame &frame, uint64_t extra)
     {
-        if constexpr (!kFirst)
-        {
-            if (vu.m_stopRequested) [[unlikely]]
-            {
-                vu.m_state.pc = kPc;
-                return false;
-            }
-        }
         const uint32_t upperWord = P.upper;
-        if (vu.execPairWith(
+        if (const Result r = vu.execPairWith(
                 P, frame, [](Core &v) BEN10_VU_LAMBDA_INLINE
                 { runUpper<Upper, kElide>(v); },
                 [upperWord](Core &v, Frame &fr) BEN10_VU_LAMBDA_INLINE
                 { Lower(v, fr.vuData, fr.dataSize, *fr.gs, fr.memory, upperWord); },
                 LocalTiming<P, kU0, kU1, kL0, kL1, kVi, kAcc>{extra}, true, true, true, kZeroWrite, true, kResetBranch,
-                kRecordBranch) == Result::Continue) [[likely]]
-            return true;
+                kRecordBranch);
+            r == Result::Continue) [[likely]]
+            return kPairGo;
+        else if (r == Result::StopAfter)
+        {
+            vu.m_state.pc = kPc + 8u;
+            return kPairStopAfter;
+        }
         vu.m_state.pc = kPc;
-        return false;
+        return kPairBreak;
     }
     template <void (*Upper)(Core &), const Pair &P, uint32_t kPc, bool kFirst,
               uint8_t kU0, uint8_t kU1, uint8_t kL0, uint8_t kL1, uint16_t kVi, uint8_t kAcc, bool kElide = false,
               bool kZeroWrite = true, bool kResetBranch = true, bool kRecordBranch = true>
-    static BEN10_VU_FORCEINLINE bool blockPairLocalUpper(Core &vu, Frame &frame, uint64_t extra)
+    static BEN10_VU_FORCEINLINE uint8_t blockPairLocalUpper(Core &vu, Frame &frame, uint64_t extra)
     {
-        if constexpr (!kFirst)
-        {
-            if (vu.m_stopRequested) [[unlikely]]
-            {
-                vu.m_state.pc = kPc;
-                return false;
-            }
-        }
         const uint32_t lowerWord = P.lower;
         const uint32_t upperWord = P.upper;
-        if (vu.execPairWith(
+        if (const Result r = vu.execPairWith(
                 P, frame, [](Core &v) BEN10_VU_LAMBDA_INLINE
                 { runUpper<Upper, kElide>(v); },
                 [lowerWord, upperWord](Core &v, Frame &fr) BEN10_VU_LAMBDA_INLINE
                 { v.execLower(lowerWord, fr.vuData, fr.dataSize, *fr.gs, fr.memory, upperWord); },
                 LocalTiming<P, kU0, kU1, kL0, kL1, kVi, kAcc>{extra}, true, true, true, kZeroWrite, true, kResetBranch,
-                kRecordBranch) == Result::Continue) [[likely]]
-            return true;
+                kRecordBranch);
+            r == Result::Continue) [[likely]]
+            return kPairGo;
+        else if (r == Result::StopAfter)
+        {
+            vu.m_state.pc = kPc + 8u;
+            return kPairStopAfter;
+        }
         vu.m_state.pc = kPc;
-        return false;
+        return kPairBreak;
     }
     // The issue cycle of the pair that just ran (the step advanced one cycle).
     static BEN10_VU_FORCEINLINE uint64_t lastIssueCycle(const Core &vu) { return vu.m_cycle - 1u; }

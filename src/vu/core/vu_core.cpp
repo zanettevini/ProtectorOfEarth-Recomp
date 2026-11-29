@@ -1181,6 +1181,7 @@ void Core::reportReservedInstruction(bool upper, uint32_t instruction)
               << " instruction=0x" << instruction
               << std::dec << '\n');
     m_stopRequested = true;
+    m_nextEventCycle = 0u; // seen by the next cycle's step (advanceOneCycle)
 }
 
 void Core::execute(uint8_t *vuCode, uint32_t codeSize,

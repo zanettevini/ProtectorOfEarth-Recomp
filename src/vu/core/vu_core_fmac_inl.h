@@ -69,16 +69,19 @@ namespace ps2_vu1_fmac_detail
 #if BEN10_VU_FMAC_SIMD
         const __m128i bits = _mm_castps_si128(_mm_loadu_ps(in));
         const __m128i exponentMask = _mm_set1_epi32(0x7F800000);
-        const __m128i sign = _mm_and_si128(bits, _mm_set1_epi32(static_cast<int>(0x80000000u)));
         const __m128i exponent = _mm_and_si128(bits, exponentMask);
-        const __m128i isZero = _mm_cmpeq_epi32(exponent, _mm_setzero_si128());
-        const __m128i isMax = _mm_cmpeq_epi32(exponent, exponentMask);
-        // Common case: no lane with exponent 0 or 255, nothing to change.
-        if (_mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(isZero, isMax))) == 0) [[likely]]
+        // Common case: no lane with exponent 0 or 255, nothing to change. One
+        // compare (findings/21 s.36): exponent + 2^23 is above 2^23 exactly
+        // for exponents 1-254 (0 gives 2^23, 255 wraps to INT32_MIN).
+        const __m128i normal = _mm_cmpgt_epi32(_mm_add_epi32(exponent, _mm_set1_epi32(0x00800000)), _mm_set1_epi32(0x00800000));
+        if (_mm_movemask_ps(_mm_castsi128_ps(normal)) == 0xF) [[likely]]
         {
             _mm_storeu_ps(out, _mm_castsi128_ps(bits));
             return;
         }
+        const __m128i sign = _mm_and_si128(bits, _mm_set1_epi32(static_cast<int>(0x80000000u)));
+        const __m128i isZero = _mm_cmpeq_epi32(exponent, _mm_setzero_si128());
+        const __m128i isMax = _mm_cmpeq_epi32(exponent, exponentMask);
         __m128i r = _mm_or_si128(_mm_and_si128(isZero, sign), _mm_andnot_si128(isZero, bits));
         r = _mm_or_si128(_mm_and_si128(isMax, _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF))), _mm_andnot_si128(isMax, r));
         _mm_storeu_ps(out, _mm_castsi128_ps(r));
@@ -559,8 +562,11 @@ BEN10_VU_FMAC_INLINE bool Core::fmacFlagsFast(const float *result, uint8_t dest,
     const __m128 r = _mm_loadu_ps(result);
     const __m128i rBits = _mm_castps_si128(r);
     const __m128i e = _mm_and_si128(_mm_srli_epi32(rBits, 23), exponentLow);
-    // 3 <= e <= 252
-    __m128i fast = _mm_and_si128(_mm_cmpgt_epi32(e, _mm_set1_epi32(2)), _mm_cmplt_epi32(e, _mm_set1_epi32(253)));
+    // 3 <= e <= 252, with one compare on the exponent bits in place
+    // (findings/21 s.36): adding 3 to the exponent field sends 253-255 past
+    // bit 30 into the sign, and 0-2 stay at 5 or below.
+    __m128i fast = _mm_cmpgt_epi32(_mm_add_epi32(_mm_and_si128(rBits, _mm_set1_epi32(0x7F800000)), _mm_set1_epi32(3 << 23)),
+                                   _mm_set1_epi32((5 << 23) | 0x7FFFFF));
     uint32_t extraSticky = 0u;
     uint32_t zeroLanes = 0u;
     if (operands)
@@ -701,8 +707,9 @@ BEN10_VU_FMAC_INLINE void Core::applyFmacDest(float *dst, float *result, uint8_t
     // a lane is outside the plain range, for the zero-result case
     // (findings/21 s.23). Given by the executor (opLeft/opRight), they are
     // not read again (findings/21 s.32).
-    float left[4]{};
-    float right[4]{};
+    // (filled only when read: below, or by fmacProductOperands4)
+    float left[4];
+    float right[4];
     const float *pl = left;
     const float *pr = right;
     const uint32_t word = m_currentUpperInstruction;
@@ -740,8 +747,9 @@ BEN10_VU_FMAC_INLINE void Core::applyFmacDest(float *dst, float *result, uint8_t
 BEN10_VU_FMAC_INLINE void Core::applyFmacDestAcc(float *result, uint8_t dest, const float *opLeft, const float *opRight,
                                                           int elideMode)
 {
-    float left[4]{};
-    float right[4]{};
+    // (filled only when read: below, or by fmacProductOperands4)
+    float left[4];
+    float right[4];
     const float *pl = left;
     const float *pr = right;
     const uint32_t word = m_currentUpperInstruction;

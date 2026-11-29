@@ -77,7 +77,9 @@ game) and the [README](../README.md#-going-native) board.
 - VU: the translated programs run on the port's own VU model, `src/vu/core`
   (findings/21 s.35, patch 0075 plugs it into the runtime's units); the
   README board counts the VU programs as native. Same checksums as
-  PS2Recomp's interpreter on every capture.
+  PS2Recomp's interpreter on every capture. Its step trimmed for translated code
+  (s.36): 81.3 M VU instructions on the fight workloads (-24.4% since s.30,
+  -31.6% since s.29).
 
 ## Tests run
 

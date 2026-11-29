@@ -17,9 +17,10 @@
    window into the delay slot): 85.5 M, -20.5% since s.30. Step 8 started
    (s.35): the translated programs run on the port's own VU model
    (`src/vu/core`, patch 0075), so VU work no longer needs patch files.
-   Next in step 8: the model's per-pair step trimmed for translated code
-   (s.34 last point: block code per pair without the general step), with
-   `ben10_vu1_replay --core` and the interpreter as references. Step 7
+   First round of trimming the model's step for translated code (s.36):
+   81.3 M. Next in step 8: more of it (flag entries, the hazard maxes, the
+   per-cycle step), with `ben10_vu1_replay --core` and the interpreter as
+   references. Step 7
    (captures of the level-2 end and the cave) needs the maintainer.
    The GPU GS comes after the whole game is playable.
 

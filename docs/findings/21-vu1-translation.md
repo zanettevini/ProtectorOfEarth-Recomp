@@ -1248,3 +1248,45 @@ model, `src/vu/core/` (class `ben10::vu::Core`).
 - The README board counts the VU programs as native from here
   (`tools/native_progress.py`, D14: translated code that no longer needs
   the interpreter's state and helpers).
+
+## 36. The model's step trimmed for translated code (D17 step 8, first round)
+
+Port code only (`src/vu/core`, `tools/vu1_translate`): no patch files.
+Fight workloads under callgrind, resolver left out, from s.35's 85.4 M.
+
+- Stop requests folded into the cycle event: every block body pair after
+  the first checked `m_stopRequested` before it ran. `reportReservedInstruction`
+  (the only place that sets it) now also makes the next cycle an event
+  (`m_nextEventCycle = 0`, kept at 0 while the stop is pending), and
+  `advanceOneCycle` returns whether a stop is requested from its event
+  branch only. A body pair returns `kPairStopAfter` when that happens after
+  it ran (`StepResult::StopAfter`, local-marks bodies only): the block
+  applies the writes of the pairs that ran (including this one) and leaves
+  with the PC at the next pair, which is where the check before that pair
+  left it. The stop table (`kRows_*`) now exists for every block with
+  writes.
+- `applyFmacDest`/`applyFmacDestAcc` no longer zero the two operand arrays
+  they fill only when they read them.
+- Known-normal lanes (s.32) also from ITOF (a converted integer is a normal
+  number or zero), ABS (of the normalised operand), MAX/MINI with FT or its
+  broadcast lane when both operands are known (they return one operand's
+  raw bits), and the lower MOVE/MR32 copying known lanes (not when the
+  upper instruction writes the source register too): 1,814 body pairs
+  skip a normalisation (1,622 before).
+- FTOI four lanes at once (`vuFloatToInt4`): the scale is a power of two,
+  so the float product is the double one or infinity; `cvttps2dq`
+  truncates as the cast does and gives INT32_MIN at and below -2^31 as the
+  clamp does; products from 2^31 up (the first float at or above
+  INT32_MAX) become INT32_MAX by a mask. Operands are normalised (no NaN).
+- Together: 85.4 M -> 82.75 M (-3.1%).
+- One compare for each exponent range test, checked on every exponent and
+  sign (a brute-force test): the operand check of `normalizeOperands4`
+  (exponent 1-254: `exponent + 2^23 > 2^23` as signed, 255 wrapping to the
+  sign) and the fast-path range of `fmacFlagsFast` (3-252: `exponent + 3 *
+  2^23 > 5 * 2^23 + 0x7FFFFF`). 82.75 M -> 81.3 M (-1.8%).
+- Tried and dropped: checking the used operands of a word together with
+  one branch (`allNormal3`): 82.3 M, worse than separately.
+- Since s.30 (107.5 M): -24.4%; since s.29's 118.8 M: -31.6%.
+- Checked: the VU1 replays (level and fight; `--native` with and without
+  blocks, `--core`, interpreted) and VU0 give the reference checksums; the
+  game builds and reaches the first level.
