@@ -1072,3 +1072,11 @@ the timing model and is left for a decision of its own.
   reference checksums; ps2xTest 454/454; patches 0001-0070 give exactly
   the patched tree on a clean checkout; the game builds and reaches the
   first level.
+- D17 step 2 (exact early exits) looked at and left as it is: every body
+  pair after the first checks `m_stopRequested` (about 1.1% of the VU
+  work). Only `reportReservedInstruction` sets it, on a full queue (EFU,
+  stores, flag ring, queued writes) or a bad XGKICK packet. The first
+  ones depend on the pair and could be known at translation time, but
+  the XGKICK step runs on every cycle (`advanceOneCycle`) and a transfer
+  is in progress at most block entries in a fight (s.30), so the check is
+  needed after almost every pair anyway. Next: step 3.

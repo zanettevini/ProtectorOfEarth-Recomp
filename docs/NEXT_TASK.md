@@ -5,9 +5,10 @@
 0. **Order of work (decision D17):** the complete VU block rewrite
    (findings/21 s.30, steps 1-8 of D17), then native audio (B17, D12).
    Step 1 done (findings/21 s.31, patch 0070: ready cycles in locals,
-   -1.1%); next, step 2 (exact early exits: the stop check only where a
-   stop can be raised) and step 3 (FMAC flags only where read, the
-   largest remaining cost).
+   -1.1%); step 2 (exact early exits) left as it is (s.31: the XGKICK
+   step can raise a stop on any cycle); next, step 3 (FMAC flags only
+   where read, the largest remaining cost: about a fifth of the VU work
+   with the operand checks).
    The GPU GS comes after the whole game is playable.
 
 1. **Next: faster translated VU code (decision D14, findings/21 s.11).**
