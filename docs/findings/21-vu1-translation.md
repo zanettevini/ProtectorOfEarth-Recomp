@@ -980,3 +980,45 @@ the timing model and is left for a decision of its own.
   stalls and the order in which results land worked out at translation
   time when the block starts with nothing pending, the general path kept
   for the other entries, and the fight workloads' checksums as the test.
+
+## 30. Translated blocks: the instructions inline, and the XGKICK step (patches 0068-0069)
+
+- The fight workloads (s.29) under callgrind, `--toggle-collect` on
+  `VU1Interpreter::run`, three passes: 176.2 M instructions, of which the
+  resolver (a replay cost, s.28) 57.4 M; the VU work 118.8 M, about 134
+  host instructions per VU cycle. By source function (a per-line tally of
+  the callgrind file): the pair step (`execPairWith`, the hazard `max`es,
+  `advanceOneCycle`, `noteVfWriteNow`, ready marks) about a quarter, the
+  FMAC model and flags (operand and result normalisation, `fmacFlagsFast`,
+  flag entries; the SSE intrinsics alone about 12%) about two fifths,
+  XGKICK and the GIF path about a tenth. No single part above 6%.
+- The block bodies called each pair's upper and lower instruction as a
+  shared function (`upper::uXXXXXXXX`, `lower::lXXXXXXXX`, kept out of line
+  so that MSVC's memory per file stayed within bounds, findings/19 s.11).
+  `tools/vu1_translate` now gives block bodies the instruction inline
+  (`BEN10_VU1_U`/`BEN10_VU1_L` in the generated block files: an inline
+  template around `execUpperWord`/`execLowerWord`); MSVC keeps the calls.
+  GCC then still kept the two lambdas that `execPairWith` receives as
+  separate functions (about 1 KB each); patch 0068 forces them inline
+  (`PS2_VU_LAMBDA_INLINE`, GCC and Clang). Together: 118.8 M -> 107.6 M
+  instructions (-9.4%); wall time 67-74 -> 77-84 M VU cycles per second
+  (two-core machine, noisy).
+- Patch 0069: while an XGKICK runs, every cycle called `progressXgkick`
+  out of line, though only every second cycle moves a qword; the step is
+  now inline and calls it only then. -0.1%: kept because it changes
+  nothing else.
+- Tried and dropped:
+  - Block bodies without the per-cycle commit and PATH1 step when nothing
+    can fall due (entry check on queued entries and XGKICK): no gain, as an
+    XGKICK transfer is in progress at most block entries in a fight.
+  - `-O3` for the translated code: 82-85 against 77-84 M VU cycles per
+    second, within the noise, for 20% more build time.
+- Checked: the VU1 replays (level and fight workloads; translated with and
+  without blocks, and interpreted) and the VU0 replays give the reference
+  checksums; ps2xTest 454/454; the game reaches the first level.
+- What is left is the per-cycle model itself (s.11-12): a pair costs the
+  same few dozen instructions of hazard checks, write bookkeeping and flag
+  entries whatever it does. Going much further needs the block code to
+  keep the pipeline state in locals (issue cycles, pending writes, flag
+  entries) and write it back at the block's exits, and the FMAC flags
+  computed only where something reads them; that is the next VU step.

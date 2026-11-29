@@ -75,8 +75,10 @@ fix and how it was found.
 | `0065-gs-skip-setup-for-bands-without-rows.patch` | GS: a row band skips the per-primitive setup of a primitive with no row in it; a 4-bit palette is looked up once (16 entries); same pixels | findings/20 s.44 |
 | `0066-release-mode-options-for-clang-cl.patch` | Build: release options clang-cl accepts (it stopped at `/Qspectre-`), so the Windows build can use clang-cl; MSVC builds unchanged | findings/19 s.12 |
 | `0067-gs-cpu-backend-clut-hash.patch` | GS: `ClutHash()` (the palette as a hash), for the async backend's check that a render-target pass repeats the previous one | findings/20 s.47 |
+| `0068-vu-translated-pair-lambdas-inline.patch` | VU: the lambdas that run a translated pair's instructions are forced inline (GCC/Clang); same code, fewer calls | findings/21 s.30 |
+| `0069-vu-xgkick-step-inline.patch` | VU: the per-cycle XGKICK step inline when the cycle only adds credit; same results | findings/21 s.30 |
 
-Patches 0002-0010, 0012, 0015, 0017, 0054-0056 and 0064 fix PS2 behaviour (0011 is a keyboard-mapping fix of the runtime, 0013, 0014, 0016 and 0019-0022 and 0024-0031, 0033, 0035-0042, 0044, 0045, 0047, 0049, 0050, 0052, 0053, 0057-0062, 0065 and 0067 speed-ups, 0034 an optional speed-up that moves the end of VIF1 transfers later in EE time, 0023 and 0063 MSVC build fixes with the same results, 0018, 0032, 0046 and 0048 hooks for translated VU code, 0051 a hook for the port's banded GS renderer) and should also go to upstream
+Patches 0002-0010, 0012, 0015, 0017, 0054-0056 and 0064 fix PS2 behaviour (0011 is a keyboard-mapping fix of the runtime, 0013, 0014, 0016 and 0019-0022 and 0024-0031, 0033, 0035-0042, 0044, 0045, 0047, 0049, 0050, 0052, 0053, 0057-0062, 0065, 0067-0069 speed-ups, 0034 an optional speed-up that moves the end of VIF1 transfers later in EE time, 0023 and 0063 MSVC build fixes with the same results, 0018, 0032, 0046 and 0048 hooks for translated VU code, 0051 a hook for the port's banded GS renderer) and should also go to upstream
 PS2Recomp.
 
 CMake keeps a stamp (`thirdparty/PS2Recomp/.ben10_patches_applied`, the

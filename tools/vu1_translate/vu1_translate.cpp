@@ -526,11 +526,11 @@ int main(int argc, char **argv)
             std::snprintf(un, sizeof(un), "u%08X", upper);
             std::snprintf(ln, sizeof(ln), "l%08X", lower);
             if ((upper & 0x80000000u) != 0u)
-                o << "VU1NativeAccess::execPairUpper<&ben10::vu1_native::upper::" << un << ", k_" << bid << "_" << i
+                o << "VU1NativeAccess::execPairUpper<BEN10_VU1_U(" << (un + 1) << "), k_" << bid << "_" << i
                   << ">(vu, k_" << bid << "_" << i << ", frame);\n";
             else
-                o << "VU1NativeAccess::execPairUpperLower<&ben10::vu1_native::upper::" << un
-                  << ", &ben10::vu1_native::lower::" << ln << ", k_" << bid << "_" << i << ">(vu, k_" << bid << "_" << i << ", frame);\n";
+                o << "VU1NativeAccess::execPairUpperLower<BEN10_VU1_U(" << (un + 1)
+                  << "), BEN10_VU1_L(" << (ln + 1) << "), k_" << bid << "_" << i << ">(vu, k_" << bid << "_" << i << ", frame);\n";
         };
         const size_t count = block.words.size();
         // Flag results left out (findings/20 s.28). Body pair i's FMAC
@@ -677,11 +677,11 @@ int main(int argc, char **argv)
             std::snprintf(masks, sizeof(masks), ", 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu%s%s", u0, u1, l0, l1, vi, acc,
                           elide[i] || !zeroWrite ? (elide[i] ? ", true" : ", false") : "", zeroWrite ? "" : ", false");
             if ((upper & 0x80000000u) != 0u)
-                o << "        if (!VU1NativeAccess::blockPairUpper<&ben10::vu1_native::upper::" << un << ", k_" << bid << "_" << i
+                o << "        if (!VU1NativeAccess::blockPairUpper<BEN10_VU1_U(" << (un + 1) << "), k_" << bid << "_" << i
                   << ", 0x" << std::hex << pc << std::dec << "u, " << (i == 0 ? "true" : "false") << masks << ">(vu, frame))\n";
             else
-                o << "        if (!VU1NativeAccess::blockPairUpperLower<&ben10::vu1_native::upper::" << un
-                  << ", &ben10::vu1_native::lower::" << ln << ", k_" << bid << "_" << i
+                o << "        if (!VU1NativeAccess::blockPairUpperLower<BEN10_VU1_U(" << (un + 1)
+                  << "), BEN10_VU1_L(" << (ln + 1) << "), k_" << bid << "_" << i
                   << ", 0x" << std::hex << pc << std::dec << "u, " << (i == 0 ? "true" : "false") << masks << ">(vu, frame))\n";
             o << "            return Result::Break;\n";
         }
@@ -717,6 +717,23 @@ int main(int argc, char **argv)
                 "// Translated blocks (findings/21 s.24).\n"
                 "#include \"vu/vu1_native.h\"\n"
                 "#include \"runtime/ps2_vu1_lower_inl.h\"\n\n"
+                "// The block bodies run each pair's upper and lower instruction inline\n"
+                "// (findings/21 s.30); MSVC calls the shared per-word functions instead,\n"
+                "// which keeps its memory per file within bounds (findings/19 s.11).\n"
+                "#if defined(_MSC_VER) && !defined(__clang__)\n"
+                "#define BEN10_VU1_U(w) &ben10::vu1_native::upper::u##w\n"
+                "#define BEN10_VU1_L(w) &ben10::vu1_native::lower::l##w\n"
+                "#else\n"
+                "namespace ben10::vu1_native::inl\n{\n"
+                "    template <uint32_t W>\n"
+                "    inline __attribute__((always_inline)) void u(VU1Interpreter &vu) { VU1NativeAccess::execUpperWord<W>(vu); }\n"
+                "    template <uint32_t W>\n"
+                "    inline __attribute__((always_inline)) void l(VU1Interpreter &vu, uint8_t *d, uint32_t s, GS &gs, PS2Memory *m, uint32_t up)\n"
+                "    {\n        VU1NativeLowerAccess::execLowerWord<W>(vu, d, s, gs, m, up);\n    }\n"
+                "}\n"
+                "#define BEN10_VU1_U(w) &ben10::vu1_native::inl::u<0x##w##u>\n"
+                "#define BEN10_VU1_L(w) &ben10::vu1_native::inl::l<0x##w##u>\n"
+                "#endif\n\n"
                 "namespace ben10::vu1_native::upper\n{\n";
         for (uint32_t u : blockUppers[f])
         {

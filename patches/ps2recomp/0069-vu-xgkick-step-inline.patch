@@ -1,0 +1,66 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] VU: the XGKICK step inline when the cycle only adds credit
+
+What it is for:
+  While an XGKICK transfer runs, every VU cycle called progressXgkick (out
+  of line): it adds one cycle of credit and moves a qword every second
+  cycle. Half the calls only added the credit. In the fight workloads
+  (findings/21 s.30) progressXgkick was about 5% of the VU time.
+
+The changes:
+  - VU1Interpreter::stepXgkick(), inline: the same early exits as
+    progressXgkick; if the credit after this cycle is still below two, it
+    adds it and returns; otherwise it calls progressXgkick, which adds it
+    and moves the qword as before.
+  - advanceOneCycle and flushPipelines' PATH1-only loop call stepXgkick.
+  Same credit, same copies, on the same cycles.
+
+How it was checked:
+  Linux: the VU1 replays (level and fight workloads, translated with and
+  without blocks, and interpreted) and the VU0 replay give the same
+  checksums (registers, flags, VU memory, GS output and cycle count);
+  ps2xTest 454/454 (findings/21 s.30).
+
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -593,6 +593,20 @@
+     void advanceTo(uint64_t targetCycle);
+     void flushPipelines();
+     void progressXgkick();
++    // progressXgkick's per-cycle step, inline: a cycle that only adds its
++    // credit (PATH1 moves a qword every other cycle) makes no call
++    // (findings/21 s.30).
++    void stepXgkick()
++    {
++        if (!m_xgkick.active || !m_activeVuData || m_activeVuDataSize == 0u)
++            return;
++        if (m_xgkick.cycleCredit + 1u < 2u)
++        {
++            ++m_xgkick.cycleCredit;
++            return;
++        }
++        progressXgkick();
++    }
+     void finishXgkick();
+     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
+     void markPairWrites(const DecodedInstructionPair &decoded);
+@@ -1335,7 +1349,7 @@
+     if (m_cycle >= m_nextCommitCycle)
+         commitReadyPipelines();
+     if (m_xgkick.active)
+-        progressXgkick();
++        stepXgkick();
+ }
+ 
+ // The flag instructions call this on every read, mostly with nothing due
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -617,7 +617,7 @@
+             {
+                 ++m_cycle;
+                 m_state.cycles = m_cycle;
+-                progressXgkick();
++                stepXgkick();
+             }
+             continue;
+         }

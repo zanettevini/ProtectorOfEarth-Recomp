@@ -35,7 +35,10 @@
    second, a barrier each time), fixed by leaving out identical passes
    (s.47, patch 0067): the maintainer rebuilds (`build-clang.bat`) and
    plays both levels again (`run-clang.bat`). Then the end of level 2 is
-   VU-bound: the VU block rewrite of findings/21 s.29.
+   VU-bound: findings/21 s.30 made the translated blocks run their
+   instructions inline (-9.4% VU instructions, patches 0068-0069); next,
+   block code that keeps the pipeline state in locals and computes FMAC
+   flags only where they are read (s.30, last point).
    Next on the worker (s.41): the GS dispatcher now polls before sleeping,
    so pushes skip the wake-up call (s.42, to measure on Windows); then the
    VU1 helpers (`materializeFlags`, `normalizeOperand`, `applyFmacSlow`,
@@ -142,7 +145,7 @@
    common VU0 macro operations (patches 0054-0056 fixed what they
    found). R27 (PCSX2 and the runtime disagree on exponent-255 floats)
    waits for the ps2autotests results.
-5. Send patches 0002-0067 upstream to PS2Recomp.
+5. Send patches 0002-0069 upstream to PS2Recomp.
 
 ## For the maintainer (when testing on Windows)
 

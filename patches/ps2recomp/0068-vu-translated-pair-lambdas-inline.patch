@@ -1,0 +1,92 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] VU: the translated pair's instruction lambdas forced inline (GCC/Clang)
+
+What it is for:
+  VU1NativeAccess hands execPairWith two lambdas per pair: one runs the
+  upper instruction, one the lower. Translated blocks now give it the
+  instruction itself inline (the port's tools/vu1_translate,
+  findings/21 s.30), but GCC then kept each lambda as a separate function
+  (about 1 KB of code each, called once per pair), so the pair step still
+  made a call per instruction and could not keep the VU state in registers
+  across it.
+
+The changes:
+  - PS2_VU_LAMBDA_INLINE: __attribute__((always_inline)) with GCC and
+    Clang (clang-cl included), nothing with MSVC (which cannot force a
+    lambda inline).
+  - The eight lambdas of VU1NativeAccess::execPairUpper,
+    execPairUpperLower, blockPairUpper and blockPairUpperLower carry it.
+  Same instructions, same order: only where the compiler puts the code.
+
+How it was checked:
+  Linux: the VU1 replays (level and fight workloads, translated with and
+  without blocks) and the VU0 replay give the same checksums (registers,
+  flags, VU memory, GS output and cycle count); ps2xTest 454/454
+  (findings/21 s.30).
+
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -20,6 +20,15 @@
+ #else
+ #define PS2_VU_FORCEINLINE inline __attribute__((always_inline))
+ #endif
++// The same for the lambdas that translated code hands to execPairWith (the
++// pair's upper and lower instruction): GCC kept them as separate functions
++// once the instruction itself was inlined into them (findings/21 s.30).
++// MSVC has no way to force a lambda inline.
++#if defined(_MSC_VER) && !defined(__clang__)
++#define PS2_VU_LAMBDA_INLINE
++#else
++#define PS2_VU_LAMBDA_INLINE __attribute__((always_inline))
++#endif
+ 
+ // The 4-lane loops of the executors and the FMAC model, fully unrolled on
+ // GCC and Clang (-O2 keeps them as loops): with a translated word's
+@@ -1429,9 +1438,9 @@
+         const uint32_t lowerWord = pair.lower;
+         const uint32_t upperWord = pair.upper;
+         return vu.execPairWith(
+-            pair, frame, [](VU1Interpreter &v)
++            pair, frame, [](VU1Interpreter &v) PS2_VU_LAMBDA_INLINE
+             { Upper(v); },
+-            [lowerWord, upperWord](VU1Interpreter &v, Frame &fr)
++            [lowerWord, upperWord](VU1Interpreter &v, Frame &fr) PS2_VU_LAMBDA_INLINE
+             { v.execLower(lowerWord, fr.vuData, fr.dataSize, *fr.gs, fr.memory, upperWord); },
+             VU1Interpreter::ConstTiming<P>{}, true);
+     }
+@@ -1443,9 +1452,9 @@
+     {
+         const uint32_t upperWord = pair.upper;
+         return vu.execPairWith(
+-            pair, frame, [](VU1Interpreter &v)
++            pair, frame, [](VU1Interpreter &v) PS2_VU_LAMBDA_INLINE
+             { Upper(v); },
+-            [upperWord](VU1Interpreter &v, Frame &fr)
++            [upperWord](VU1Interpreter &v, Frame &fr) PS2_VU_LAMBDA_INLINE
+             { Lower(v, fr.vuData, fr.dataSize, *fr.gs, fr.memory, upperWord); },
+             VU1Interpreter::ConstTiming<P>{}, true);
+     }
+@@ -1577,9 +1586,9 @@
+         const uint32_t lowerWord = P.lower;
+         const uint32_t upperWord = P.upper;
+         if (vu.execPairWith(
+-                P, frame, [](VU1Interpreter &v)
++                P, frame, [](VU1Interpreter &v) PS2_VU_LAMBDA_INLINE
+                 { runUpper<Upper, kElide>(v); },
+-                [lowerWord, upperWord](VU1Interpreter &v, Frame &fr)
++                [lowerWord, upperWord](VU1Interpreter &v, Frame &fr) PS2_VU_LAMBDA_INLINE
+                 { v.execLower(lowerWord, fr.vuData, fr.dataSize, *fr.gs, fr.memory, upperWord); },
+                 VU1Interpreter::MaskedTiming<P, kU0, kU1, kL0, kL1, kVi, kAcc>{}, true, true, true, kZeroWrite) == Result::Continue) [[likely]]
+             return true;
+@@ -1601,9 +1610,9 @@
+         }
+         const uint32_t upperWord = P.upper;
+         if (vu.execPairWith(
+-                P, frame, [](VU1Interpreter &v)
++                P, frame, [](VU1Interpreter &v) PS2_VU_LAMBDA_INLINE
+                 { runUpper<Upper, kElide>(v); },
+-                [upperWord](VU1Interpreter &v, Frame &fr)
++                [upperWord](VU1Interpreter &v, Frame &fr) PS2_VU_LAMBDA_INLINE
+                 { Lower(v, fr.vuData, fr.dataSize, *fr.gs, fr.memory, upperWord); },
+                 VU1Interpreter::MaskedTiming<P, kU0, kU1, kL0, kL1, kVi, kAcc>{}, true, true, true, kZeroWrite) == Result::Continue) [[likely]]
+             return true;
