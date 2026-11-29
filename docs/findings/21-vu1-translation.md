@@ -1290,3 +1290,19 @@ Fight workloads under callgrind, resolver left out, from s.35's 85.4 M.
 - Checked: the VU1 replays (level and fight; `--native` with and without
   blocks, `--core`, interpreted) and VU0 give the reference checksums; the
   game builds and reaches the first level.
+
+## 37. Loop blocks run again without the run loop (D17 step 8)
+
+- A block whose last pair is a static branch (B, BAL, IBxx; not JR/JALR)
+  back to its own first pair, with its delay slot in the block (s.33),
+  is a loop body: after the delay slot pair, if the PC is back at the
+  block's start, it runs the run loop's checks (`loopHead`) and starts
+  again (`goto again`) instead of returning. The run loop would do the
+  same checks and take the same function from its table, which is where
+  this call came from (the table does not change during a run); loopHead
+  run twice changes nothing. 36 blocks. `Native::atPc` reads the PC.
+- Fight workloads: 81.3 M -> 79.7 M VU instructions (-1.9%); translated
+  calls 41,004 -> 33,393 per pass. Since s.30: -25.9%; since s.29: -32.9%.
+- Checked: the VU1 replays (level and fight; with and without blocks) and
+  VU0 give the reference checksums; the game builds and reaches the first
+  level.

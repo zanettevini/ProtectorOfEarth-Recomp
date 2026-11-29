@@ -1602,6 +1602,10 @@ struct Native
     {
         vu.m_state.pc = pc >= frame.codeSize ? 0u : pc;
     }
+    // Whether the next pair the run loop would take is at pc (a block that
+    // loops back to its own start runs again without leaving; findings/21
+    // s.37).
+    static BEN10_VU_FORCEINLINE bool atPc(const Core &vu, uint32_t pc) { return vu.m_state.pc == pc; }
     // One body pair at kPc, as the run loop followed by the per-pair step
     // would run it, without what cannot happen inside a block:
     // - the run loop's commit check: the previous pair's cycle advance has

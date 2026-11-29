@@ -17,8 +17,8 @@
    window into the delay slot): 85.5 M, -20.5% since s.30. Step 8 started
    (s.35): the translated programs run on the port's own VU model
    (`src/vu/core`, patch 0075), so VU work no longer needs patch files.
-   First round of trimming the model's step for translated code (s.36):
-   81.3 M. Next in step 8: more of it (flag entries, the hazard maxes, the
+   First rounds of trimming the model's step for translated code (s.36,
+   s.37 loop blocks): 79.7 M. Next in step 8: more of it (flag entries, the hazard maxes, the
    per-cycle step), with `ben10_vu1_replay --core` and the interpreter as
    references. Step 7
    (captures of the level-2 end and the cave) needs the maintainer.

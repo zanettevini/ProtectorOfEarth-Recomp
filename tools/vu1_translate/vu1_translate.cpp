@@ -566,6 +566,7 @@ int main(int argc, char **argv)
     size_t noZeroResetPairs = 0;
     size_t knownNormalPairs = 0;
     size_t delayBlocks = 0;
+    size_t selfLoopBlocks = 0;
     // Whether a pair can write VF0 or VI0, asked of the interpreter's own
     // executors (Native::upperLowerMayWriteZeroRegs).
     const auto probeGsOwner = std::make_unique<GS>();
@@ -724,7 +725,32 @@ int main(int argc, char **argv)
         // The function goes to fb; the table of the body's writes (for a
         // body left early) is written before it.
         std::ostringstream fb;
-        fb << "    Result " << bid << "(Core &vu, Frame &frame)\n    {\n"
+        // A block whose last pair branches back to its start (a loop body,
+        // its delay slot included) runs again without going back to the
+        // run loop (findings/21 s.37): the run loop would run its checks
+        // (loopHead) and take this same function from the table, which is
+        // where this call came from.
+        bool selfLoop = false;
+        if (block.delay)
+        {
+            const auto &[ll, lu] = block.words[count - 1];
+            const uint32_t lop = ll >> 25;
+            const uint32_t lpc = block.pc + static_cast<uint32_t>(count - 1) * 8u;
+            const auto &ld = pairInfo.at({lpc, ll, lu}).decoded;
+            if ((lu & 0x80000000u) == 0u && ld.lowerUsage.pipeline == Core::PipelineBranch && lop != 0x24u && lop != 0x25u)
+            {
+                int32_t imm = static_cast<int32_t>(ll & 0x7FFu);
+                if (imm & 0x400)
+                    imm -= 0x800;
+                selfLoop = ((lpc + 8u + static_cast<uint32_t>(imm * 8)) & 0x3FFFu) == block.pc;
+            }
+        }
+        if (selfLoop)
+            ++selfLoopBlocks;
+        fb << "    Result " << bid << "(Core &vu, Frame &frame)\n    {\n";
+        if (selfLoop)
+            fb << "    again:\n";
+        fb
            << "        // A branch, delay slot or end pending, a body that could run past\n"
            << "        // the cycle budget, or a VF/VI/ACC write queued by an interpreted\n"
            << "        // pair: the first pair alone, as the run loop would run it.\n"
@@ -1097,9 +1123,27 @@ int main(int argc, char **argv)
                 o << st << " == Result::Break)\n"
                   << "            return Result::Break;\n"
                   << "        if (Native::loopHead(vu, frame) == Result::Break)\n"
-                  << "            return Result::Break;\n"
-                  << "        return ";
-                ordinaryStep(o, count);
+                  << "            return Result::Break;\n";
+                if (!selfLoop)
+                {
+                    o << "        return ";
+                    ordinaryStep(o, count);
+                }
+                else
+                {
+                    std::ostringstream ds;
+                    ordinaryStep(ds, count);
+                    std::string dt = ds.str();
+                    dt.pop_back();
+                    dt.pop_back();
+                    o << "        if (" << dt << " == Result::Break)\n"
+                      << "            return Result::Break;\n"
+                      << "        if (!Native::atPc(vu, 0x" << std::hex << block.pc << std::dec << "u))\n"
+                      << "            return Result::Continue;\n"
+                      << "        if (Native::loopHead(vu, frame) == Result::Break)\n"
+                      << "            return Result::Break;\n"
+                      << "        goto again;\n";
+                }
                 ++delayBlocks;
             }
         }
@@ -1194,7 +1238,8 @@ int main(int argc, char **argv)
 
     std::printf("vu1_translate: longest VF/VI write latency %u cycles\n", kMaxWriteLatency);
     std::printf("vu1_translate: %zu block body pairs with operands known to be normalised\n", knownNormalPairs);
-    std::printf("vu1_translate: %zu blocks run their delay slot pair\n", delayBlocks);
+    std::printf("vu1_translate: %zu blocks run their delay slot pair, %zu of them loop back to their start\n", delayBlocks,
+                selfLoopBlocks);
     std::printf("vu1_translate: %zu overlay entries, %zu distinct pairs (%zu also valid on VU0), %zu upper and %zu lower words, "
                 "%zu blocks of %zu pairs (%zu with flag results left out, %zu body pairs without the VF0/VI0 reset) -> %s\n",
                 entries.size(), n, vu0Pairs, upperFile.size(), lowerFile.size(), blocks.size(), blockPairs, elidedPairs,
