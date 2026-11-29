@@ -1,0 +1,261 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] VU: translated block bodies keep their ready cycles in locals
+
+What it is for:
+  Every pair of a translated block body (findings/21 s.24) recorded the
+  ready cycle of each lane it wrote in m_vfReady/m_viReady/m_accReady and
+  raised m_immediatePendingUntil, and the next pairs read them back from
+  memory. Inside a body nothing else reads those fields, so the block can
+  keep them itself (findings/21 s.31).
+
+The changes:
+  - execPairWith takes localMarks: the in-place VF/ACC writes and the
+    immediate VI write record neither their ready cycle nor the pending
+    mark (Timing::mark is a no-op for LocalTiming).
+  - VU1NativeAccess: noQueuedWrites (block entry condition: no VF/VI/ACC
+    write queued by an interpreted pair, so no write sequence is needed),
+    LocalTiming (the masked hazard check plus `extra`, the latest ready
+    cycle of an earlier body pair's write that the pair reads),
+    blockPairLocalUpperLower/blockPairLocalUpper, lastIssueCycle,
+    setVfReady/setViReady/setAccReady/notePending (what the body leaves
+    when it ends) and MarkRow/applyMarkRows (the same for a body left
+    early, from a per-block table of its writes in order).
+  The translator (tools/vu1_translate) emits the local arrays, the extra
+  terms, the end marks and the tables. Same stalls, same values in the
+  ready fields when the body ends (a ready cycle or pending mark already
+  passed behaves like any other passed one).
+
+How it was checked:
+  Linux: the VU1 replays (level and fight workloads, translated with and
+  without blocks, and interpreted) and the VU0 replay give the same
+  checksums (registers, flags, VU memory, GS output and cycle count);
+  ps2xTest 454/454 (findings/21 s.31).
+
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -439,10 +439,15 @@
+     // budget ends (a translated block body entered through
+     // VU1NativeAccess::blockCanEnterWithin), so the budget checks are left
+     // out.
++    // localMarks: a translated block body pair whose ready cycles the block
++    // keeps itself (findings/21 s.31): the in-place VF/ACC/VI writes record
++    // neither their ready cycle nor the pending mark here; the block writes
++    // both for its last writes when it leaves (VU1NativeAccess::blockPairLocal*).
++    // resetBranchBackup = false: see the reset of m_viBranchBackupValid.
+     template <class UpperExec, class LowerExec, class Timing>
+     StepResult execPairWith(const DecodedInstructionPair &decoded, RunFrame &frame, UpperExec upper, LowerExec lower,
+                             Timing timing, bool immediateWrites = false, bool blockBody = false, bool inBudget = false,
+-                            bool mayWriteZeroRegs = true);
++                            bool mayWriteZeroRegs = true, bool localMarks = false, bool resetBranchBackup = true);
+     struct DynamicTiming
+     {
+         const DecodedInstructionPair &decoded;
+@@ -1009,7 +1014,7 @@
+ template <class UpperExec, class LowerExec, class Timing>
+ PS2_VU_FORCEINLINE VU1Interpreter::StepResult VU1Interpreter::execPairWith(const DecodedInstructionPair &decoded, RunFrame &f, UpperExec upper, LowerExec lower,
+                                                                            Timing timing, bool immediateWrites, bool blockBody, bool inBudget,
+-                                                                           bool mayWriteZeroRegs)
++                                                                           bool mayWriteZeroRegs, bool localMarks, bool resetBranchBackup)
+ {
+     if (decoded.upperUsage.reserved || decoded.lowerUsage.reserved)
+     {
+@@ -1112,11 +1117,16 @@
+         lower(*this, f);
+     }
+ 
+-    m_viBranchBackupValid = false;
++    // resetBranchBackup = false: a block body pair after one that recorded
++    // no VI write for a branch, so the backup is not valid already (only
++    // branches read it; findings/21 s.31).
++    if (resetBranchBackup)
++        m_viBranchBackupValid = false;
+ 
+     if (hasUpperWrite && upperInPlace)
+     {
+-        noteVfWriteNow(upperWrite.reg, upperWrite.lanes,
++        if (!localMarks)
++            noteVfWriteNow(upperWrite.reg, upperWrite.lanes,
+                        decoded.upperUsage.vfLatency != 0u ? decoded.upperUsage.vfLatency : decoded.upperUsage.latency);
+     }
+     else if (hasUpperWrite)
+@@ -1134,7 +1144,8 @@
+     }
+     if (lowerInPlace)
+     {
+-        noteVfWriteNow(lowerWrite.reg, lowerWrite.lanes,
++        if (!localMarks)
++            noteVfWriteNow(lowerWrite.reg, lowerWrite.lanes,
+                        decoded.lowerUsage.vfLatency != 0u ? decoded.lowerUsage.vfLatency : decoded.lowerUsage.latency);
+     }
+     else if (hasDistinctLowerWrite)
+@@ -1151,7 +1162,8 @@
+     }
+     if (decoded.upperUsage.accWrite != 0u && accInPlace)
+     {
+-        noteAccWriteNow(decoded.upperUsage.accWrite, kAccForwardLatency);
++        if (!localMarks)
++            noteAccWriteNow(decoded.upperUsage.accWrite, kAccForwardLatency);
+     }
+     else if (decoded.upperUsage.accWrite != 0u)
+     {
+@@ -1184,9 +1196,12 @@
+             // it; m_immediatePendingUntil keeps the pipelines pending until
+             // the write would have committed (findings/21 s.25).
+             m_state.vi[writtenVi] = static_cast<int16_t>(newVi);
+-            if (m_viValid != 0u) // an older VI write (ILW) may be queued
++            // An older VI write (ILW) may be queued (not in a block body
++            // with localMarks: entered with none queued, and its pairs
++            // queue none).
++            if (!localMarks && m_viValid != 0u)
+                 m_viLatestWrite[writtenVi] = ++m_nextWriteSequence;
+-            if (latency > 1u && m_cycle + latency > m_immediatePendingUntil)
++            if (!localMarks && latency > 1u && m_cycle + latency > m_immediatePendingUntil)
+                 m_immediatePendingUntil = m_cycle + latency;
+         }
+         else
+@@ -1634,6 +1649,145 @@
+         return false;
+     }
+ 
++    // ---- Block bodies with their ready cycles in locals (findings/21 s.31)
++    // A block entered with no delayed VF/VI/ACC write queued (by interpreted
++    // pairs) runs its body pairs with localMarks: instead of recording each
++    // write's ready cycle in m_vfReady/m_viReady/m_accReady and the pending
++    // mark (m_immediatePendingUntil) pair by pair, the generated code keeps
++    // each body pair's issue cycle in a local array, waits on an earlier
++    // body pair's write through it (`extra`: the latest such ready cycle),
++    // and writes the last ready cycle of each register lane, and the
++    // pending mark, when the body ends (or leaves early: applyMarkRows).
++    // Reads of lanes no earlier body pair wrote still look at m_*Ready
++    // (the masks). Nothing else reads those fields during a body.
++    static PS2_VU_FORCEINLINE bool noQueuedWrites(const VU1Interpreter &vu)
++    {
++        return (vu.m_vfValid | vu.m_viValid | vu.m_accValid) == 0u;
++    }
++    template <const Pair &D, uint8_t kU0, uint8_t kU1, uint8_t kL0, uint8_t kL1, uint16_t kVi, uint8_t kAcc>
++    struct LocalTiming
++    {
++        uint64_t extra;
++        PS2_VU_FORCEINLINE uint64_t ready(const VU1Interpreter &vu) const
++        {
++            return std::max(extra, vu.template calculatePairReadyCycleMasked<D, kU0, kU1, kL0, kL1, kVi, kAcc>());
++        }
++        PS2_VU_FORCEINLINE void mark(VU1Interpreter &) const {}
++    };
++    template <void (*Upper)(VU1Interpreter &), LowerFn Lower, const Pair &P, uint32_t kPc, bool kFirst,
++              uint8_t kU0, uint8_t kU1, uint8_t kL0, uint8_t kL1, uint16_t kVi, uint8_t kAcc, bool kElide = false,
++              bool kZeroWrite = true, bool kResetBranch = true>
++    static PS2_VU_FORCEINLINE bool blockPairLocalUpperLower(VU1Interpreter &vu, Frame &frame, uint64_t extra)
++    {
++        if constexpr (!kFirst)
++        {
++            if (vu.m_stopRequested) [[unlikely]]
++            {
++                vu.m_state.pc = kPc;
++                return false;
++            }
++        }
++        const uint32_t upperWord = P.upper;
++        if (vu.execPairWith(
++                P, frame, [](VU1Interpreter &v) PS2_VU_LAMBDA_INLINE
++                { runUpper<Upper, kElide>(v); },
++                [upperWord](VU1Interpreter &v, Frame &fr) PS2_VU_LAMBDA_INLINE
++                { Lower(v, fr.vuData, fr.dataSize, *fr.gs, fr.memory, upperWord); },
++                LocalTiming<P, kU0, kU1, kL0, kL1, kVi, kAcc>{extra}, true, true, true, kZeroWrite, true, kResetBranch) == Result::Continue) [[likely]]
++            return true;
++        vu.m_state.pc = kPc;
++        return false;
++    }
++    template <void (*Upper)(VU1Interpreter &), const Pair &P, uint32_t kPc, bool kFirst,
++              uint8_t kU0, uint8_t kU1, uint8_t kL0, uint8_t kL1, uint16_t kVi, uint8_t kAcc, bool kElide = false,
++              bool kZeroWrite = true, bool kResetBranch = true>
++    static PS2_VU_FORCEINLINE bool blockPairLocalUpper(VU1Interpreter &vu, Frame &frame, uint64_t extra)
++    {
++        if constexpr (!kFirst)
++        {
++            if (vu.m_stopRequested) [[unlikely]]
++            {
++                vu.m_state.pc = kPc;
++                return false;
++            }
++        }
++        const uint32_t lowerWord = P.lower;
++        const uint32_t upperWord = P.upper;
++        if (vu.execPairWith(
++                P, frame, [](VU1Interpreter &v) PS2_VU_LAMBDA_INLINE
++                { runUpper<Upper, kElide>(v); },
++                [lowerWord, upperWord](VU1Interpreter &v, Frame &fr) PS2_VU_LAMBDA_INLINE
++                { v.execLower(lowerWord, fr.vuData, fr.dataSize, *fr.gs, fr.memory, upperWord); },
++                LocalTiming<P, kU0, kU1, kL0, kL1, kVi, kAcc>{extra}, true, true, true, kZeroWrite, true, kResetBranch) == Result::Continue) [[likely]]
++            return true;
++        vu.m_state.pc = kPc;
++        return false;
++    }
++    // The issue cycle of the pair that just ran (the step advanced one cycle).
++    static PS2_VU_FORCEINLINE uint64_t lastIssueCycle(const VU1Interpreter &vu) { return vu.m_cycle - 1u; }
++    // What the body's writes leave in m_*Ready and m_immediatePendingUntil.
++    template <uint8_t Reg, uint8_t Lanes>
++    static PS2_VU_FORCEINLINE void setVfReady(VU1Interpreter &vu, uint64_t ready)
++    {
++        if constexpr ((Lanes & 0x8u) != 0u) vu.m_vfReady[Reg][0] = ready;
++        if constexpr ((Lanes & 0x4u) != 0u) vu.m_vfReady[Reg][1] = ready;
++        if constexpr ((Lanes & 0x2u) != 0u) vu.m_vfReady[Reg][2] = ready;
++        if constexpr ((Lanes & 0x1u) != 0u) vu.m_vfReady[Reg][3] = ready;
++    }
++    template <uint8_t Reg>
++    static PS2_VU_FORCEINLINE void setViReady(VU1Interpreter &vu, uint64_t ready) { vu.m_viReady[Reg] = ready; }
++    template <uint8_t Lanes>
++    static PS2_VU_FORCEINLINE void setAccReady(VU1Interpreter &vu, uint64_t ready)
++    {
++        if constexpr ((Lanes & 0x8u) != 0u) vu.m_accReady[0] = ready;
++        if constexpr ((Lanes & 0x4u) != 0u) vu.m_accReady[1] = ready;
++        if constexpr ((Lanes & 0x2u) != 0u) vu.m_accReady[2] = ready;
++        if constexpr ((Lanes & 0x1u) != 0u) vu.m_accReady[3] = ready;
++    }
++    static PS2_VU_FORCEINLINE void notePending(VU1Interpreter &vu, uint64_t until)
++    {
++        if (until > vu.m_immediatePendingUntil)
++            vu.m_immediatePendingUntil = until;
++    }
++    // One write of a body pair, in the order markPairWritesConst and the
++    // pending marks of execPairWith take them (for a body left early).
++    struct MarkRow
++    {
++        uint8_t pair;    // body pair index
++        uint8_t kind;    // 0 VF, 1 VI, 2 ACC
++        uint8_t reg;     // VF or VI register
++        uint8_t lanes;   // VF/ACC lanes (x = 0x8); unused for VI
++        uint8_t latency; // ready cycle = issue + latency
++        uint8_t pending; // 1: also raises the pending mark to issue + latency
++    };
++    // The rows of the pairs before `pairs` (those that ran), in order.
++    static void applyMarkRows(VU1Interpreter &vu, const MarkRow *rows, size_t count, const uint64_t *issue, size_t pairs)
++    {
++        for (size_t r = 0; r < count; ++r)
++        {
++            const MarkRow &row = rows[r];
++            if (row.pair >= pairs)
++                break;
++            const uint64_t ready = issue[row.pair] + row.latency;
++            if (row.kind == 0u)
++            {
++                for (uint32_t c = 0; c < 4u; ++c)
++                    if ((row.lanes & (0x8u >> c)) != 0u)
++                        vu.m_vfReady[row.reg][c] = ready;
++            }
++            else if (row.kind == 1u)
++                vu.m_viReady[row.reg] = ready;
++            else
++            {
++                for (uint32_t c = 0; c < 4u; ++c)
++                    if ((row.lanes & (0x8u >> c)) != 0u)
++                        vu.m_accReady[c] = ready;
++            }
++            if (row.pending)
++                notePending(vu, ready);
++        }
++    }
++
+     // One upper instruction, inline: called with a constant word, the
+     // compiler keeps only that instruction's code.
+     static PS2_VU_FORCEINLINE void execUpper(VU1Interpreter &vu, uint32_t instr)

@@ -4,6 +4,10 @@
 
 0. **Order of work (decision D17):** the complete VU block rewrite
    (findings/21 s.30, steps 1-8 of D17), then native audio (B17, D12).
+   Step 1 done (findings/21 s.31, patch 0070: ready cycles in locals,
+   -1.1%); next, step 2 (exact early exits: the stop check only where a
+   stop can be raised) and step 3 (FMAC flags only where read, the
+   largest remaining cost).
    The GPU GS comes after the whole game is playable.
 
 1. **Next: faster translated VU code (decision D14, findings/21 s.11).**
@@ -149,7 +153,7 @@
    common VU0 macro operations (patches 0054-0056 fixed what they
    found). R27 (PCSX2 and the runtime disagree on exponent-255 floats)
    waits for the ps2autotests results.
-5. Send patches 0002-0069 upstream to PS2Recomp.
+5. Send patches 0002-0070 upstream to PS2Recomp.
 
 ## For the maintainer (when testing on Windows)
 

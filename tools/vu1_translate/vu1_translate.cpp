@@ -54,6 +54,7 @@
 #include "runtime/gs/gs_frontend.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -519,7 +520,7 @@ int main(int argc, char **argv)
         o << "};\n";
         // The ordinary per-pair step of pair i (the last pair, or the first
         // one when the block cannot be entered).
-        const auto ordinaryStep = [&](size_t i)
+        const auto ordinaryStep = [&](std::ostream &o, size_t i)
         {
             const auto &[lower, upper] = block.words[i];
             char un[16], ln[16];
@@ -600,19 +601,26 @@ int main(int argc, char **argv)
             bodyBound += 1u + (xgkick ? VU1NativeAccess::kMaxXgkickWait : latency);
         }
         bodyBound += bodyXgkick ? VU1NativeAccess::kMaxXgkickWait : VU1NativeAccess::kMaxPipelineLatency;
-        o << "    Result " << bid << "(VU1Interpreter &vu, Frame &frame)\n    {\n"
-          << "        // A branch, delay slot or end pending, or a body that could run\n"
-          << "        // past the cycle budget: the first pair alone, as the run loop\n"
-          << "        // would run it.\n"
-          << "        if (!VU1NativeAccess::blockCanEnterWithin<" << bodyBound << "u>(vu, frame))\n";
-        o << "            return ";
-        ordinaryStep(0);
-        // The latest write of each VF lane, VI register and ACC lane by an
-        // earlier pair of this block: its index and latency. A read whose
-        // latest write is at least that latency in pairs back cannot stall
-        // (pairs issue at least one cycle apart) and is left out of the
-        // pair's hazard check (MaskedTiming, findings/21 s.24). Reads with no
-        // write in the block yet depend on the state at entry: kept.
+        // The function goes to fb; the table of the body's writes (for a
+        // body left early) is written before it.
+        std::ostringstream fb;
+        fb << "    Result " << bid << "(VU1Interpreter &vu, Frame &frame)\n    {\n"
+           << "        // A branch, delay slot or end pending, a body that could run past\n"
+           << "        // the cycle budget, or a VF/VI/ACC write queued by an interpreted\n"
+           << "        // pair: the first pair alone, as the run loop would run it.\n"
+           << "        if (!VU1NativeAccess::blockCanEnterWithin<" << bodyBound << "u>(vu, frame) ||\n"
+           << "            !VU1NativeAccess::noQueuedWrites(vu))\n";
+        fb << "            return ";
+        ordinaryStep(fb, 0);
+        // Ready cycles in locals (findings/21 s.31): the body pairs run with
+        // localMarks, so the latest write of each VF lane, VI register and
+        // ACC lane by an earlier body pair is known here only: its index and
+        // latency. A read of a lane with such a write leaves the lane out of
+        // the hazard check (MaskedTiming); if the write may still be in
+        // flight (fewer pairs back than its latency; pairs issue at least
+        // one cycle apart) the pair waits for issue[index] + latency
+        // instead (`extra`), the cycle m_*Ready would have held. Reads with
+        // no write in the block yet depend on the state at entry: kept.
         struct LastWrite
         {
             bool valid = false;
@@ -622,14 +630,58 @@ int main(int argc, char **argv)
         LastWrite vfLast[32][4]{}, viLast[16]{}, accLast[4]{};
         const auto settled = [](const LastWrite &w, size_t j)
         { return w.valid && j - w.index >= w.latency; };
+        // (index, latency) of the in-flight writes a pair reads.
+        std::set<std::pair<size_t, uint32_t>> extra;
+        const auto note = [&](const LastWrite &w, size_t j)
+        {
+            if (w.valid && !settled(w, j))
+                extra.insert({w.index, w.latency});
+        };
         const auto vfMask = [&](const VU1Interpreter::VfAccess &a, size_t j)
         {
             uint8_t keep = 0;
             for (uint32_t bit = 0; bit < 4u; ++bit) // lane bit b is component 3 - b
-                if ((a.lanes & (1u << bit)) != 0u && !(a.reg == 0u || settled(vfLast[a.reg][3u - bit], j)))
+            {
+                if ((a.lanes & (1u << bit)) == 0u || a.reg == 0u)
+                    continue;
+                const LastWrite &w = vfLast[a.reg][3u - bit];
+                if (w.valid)
+                    note(w, j);
+                else
                     keep |= static_cast<uint8_t>(1u << bit);
+            }
             return keep;
         };
+        // For a set of (index, latency): the latest cycle, as an expression
+        // (for one latency the latest pair is enough: they issue in order).
+        const auto latest = [](const std::set<std::pair<size_t, uint32_t>> &terms)
+        {
+            std::map<uint32_t, size_t> byLatency;
+            for (const auto &[index, latency] : terms)
+                byLatency[latency] = std::max(byLatency[latency], index);
+            std::vector<std::string> parts;
+            for (const auto &[latency, index] : byLatency)
+                parts.push_back("issue[" + std::to_string(index) + "] + " + std::to_string(latency) + "u");
+            if (parts.empty())
+                return std::string("0u");
+            if (parts.size() == 1u)
+                return parts[0];
+            std::string e = "std::max({";
+            for (size_t k = 0; k < parts.size(); ++k)
+                e += (k ? ", " : "") + parts[k];
+            return e + "})";
+        };
+        struct Row
+        {
+            size_t pair;
+            uint32_t kind, reg, lanes, latency;
+            bool pending;
+        };
+        std::vector<Row> rows;
+        // Pending-mark writes: (index, latency).
+        std::vector<std::pair<size_t, uint32_t>> pendingWrites;
+        bool recordedBranch = false;
+        fb << "        [[maybe_unused]] uint64_t issue[" << (count - 1) << "];\n";
         for (size_t i = 0; i + 1 < count; ++i)
         {
             const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
@@ -638,70 +690,164 @@ int main(int argc, char **argv)
             std::snprintf(un, sizeof(un), "u%08X", upper);
             std::snprintf(ln, sizeof(ln), "l%08X", lower);
             const auto &d = pairInfo.at({pc, lower, upper}).decoded;
+            extra.clear();
             const uint8_t u0 = d.upperUsage.vfReadCount > 0u ? vfMask(d.upperUsage.vfRead[0], i) : 0u;
             const uint8_t u1 = d.upperUsage.vfReadCount > 1u ? vfMask(d.upperUsage.vfRead[1], i) : 0u;
             const uint8_t l0 = d.lowerUsage.vfReadCount > 0u ? vfMask(d.lowerUsage.vfRead[0], i) : 0u;
             const uint8_t l1 = d.lowerUsage.vfReadCount > 1u ? vfMask(d.lowerUsage.vfRead[1], i) : 0u;
             uint16_t vi = 0;
             for (uint32_t r = 1; r < 16u; ++r)
-                if (((d.upperUsage.viRead | d.lowerUsage.viRead) & (1u << r)) != 0u && !settled(viLast[r], i))
+            {
+                if (((d.upperUsage.viRead | d.lowerUsage.viRead) & (1u << r)) == 0u)
+                    continue;
+                if (viLast[r].valid)
+                    note(viLast[r], i);
+                else
                     vi |= static_cast<uint16_t>(1u << r);
+            }
             uint8_t acc = 0;
             for (uint32_t bit = 0; bit < 4u; ++bit)
-                if (((d.upperUsage.accRead | d.lowerUsage.accRead) & (1u << bit)) != 0u && !settled(accLast[3u - bit], i))
+            {
+                if (((d.upperUsage.accRead | d.lowerUsage.accRead) & (1u << bit)) == 0u)
+                    continue;
+                if (accLast[3u - bit].valid)
+                    note(accLast[3u - bit], i);
+                else
                     acc |= static_cast<uint8_t>(1u << bit);
+            }
+            const std::string extraExpr = latest(extra);
             // Then this pair's writes, as markPairWritesConst marks them
-            // (lower first, then upper, VI, ACC).
-            const auto markVf = [&](const VU1Interpreter::VfAccess &w, uint32_t latency)
+            // (lower first, then upper, VI, ACC), and which of them raise
+            // the pending mark in execPairWith (in-place VF writes: not the
+            // lower one when the upper writes the same register, nor the
+            // upper one then, whose writeVfNow still raises it itself; the
+            // VI write of latency above 1).
+            size_t firstRow = rows.size();
+            const auto markVf = [&](const VU1Interpreter::VfAccess &w, uint32_t latency, bool pending)
             {
                 for (uint32_t bit = 0; bit < 4u; ++bit)
                     if ((w.lanes & (1u << bit)) != 0u)
                         vfLast[w.reg][3u - bit] = {true, i, latency};
+                rows.push_back({i, 0u, w.reg, static_cast<uint32_t>(w.lanes & 0xFu), latency, pending});
+                if (pending)
+                    pendingWrites.push_back({i, latency});
             };
-            if (d.lowerUsage.vfWrite.reg != 0u && d.suppressedLowerVf != d.lowerUsage.vfWrite.reg)
-                markVf(d.lowerUsage.vfWrite, d.lowerUsage.vfLatency != 0u ? d.lowerUsage.vfLatency : d.lowerUsage.latency);
-            if (d.upperUsage.vfWrite.reg != 0u)
-                markVf(d.upperUsage.vfWrite, d.upperUsage.vfLatency != 0u ? d.upperUsage.vfLatency : d.upperUsage.latency);
+            const auto lw = d.lowerUsage.vfWrite;
+            const auto uw = d.upperUsage.vfWrite;
+            const bool hasUpperWrite = uw.reg != 0u;
+            if (lw.reg != 0u && d.suppressedLowerVf != lw.reg)
+                markVf(lw, d.lowerUsage.vfLatency != 0u ? d.lowerUsage.vfLatency : d.lowerUsage.latency,
+                       (!hasUpperWrite || lw.reg != uw.reg) && lw.lanes != 0u);
+            if (hasUpperWrite)
+                markVf(uw, d.upperUsage.vfLatency != 0u ? d.upperUsage.vfLatency : d.upperUsage.latency,
+                       lw.reg != uw.reg && uw.lanes != 0u);
+            const uint32_t viLatency = d.lowerUsage.viLatency != 0u ? d.lowerUsage.viLatency : d.lowerUsage.latency;
+            const uint32_t viWrites = d.lowerUsage.viWrite & 0xFFFEu;
             for (uint32_t r = 1; r < 16u; ++r)
-                if ((d.lowerUsage.viWrite & (1u << r)) != 0u)
-                    viLast[r] = {true, i, d.lowerUsage.viLatency != 0u ? d.lowerUsage.viLatency : d.lowerUsage.latency};
-            for (uint32_t bit = 0; bit < 4u; ++bit)
-                if ((d.upperUsage.accWrite & (1u << bit)) != 0u)
-                    accLast[3u - bit] = {true, i, 1u}; // kAccForwardLatency
+                if ((viWrites & (1u << r)) != 0u)
+                {
+                    viLast[r] = {true, i, viLatency};
+                    // (execPairWith writes only the lowest one at issue)
+                    const bool pending = r == static_cast<uint32_t>(std::countr_zero(viWrites)) && viLatency > 1u;
+                    rows.push_back({i, 1u, r, 0u, viLatency, pending});
+                    if (pending)
+                        pendingWrites.push_back({i, viLatency});
+                }
+            if ((d.upperUsage.accWrite & 0xFu) != 0u)
+            {
+                for (uint32_t bit = 0; bit < 4u; ++bit)
+                    if ((d.upperUsage.accWrite & (1u << bit)) != 0u)
+                        accLast[3u - bit] = {true, i, 1u}; // kAccForwardLatency
+                // (its pending mark, issue + 1, has passed by the next pair)
+                rows.push_back({i, 2u, 0u, static_cast<uint32_t>(d.upperUsage.accWrite & 0xFu), 1u, false});
+            }
+            const bool writes = rows.size() != firstRow;
             // Whether the pair can write VF0 or VI0 (the step resets them
             // after such a pair only; findings/20 s.33).
             const bool zeroWrite = mayWriteZero(lower, upper);
             if (!zeroWrite)
                 ++noZeroResetPairs;
+            // The VI branch backup (recordViWriteForBranch) is only valid
+            // after a pair that records one; pair i resets it only if the
+            // previous body pair may have (or i is the first one).
+            const bool resetBranch = i == 0u || recordedBranch;
+            recordedBranch = d.lowerUsage.delaysNextBranchRead && viWrites != 0u;
             char masks[128];
-            std::snprintf(masks, sizeof(masks), ", 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu%s%s", u0, u1, l0, l1, vi, acc,
-                          elide[i] || !zeroWrite ? (elide[i] ? ", true" : ", false") : "", zeroWrite ? "" : ", false");
+            std::snprintf(masks, sizeof(masks), ", 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, %s, %s, %s", u0, u1, l0, l1, vi, acc,
+                          elide[i] ? "true" : "false", zeroWrite ? "true" : "false", resetBranch ? "true" : "false");
             if ((upper & 0x80000000u) != 0u)
-                o << "        if (!VU1NativeAccess::blockPairUpper<BEN10_VU1_U(" << (un + 1) << "), k_" << bid << "_" << i
-                  << ", 0x" << std::hex << pc << std::dec << "u, " << (i == 0 ? "true" : "false") << masks << ">(vu, frame))\n";
+                fb << "        if (!VU1NativeAccess::blockPairLocalUpper<BEN10_VU1_U(" << (un + 1) << "), k_" << bid << "_" << i
+                   << ", 0x" << std::hex << pc << std::dec << "u, " << (i == 0 ? "true" : "false") << masks << ">(vu, frame, "
+                   << extraExpr << "))\n";
             else
-                o << "        if (!VU1NativeAccess::blockPairUpperLower<BEN10_VU1_U(" << (un + 1)
-                  << "), BEN10_VU1_L(" << (ln + 1) << "), k_" << bid << "_" << i
-                  << ", 0x" << std::hex << pc << std::dec << "u, " << (i == 0 ? "true" : "false") << masks << ">(vu, frame))\n";
-            o << "            return Result::Break;\n";
+                fb << "        if (!VU1NativeAccess::blockPairLocalUpperLower<BEN10_VU1_U(" << (un + 1)
+                   << "), BEN10_VU1_L(" << (ln + 1) << "), k_" << bid << "_" << i
+                   << ", 0x" << std::hex << pc << std::dec << "u, " << (i == 0 ? "true" : "false") << masks << ">(vu, frame, "
+                   << extraExpr << "))\n";
+            // Left before pair i ran (a stop request): the writes of pairs
+            // 0 .. i-1, from the table.
+            if (i > 0u && firstRow > 0u)
+                fb << "        {\n            VU1NativeAccess::applyMarkRows(vu, kRows_" << bid << ", " << firstRow << "u, issue, "
+                   << i << "u);\n            return Result::Break;\n        }\n";
+            else
+                fb << "            return Result::Break;\n";
+            if (writes)
+                fb << "        issue[" << i << "] = VU1NativeAccess::lastIssueCycle(vu);\n";
         }
+        // What the body leaves in m_*Ready: each lane's latest write; and the
+        // pending mark: the in-flight writes (a ready cycle or pending mark
+        // already passed behaves as any other passed one: the fields are
+        // only compared with the current cycle or maxed).
+        {
+            const size_t done = count - 1; // body pairs run
+            for (uint32_t r = 1; r < 32u; ++r)
+            {
+                std::map<std::pair<size_t, uint32_t>, uint32_t> groups; // (index, latency) -> lanes
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if (vfLast[r][c].valid)
+                        groups[{vfLast[r][c].index, vfLast[r][c].latency}] |= 0x8u >> c;
+                for (const auto &[w, lanes] : groups)
+                    fb << "        VU1NativeAccess::setVfReady<" << r << "u, 0x" << std::hex << lanes << std::dec << "u>(vu, issue["
+                       << w.first << "] + " << w.second << "u);\n";
+            }
+            for (uint32_t r = 1; r < 16u; ++r)
+                if (viLast[r].valid)
+                    fb << "        VU1NativeAccess::setViReady<" << r << "u>(vu, issue[" << viLast[r].index << "] + "
+                       << viLast[r].latency << "u);\n";
+            {
+                std::map<std::pair<size_t, uint32_t>, uint32_t> groups;
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if (accLast[c].valid)
+                        groups[{accLast[c].index, accLast[c].latency}] |= 0x8u >> c;
+                for (const auto &[w, lanes] : groups)
+                    fb << "        VU1NativeAccess::setAccReady<0x" << std::hex << lanes << std::dec << "u>(vu, issue[" << w.first
+                       << "] + " << w.second << "u);\n";
+            }
+            std::set<std::pair<size_t, uint32_t>> inFlight;
+            for (const auto &[index, latency] : pendingWrites)
+                if (done - index < latency)
+                    inFlight.insert({index, latency});
+            if (!inFlight.empty())
+                fb << "        VU1NativeAccess::notePending(vu, " << latest(inFlight) << ");\n";
+        }
+        if (!rows.empty() && count > 2u)
+        {
+            o << "    const VU1NativeAccess::MarkRow kRows_" << bid << "[] = {";
+            for (const Row &r : rows)
+                o << "{" << r.pair << "u, " << r.kind << "u, " << r.reg << "u, 0x" << std::hex << r.lanes << std::dec << "u, "
+                  << r.latency << "u, " << (r.pending ? 1 : 0) << "u}, ";
+            o << "};\n";
+        }
+        o << fb.str();
         // The last pair: the run loop's checks, then the ordinary step.
         {
             const size_t i = count - 1;
             const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
-            const auto &[lower, upper] = block.words[i];
-            char un[16], ln[16];
-            std::snprintf(un, sizeof(un), "u%08X", upper);
-            std::snprintf(ln, sizeof(ln), "l%08X", lower);
-            (void)lower;
-            (void)upper;
-            (void)un;
-            (void)ln;
             o << "        VU1NativeAccess::blockSetPc(vu, frame, 0x" << std::hex << pc << std::dec << "u);\n"
               << "        if (VU1NativeAccess::loopHead(vu, frame) == Result::Break)\n"
               << "            return Result::Break;\n"
               << "        return ";
-            ordinaryStep(i);
+            ordinaryStep(o, i);
         }
         o << "    }\n";
         blockTables[f] << "        {0x" << std::hex << block.pc << std::dec << "u, " << count << "u, kWords_" << bid << ", &" << bid

@@ -1022,3 +1022,53 @@ the timing model and is left for a decision of its own.
   keep the pipeline state in locals (issue cycles, pending writes, flag
   entries) and write it back at the block's exits, and the FMAC flags
   computed only where something reads them; that is the next VU step.
+
+## 31. Block bodies keep their ready cycles in locals (patch 0070; D17 step 1)
+
+- D17 step 1. A block body pair (s.24) recorded the ready cycle of each
+  lane it wrote (`m_vfReady`, `m_viReady`, `m_accReady`) and raised the
+  pending mark (`m_immediatePendingUntil`), and the next pairs read them
+  back. Inside a body nothing else reads those fields: they are only
+  maxed with the current cycle by a pair's hazard check, and the pending
+  mark is only compared with the current cycle (`pipelinesPending`,
+  `flushPipelines`).
+- Patch 0070 and `tools/vu1_translate`:
+  - A block is entered as before, and only with no VF/VI/ACC write
+    queued (`noQueuedWrites`; queued writes come from interpreted pairs
+    only, as translated pairs write at issue). Otherwise its first pair
+    runs alone, as when the block cannot be entered.
+  - Body pairs run with `localMarks` (`blockPairLocal*`): the in-place
+    writes record neither ready cycle nor pending mark, and the VI write
+    skips the queued-write check. The block keeps each writing pair's
+    issue cycle in a local array (`issue[i]`).
+  - A read of a lane that an earlier body pair wrote leaves the lane out
+    of the hazard check; if that write may still be in flight (fewer
+    pairs back than its latency) the pair waits for `issue[i] + latency`
+    (`LocalTiming::extra`), the cycle the field would have held. Reads of
+    lanes the body has not written yet still check the fields.
+  - When the body ends, each lane's last write sets its field
+    (`setVfReady`, `setViReady`, `setAccReady`; a plain assignment, as
+    the pair step did), and the writes still in flight raise the pending
+    mark (`notePending`). A cycle already passed behaves like any other
+    passed one, so the writes already due are left out of the pending
+    mark. A body left early (a stop request, which only an error report
+    sets) applies its writes so far from a per-block table
+    (`MarkRow`, `applyMarkRows`), in the pair step's order.
+  - The VI branch backup (`m_viBranchBackupValid`, read by branches only)
+    is reset by a body pair only if the pair before it may have recorded
+    one (or it is the first pair): the flag is then already false.
+- Fight workloads under callgrind (three passes, resolver 57.4 M left
+  out): 107.5 M -> 106.3 M VU instructions (-1.1%). Most of the bookkeeping
+  saved is spent again on the issue-cycle stores (about 2 M): the ready
+  fields were cheap, and the cost is elsewhere. What now leads the line
+  tally: the FMAC flag computation (the SSE compares, masks and
+  `movemask` of `fmacFlagsFast` and the flag entries, about a fifth of the
+  VU work), then the per-cycle step (`advanceOneCycle`: cycle, commit
+  check, XGKICK), the stop check of every body pair and the loop's
+  checks between blocks. D17 step 3 (FMAC flags only where read) is the
+  largest of the remaining steps.
+- Checked: the VU1 replays (level and fight workloads; translated with
+  and without blocks, and interpreted) and the VU0 replay give the
+  reference checksums; ps2xTest 454/454; patches 0001-0070 give exactly
+  the patched tree on a clean checkout; the game builds and reaches the
+  first level.
