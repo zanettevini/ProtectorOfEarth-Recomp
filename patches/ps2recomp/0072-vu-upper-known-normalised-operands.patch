@@ -1,0 +1,203 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] VU: translated upper instructions may skip normalising operands known to be normalised
+
+What it is for:
+  Every FMAC instruction normalises FS, FT and ACC (exponent 0 to a signed
+  zero, 255 to the largest finite value) before it computes. In a
+  translated block many operands are the result of an earlier FMAC
+  instruction of the same block, which is normalised already, so
+  normalising it again changes nothing (findings/21 s.32).
+
+The changes:
+  - execUpperT takes kKnownNormal (default 0, as before): bit 0 FS, bit 1
+    FT (for the broadcast forms the broadcast lane), bit 2 ACC; an operand
+    with its bit set is copied as it is instead of normalised.
+  - VU1NativeAccess::execUpperWordKnown<W, N>: the same as execUpperWord
+    with kKnownNormal = N.
+  The translator (tools/vu1_translate) sets a bit only for the FMAC
+  arithmetic words (those that end in applyFmacDest/applyFmacDestAcc,
+  whose results and flags use only the lanes they write) and only if every
+  lane the instruction writes (all four for OPMULA/OPMSUB) was last written
+  in the block by such an instruction (an FMAC result is in the normal
+  range, or normalised) or is VF0.
+
+How it was checked:
+  Linux: the VU1 replays (level and fight workloads, translated with and
+  without blocks, and interpreted) and the VU0 replay give the same
+  checksums (registers, flags, VU memory, GS output and cycle count);
+  ps2xTest 454/454 (findings/21 s.32).
+
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -521,7 +521,12 @@
+     void execUpperOutOfLine(uint32_t instr);
+     // The upper executor for any word (kConst false) or for the word kInstr
+     // known at build time (runtime/ps2_vu1_upper_inl.h).
+-    template <bool kConst, uint32_t kInstr>
++    // kKnownNormal (translated code, findings/21 s.32): operands the
++    // translator found already normalised (an FMAC result of the same
++    // block in every lane the instruction writes), read without
++    // normalising them again: bit 0 FS, bit 1 FT (the broadcast lane for
++    // the broadcast forms), bit 2 ACC.
++    template <bool kConst, uint32_t kInstr, uint8_t kKnownNormal = 0u>
+     void execUpperT(uint32_t instr);
+     void execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint32_t upperInstr);
+     // The same, inline (runtime/ps2_vu1_lower_inl.h, not included here).
+@@ -1805,6 +1810,12 @@
+     {
+         vu.execUpperT<true, kWord>(kWord);
+     }
++    // The same with operands known to be normalised (execUpperT).
++    template <uint32_t kWord, uint8_t kKnownNormal>
++    static PS2_VU_FORCEINLINE void execUpperWordKnown(VU1Interpreter &vu)
++    {
++        vu.execUpperT<true, kWord, kKnownNormal>(kWord);
++    }
+     static Pair decode(const VU1Interpreter &vu, const uint8_t *vuCode, uint32_t pc)
+     {
+         return vu.decodeInstructionPair(vuCode, pc);
+--- a/ps2xRuntime/include/runtime/ps2_vu1_upper_inl.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1_upper_inl.h
+@@ -74,13 +74,16 @@
+ // interpreter (kConst false), only the known word's own case otherwise.
+ #define PS2_VU_UPPER_CASE(...) \
+     (!kConst || ps2_vu1_upper_detail::valueIn(ps2_vu1_upper_detail::upperOp(kInstr), {__VA_ARGS__}))
++// The broadcast lane of FT, normalised (as is when kKnownNormal says so).
++#define PS2_VU_BROADCAST_FT(lane) \
++    (((kKnownNormal & 0x2u) != 0u) ? m_state.vf[ft][(lane) & 3u] : broadcast(m_state.vf[ft], (lane)))
+ #define PS2_VU_UPPER_SPECIAL_CASE(...) \
+     (!kConst || ps2_vu1_upper_detail::valueIn(ps2_vu1_upper_detail::upperSpecialOp(kInstr), {__VA_ARGS__}))
+ 
+ // ============================================================================
+ // Upper instructions (FMAC pipeline)
+ // ============================================================================
+-template <bool kConst, uint32_t kInstr>
++template <bool kConst, uint32_t kInstr, uint8_t kKnownNormal>
+ PS2_VU_FORCEINLINE void VU1Interpreter::execUpperT(uint32_t instrArg)
+ {
+     using namespace ps2_vu1_upper_detail;
+@@ -98,10 +101,22 @@
+     float normalizedVs[4];
+     float normalizedVt[4];
+     float normalizedAcc[4];
+-    // The same as normalizeOperand per lane, four lanes at a time.
+-    ps2_vu1_fmac_detail::normalizeOperands4(m_state.vf[fs], normalizedVs);
+-    ps2_vu1_fmac_detail::normalizeOperands4(m_state.vf[ft], normalizedVt);
+-    ps2_vu1_fmac_detail::normalizeOperands4(m_state.acc, normalizedAcc);
++    // The same as normalizeOperand per lane, four lanes at a time; an
++    // operand known to be normalised already (kKnownNormal: in the lanes
++    // the instruction writes, the only ones its result and flags use) is
++    // copied as it is.
++    if constexpr ((kKnownNormal & 0x1u) != 0u)
++        std::memcpy(normalizedVs, m_state.vf[fs], sizeof(normalizedVs));
++    else
++        ps2_vu1_fmac_detail::normalizeOperands4(m_state.vf[fs], normalizedVs);
++    if constexpr ((kKnownNormal & 0x2u) != 0u)
++        std::memcpy(normalizedVt, m_state.vf[ft], sizeof(normalizedVt));
++    else
++        ps2_vu1_fmac_detail::normalizeOperands4(m_state.vf[ft], normalizedVt);
++    if constexpr ((kKnownNormal & 0x4u) != 0u)
++        std::memcpy(normalizedAcc, m_state.acc, sizeof(normalizedAcc));
++    else
++        ps2_vu1_fmac_detail::normalizeOperands4(m_state.acc, normalizedAcc);
+     const float *vs = normalizedVs;
+     const float *vt = normalizedVt;
+     const float *acc = normalizedAcc;
+@@ -118,7 +133,7 @@
+     case 0x03: // ADDbc
+         if constexpr (PS2_VU_UPPER_CASE(0x00, 0x01, 0x02, 0x03))
+         {
+-            float bc = broadcast(m_state.vf[ft], op & 3);
++            float bc = PS2_VU_BROADCAST_FT(op & 3);
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] + bc;
+@@ -132,7 +147,7 @@
+     case 0x07: // SUBbc
+         if constexpr (PS2_VU_UPPER_CASE(0x04, 0x05, 0x06, 0x07))
+         {
+-            float bc = broadcast(m_state.vf[ft], op & 3);
++            float bc = PS2_VU_BROADCAST_FT(op & 3);
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] - bc;
+@@ -146,7 +161,7 @@
+     case 0x0B: // MADDbc
+         if constexpr (PS2_VU_UPPER_CASE(0x08, 0x09, 0x0A, 0x0B))
+         {
+-            float bc = broadcast(m_state.vf[ft], op & 3);
++            float bc = PS2_VU_BROADCAST_FT(op & 3);
+             const float ops[4] = {bc, bc, bc, bc}; // the product operands (applyFmacDest)
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+@@ -161,7 +176,7 @@
+     case 0x0F: // MSUBbc
+         if constexpr (PS2_VU_UPPER_CASE(0x0C, 0x0D, 0x0E, 0x0F))
+         {
+-            float bc = broadcast(m_state.vf[ft], op & 3);
++            float bc = PS2_VU_BROADCAST_FT(op & 3);
+             const float ops[4] = {bc, bc, bc, bc}; // the product operands (applyFmacDest)
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+@@ -205,7 +220,7 @@
+     case 0x1B: // MULbc
+         if constexpr (PS2_VU_UPPER_CASE(0x18, 0x19, 0x1A, 0x1B))
+         {
+-            float bc = broadcast(m_state.vf[ft], op & 3);
++            float bc = PS2_VU_BROADCAST_FT(op & 3);
+             const float ops[4] = {bc, bc, bc, bc}; // the product operands (applyFmacDest)
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+@@ -445,7 +460,7 @@
+             case 0x03: // ADDAbc
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x00, 0x01, 0x02, 0x03))
+                 {
+-                    float bc = broadcast(m_state.vf[ft], specialOp & 3);
++                    float bc = PS2_VU_BROADCAST_FT(specialOp & 3);
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] + bc;
+@@ -459,7 +474,7 @@
+             case 0x07: // SUBAbc
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x04, 0x05, 0x06, 0x07))
+                 {
+-                    float bc = broadcast(m_state.vf[ft], specialOp & 3);
++                    float bc = PS2_VU_BROADCAST_FT(specialOp & 3);
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] - bc;
+@@ -473,7 +488,7 @@
+             case 0x0B: // MADDAbc
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x08, 0x09, 0x0A, 0x0B))
+                 {
+-                    float bc = broadcast(m_state.vf[ft], specialOp & 3);
++                    float bc = PS2_VU_BROADCAST_FT(specialOp & 3);
+                     const float ops[4] = {bc, bc, bc, bc}; // the product operands (applyFmacDest)
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+@@ -488,7 +503,7 @@
+             case 0x0F: // MSUBAbc
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x0C, 0x0D, 0x0E, 0x0F))
+                 {
+-                    float bc = broadcast(m_state.vf[ft], specialOp & 3);
++                    float bc = PS2_VU_BROADCAST_FT(specialOp & 3);
+                     const float ops[4] = {bc, bc, bc, bc}; // the product operands (applyFmacDest)
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+@@ -611,7 +626,7 @@
+             case 0x1B: // MULAbc
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x18, 0x19, 0x1A, 0x1B))
+                 {
+-                    float bc = broadcast(m_state.vf[ft], specialOp & 3);
++                    float bc = PS2_VU_BROADCAST_FT(specialOp & 3);
+                     const float ops[4] = {bc, bc, bc, bc}; // the product operands (applyFmacDest)
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+@@ -859,6 +874,7 @@
+ 
+ #undef PS2_VU_UPPER_CASE
+ #undef PS2_VU_UPPER_SPECIAL_CASE
++#undef PS2_VU_BROADCAST_FT
+ 
+ PS2_VU_FORCEINLINE void VU1Interpreter::execUpper(uint32_t instr)
+ {

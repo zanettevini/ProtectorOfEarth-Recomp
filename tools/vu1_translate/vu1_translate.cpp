@@ -358,6 +358,93 @@ int main(int argc, char **argv)
         }
     }
 
+    // The longest time from a pair's issue until a VF, VI or ACC result it
+    // writes is due (the cycle it marks in m_vfReady/m_viReady/m_accReady),
+    // over every instruction the decoder knows, for VU1 and VU0
+    // (findings/21 s.32). The latency fields depend only on the opcode
+    // fields, so one word per opcode is enough: every lower opcode (bits
+    // 31:25, and the 11 special bits of the 0x40 form) with a NOP upper, and
+    // every upper opcode (bits 10:0 hold the opcode and the special bits)
+    // with a NOP lower, the other fields set to registers 1-3 and all lanes.
+    // A result written before a block is entered is then due at most
+    // kMaxWriteLatency - 1 cycles after the block's first pair can issue.
+    uint32_t kMaxWriteLatency = 1u; // ACC: forwarded to the next pair
+    {
+        std::vector<uint8_t> probeCode(16u, 0u);
+        const auto writeLatency = [&](const VU1Interpreter &unit, uint32_t lower, uint32_t upper)
+        {
+            std::memcpy(probeCode.data(), &lower, 4);
+            std::memcpy(probeCode.data() + 4, &upper, 4);
+            const VU1Interpreter::DecodedInstructionPair d = VU1NativeAccess::decode(unit, probeCode.data(), 0u);
+            uint32_t m = 0;
+            const auto vfLat = [](const VU1Interpreter::InstructionUsage &u)
+            { return u.vfLatency != 0u ? u.vfLatency : u.latency; };
+            if (d.lowerUsage.vfWrite.reg != 0u)
+                m = std::max<uint32_t>(m, vfLat(d.lowerUsage));
+            if (d.upperUsage.vfWrite.reg != 0u)
+                m = std::max<uint32_t>(m, vfLat(d.upperUsage));
+            if ((d.lowerUsage.viWrite & 0xFFFEu) != 0u)
+                m = std::max<uint32_t>(m, d.lowerUsage.viLatency != 0u ? d.lowerUsage.viLatency : d.lowerUsage.latency);
+            return m;
+        };
+        constexpr uint32_t kNopUpper = 0x000002FFu, kNopLower = 0x8000033Cu;
+        constexpr uint32_t kLowerFields = (1u << 21) | (2u << 16) | (3u << 11); // dest/ft-it/fs-is
+        constexpr uint32_t kUpperFields = (0xFu << 21) | (2u << 16) | (1u << 11);
+        for (const VU1Interpreter *unit : {static_cast<const VU1Interpreter *>(&vu), static_cast<const VU1Interpreter *>(&vu0)})
+        {
+            for (uint32_t op = 0; op < 128u; ++op)
+                for (uint32_t low = 0; low < (op == 0x40u ? 2048u : 1u); ++low)
+                {
+                    const uint32_t lowBits = op == 0x40u ? low : 0x1u; // 0x1: a small immediate
+                    kMaxWriteLatency = std::max(kMaxWriteLatency,
+                                                writeLatency(*unit, (op << 25) | (0xFu << 21) | (2u << 16) | (3u << 11) | lowBits, kNopUpper));
+                    kMaxWriteLatency = std::max(kMaxWriteLatency,
+                                                writeLatency(*unit, (op << 25) | kLowerFields | lowBits, kNopUpper));
+                }
+            for (uint32_t low = 0; low < 2048u; ++low)
+                kMaxWriteLatency = std::max(kMaxWriteLatency, writeLatency(*unit, kNopLower, kUpperFields | low));
+        }
+        if (kMaxWriteLatency > VU1NativeAccess::kMaxPipelineLatency)
+        {
+            std::fprintf(stderr, "vu1_translate: a write latency of %u is above kMaxPipelineLatency\n", kMaxWriteLatency);
+            return 1;
+        }
+    }
+
+    // The upper words execUpperT runs through applyFmacDest/applyFmacDestAcc
+    // (FMAC arithmetic: the ADD/SUB/MUL/MADD/MSUB families and OPMULA/
+    // OPMSUB), with the operands they read (findings/21 s.32).
+    struct FmacForm
+    {
+        bool arith = false;
+        bool opForm = false;   // OPMULA/OPMSUB
+        bool fullFt = false;   // reads FT in every lane it writes
+        int broadcast = -1;    // reads FT's lane (component) only
+        bool readsAcc = false; // MADD/MSUB families, OPMSUB
+    };
+    const auto fmacForm = [](uint32_t upperWord)
+    {
+        FmacForm f;
+        const uint32_t op = upperWord & 0x3Fu;
+        const bool special = op >= 0x3Cu;
+        const uint32_t o = special ? ((upperWord & 3u) | ((upperWord >> 4) & 0x7Cu)) : op;
+        // The same opcode numbers in both groups, except OPMSUB (0x2E,
+        // reads ACC) and OPMULA (special 0x2E, does not).
+        const bool bc = o <= 0x0Fu || (o >= 0x18u && o <= 0x1Bu);
+        const bool qi = o == 0x1Cu || o == 0x1Eu || (o >= 0x20u && o <= 0x27u);
+        const bool full = o == 0x28u || o == 0x29u || o == 0x2Au || o == 0x2Cu || o == 0x2Du || o == 0x2Eu;
+        if (!(bc || qi || full))
+            return f;
+        f.arith = true;
+        f.opForm = o == 0x2Eu;
+        f.fullFt = full;
+        if (bc)
+            f.broadcast = static_cast<int>(o & 3u);
+        f.readsAcc = (o >= 0x08u && o <= 0x0Fu) || o == 0x21u || o == 0x23u || o == 0x25u || o == 0x27u || o == 0x29u ||
+                     o == 0x2Du || (o == 0x2Eu && !special);
+        return f;
+    };
+
     // ---- Blocks (findings/21 s.24) ----------------------------------------
     // A block is a straight-line run of pairs of one overlay chunk, starting
     // at a leader: the chunk's first pair, a static branch target, or the
@@ -458,6 +545,7 @@ int main(int argc, char **argv)
     size_t blockPairs = 0;
     size_t elidedPairs = 0;
     size_t noZeroResetPairs = 0;
+    size_t knownNormalPairs = 0;
     // Whether a pair can write VF0 or VI0, asked of the interpreter's own
     // executors (VU1NativeAccess::upperLowerMayWriteZeroRegs).
     const auto probeGsOwner = std::make_unique<GS>();
@@ -620,7 +708,12 @@ int main(int argc, char **argv)
         // flight (fewer pairs back than its latency; pairs issue at least
         // one cycle apart) the pair waits for issue[index] + latency
         // instead (`extra`), the cycle m_*Ready would have held. Reads with
-        // no write in the block yet depend on the state at entry: kept.
+        // no write in the block yet depend on the state at entry: kept for
+        // the first pairs only. A write from before the block issued at
+        // least a cycle before the block's first pair and is due at most
+        // kMaxWriteLatency cycles after it issued; pair j issues at least j
+        // cycles after the first one, so from j = kMaxWriteLatency - 1 on
+        // such a read cannot stall (findings/21 s.32).
         struct LastWrite
         {
             bool valid = false;
@@ -647,7 +740,7 @@ int main(int argc, char **argv)
                 const LastWrite &w = vfLast[a.reg][3u - bit];
                 if (w.valid)
                     note(w, j);
-                else
+                else if (j + 1u < kMaxWriteLatency)
                     keep |= static_cast<uint8_t>(1u << bit);
             }
             return keep;
@@ -681,6 +774,14 @@ int main(int argc, char **argv)
         // Pending-mark writes: (index, latency).
         std::vector<std::pair<size_t, uint32_t>> pendingWrites;
         bool recordedBranch = false;
+        // Lanes known to hold a normalised value (findings/21 s.32): VF0,
+        // and the lanes an FMAC arithmetic instruction of this block wrote
+        // last (applyFmacDest: its result is normalised, or within the
+        // normal range). Nothing is known about the others at entry.
+        bool knownVf[32][4]{};
+        bool knownAcc[4]{};
+        for (uint32_t c = 0; c < 4u; ++c)
+            knownVf[0][c] = true;
         fb << "        [[maybe_unused]] uint64_t issue[" << (count - 1) << "];\n";
         for (size_t i = 0; i + 1 < count; ++i)
         {
@@ -702,7 +803,7 @@ int main(int argc, char **argv)
                     continue;
                 if (viLast[r].valid)
                     note(viLast[r], i);
-                else
+                else if (i + 1u < kMaxWriteLatency)
                     vi |= static_cast<uint16_t>(1u << r);
             }
             uint8_t acc = 0;
@@ -712,10 +813,40 @@ int main(int argc, char **argv)
                     continue;
                 if (accLast[3u - bit].valid)
                     note(accLast[3u - bit], i);
-                else
+                else if (i + 1u < kMaxWriteLatency)
                     acc |= static_cast<uint8_t>(1u << bit);
             }
             const std::string extraExpr = latest(extra);
+            // Operands of this pair's upper instruction known to be normalised
+            // (execUpperT's kKnownNormal), in the lanes it writes.
+            const FmacForm form = fmacForm(upper);
+            uint8_t knownNormal = 0;
+            if (form.arith)
+            {
+                const uint32_t destMask = (upper >> 21) & 0xFu;
+                const uint32_t need = form.opForm ? 0xFu : destMask; // OPMULA/OPMSUB: lanes permuted
+                const auto knownLanes = [&](const bool lanes[4])
+                {
+                    for (uint32_t c = 0; c < 4u; ++c)
+                        if ((need & (0x8u >> c)) != 0u && !lanes[c])
+                            return false;
+                    return true;
+                };
+                const uint32_t fsReg = (upper >> 11) & 0x1Fu, ftReg = (upper >> 16) & 0x1Fu;
+                if (need != 0u && knownLanes(knownVf[fsReg]))
+                    knownNormal |= 0x1u;
+                if (form.broadcast >= 0 ? knownVf[ftReg][form.broadcast] : (form.fullFt && need != 0u && knownLanes(knownVf[ftReg])))
+                    knownNormal |= 0x2u;
+                if (form.readsAcc && need != 0u && knownLanes(knownAcc))
+                    knownNormal |= 0x4u;
+                if (knownNormal != 0u)
+                    ++knownNormalPairs;
+            }
+            char upperRef[64];
+            if (knownNormal != 0u)
+                std::snprintf(upperRef, sizeof(upperRef), "BEN10_VU1_UN(%08X, %u)", upper, knownNormal);
+            else
+                std::snprintf(upperRef, sizeof(upperRef), "BEN10_VU1_U(%08X)", upper);
             // Then this pair's writes, as markPairWritesConst marks them
             // (lower first, then upper, VI, ACC), and which of them raise
             // the pending mark in execPairWith (in-place VF writes: not the
@@ -772,16 +903,32 @@ int main(int argc, char **argv)
             // previous body pair may have (or i is the first one).
             const bool resetBranch = i == 0u || recordedBranch;
             recordedBranch = d.lowerUsage.delaysNextBranchRead && viWrites != 0u;
+            // What this pair leaves normalised: lanes the lower instruction
+            // writes are not known; the upper's FMAC arithmetic result is,
+            // unless the lower instruction writes the same register.
+            if (d.lowerUsage.vfWrite.reg != 0u)
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if ((d.lowerUsage.vfWrite.lanes & (0x8u >> c)) != 0u)
+                        knownVf[d.lowerUsage.vfWrite.reg][c] = false;
+            if (d.upperUsage.vfWrite.reg != 0u)
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if ((d.upperUsage.vfWrite.lanes & (0x8u >> c)) != 0u)
+                        knownVf[d.upperUsage.vfWrite.reg][c] = form.arith && d.lowerUsage.vfWrite.reg != d.upperUsage.vfWrite.reg;
+            for (uint32_t c = 0; c < 4u; ++c)
+                if ((d.upperUsage.accWrite & (0x8u >> c)) != 0u)
+                    knownAcc[c] = form.arith;
+            for (uint32_t c = 0; c < 4u; ++c)
+                knownVf[0][c] = true; // VF0 is reset to (0, 0, 0, 1) after a write
             char masks[128];
             std::snprintf(masks, sizeof(masks), ", 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, %s, %s, %s", u0, u1, l0, l1, vi, acc,
                           elide[i] ? "true" : "false", zeroWrite ? "true" : "false", resetBranch ? "true" : "false");
             if ((upper & 0x80000000u) != 0u)
-                fb << "        if (!VU1NativeAccess::blockPairLocalUpper<BEN10_VU1_U(" << (un + 1) << "), k_" << bid << "_" << i
+                fb << "        if (!VU1NativeAccess::blockPairLocalUpper<" << upperRef << ", k_" << bid << "_" << i
                    << ", 0x" << std::hex << pc << std::dec << "u, " << (i == 0 ? "true" : "false") << masks << ">(vu, frame, "
                    << extraExpr << "))\n";
             else
-                fb << "        if (!VU1NativeAccess::blockPairLocalUpperLower<BEN10_VU1_U(" << (un + 1)
-                   << "), BEN10_VU1_L(" << (ln + 1) << "), k_" << bid << "_" << i
+                fb << "        if (!VU1NativeAccess::blockPairLocalUpperLower<" << upperRef
+                   << ", BEN10_VU1_L(" << (ln + 1) << "), k_" << bid << "_" << i
                    << ", 0x" << std::hex << pc << std::dec << "u, " << (i == 0 ? "true" : "false") << masks << ">(vu, frame, "
                    << extraExpr << "))\n";
             // Left before pair i ran (a stop request): the writes of pairs
@@ -868,16 +1015,20 @@ int main(int argc, char **argv)
                 "// which keeps its memory per file within bounds (findings/19 s.11).\n"
                 "#if defined(_MSC_VER) && !defined(__clang__)\n"
                 "#define BEN10_VU1_U(w) &ben10::vu1_native::upper::u##w\n"
+                "#define BEN10_VU1_UN(w, n) &ben10::vu1_native::upper::u##w\n"
                 "#define BEN10_VU1_L(w) &ben10::vu1_native::lower::l##w\n"
                 "#else\n"
                 "namespace ben10::vu1_native::inl\n{\n"
                 "    template <uint32_t W>\n"
                 "    inline __attribute__((always_inline)) void u(VU1Interpreter &vu) { VU1NativeAccess::execUpperWord<W>(vu); }\n"
+                "    template <uint32_t W, uint8_t N>\n"
+                "    inline __attribute__((always_inline)) void un(VU1Interpreter &vu) { VU1NativeAccess::execUpperWordKnown<W, N>(vu); }\n"
                 "    template <uint32_t W>\n"
                 "    inline __attribute__((always_inline)) void l(VU1Interpreter &vu, uint8_t *d, uint32_t s, GS &gs, PS2Memory *m, uint32_t up)\n"
                 "    {\n        VU1NativeLowerAccess::execLowerWord<W>(vu, d, s, gs, m, up);\n    }\n"
                 "}\n"
                 "#define BEN10_VU1_U(w) &ben10::vu1_native::inl::u<0x##w##u>\n"
+                "#define BEN10_VU1_UN(w, n) &ben10::vu1_native::inl::un<0x##w##u, n>\n"
                 "#define BEN10_VU1_L(w) &ben10::vu1_native::inl::l<0x##w##u>\n"
                 "#endif\n\n"
                 "namespace ben10::vu1_native::upper\n{\n";
@@ -930,6 +1081,8 @@ int main(int argc, char **argv)
     index << "    };\n    const size_t kTableCount = " << kFileCount << ";\n}\n";
     std::ofstream(outDir / "vu1_native_index.cpp") << index.str();
 
+    std::printf("vu1_translate: longest VF/VI write latency %u cycles\n", kMaxWriteLatency);
+    std::printf("vu1_translate: %zu block body pairs with operands known to be normalised\n", knownNormalPairs);
     std::printf("vu1_translate: %zu overlay entries, %zu distinct pairs (%zu also valid on VU0), %zu upper and %zu lower words, "
                 "%zu blocks of %zu pairs (%zu with flag results left out, %zu body pairs without the VF0/VI0 reset) -> %s\n",
                 entries.size(), n, vu0Pairs, upperFile.size(), lowerFile.size(), blocks.size(), blockPairs, elidedPairs,

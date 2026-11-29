@@ -1,0 +1,507 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] VU: FMAC product operands taken from the executor, broadcast lane normalised once
+
+What it is for:
+  A product or product-sum upper instruction (MUL*, MADD*, MSUB*, OPMULA,
+  OPMSUB) normalised its operands for the arithmetic, and then
+  applyFmacDest read and normalised them again from the registers
+  (fmacProductOperands4) for the flag fast-path check. And the
+  broadcast forms normalised the whole FT register and then the broadcast
+  lane again. In translated code that is a sizeable share of every FMAC
+  pair (findings/21 s.32).
+
+The changes:
+  - applyFmacDest/applyFmacDestAcc take the product operands
+    (opLeft/opRight, default nullptr: read from the registers as before);
+    the executor passes the arrays it computed the result from (the
+    normalised FS, and the normalised FT or the broadcast value in each
+    lane; OPMULA/OPMSUB in fmacProductOperands4's lane order).
+  - The broadcast forms take the lane from the register itself
+    (broadcast normalises it), not from the normalised copy: the same
+    value (normalising twice gives what normalising once does), and the
+    four-lane copy is no longer needed there.
+  The registers do not change between the two reads, so the operands are
+  the same values.
+
+How it was checked:
+  Linux: the VU1 replays (level and fight workloads, translated with and
+  without blocks, and interpreted) and the VU0 replay give the same
+  checksums (registers, flags, VU memory, GS output and cycle count);
+  ps2xTest 454/454 (findings/21 s.32).
+
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -535,8 +535,12 @@
+     void applyDestAcc(const float *result, uint8_t dest);
+     bool fmacFlagsFast(const float *result, uint8_t dest, bool productSum, bool operands,
+                        const float *productLeft, const float *productRight);
+-    void applyFmacDest(float *dst, float *result, uint8_t dest);
+-    void applyFmacDestAcc(float *result, uint8_t dest);
++    // opLeft/opRight: the product operands (normalised) of a product or
++    // product-sum instruction, as its executor already has them (nullptr:
++    // read from the registers, fmacProductOperands4; findings/21 s.32).
++    void applyFmacDest(float *dst, float *result, uint8_t dest, const float *opLeft = nullptr,
++                       const float *opRight = nullptr);
++    void applyFmacDestAcc(float *result, uint8_t dest, const float *opLeft = nullptr, const float *opRight = nullptr);
+     // productLeft/productRight: the product operands of a product-sum
+     // instruction, read once by applyFmacDest (nullptr: read here).
+     void normalizeFmacResult(float *result, uint8_t dest, uint8_t laneFlags[4],
+--- a/ps2xRuntime/include/runtime/ps2_vu1_fmac_inl.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1_fmac_inl.h
+@@ -686,51 +686,85 @@
+     updateFmacFlags(laneFlags, dest, calculateFmacProductSticky(dest, productSum ? left : nullptr, productSum ? right : nullptr));
+ }
+ 
+-PS2_VU_FMAC_INLINE void VU1Interpreter::applyFmacDest(float *dst, float *result, uint8_t dest)
++PS2_VU_FMAC_INLINE void VU1Interpreter::applyFmacDest(float *dst, float *result, uint8_t dest, const float *opLeft,
++                                                       const float *opRight)
+ {
+     // The product operands of a product-sum instruction, read once for the
+     // fast-path check and the sticky flags (the registers do not change in
+     // between; findings/21 s.17). For a plain product they are read only if
+     // a lane is outside the plain range, for the zero-result case
+-    // (findings/21 s.23).
++    // (findings/21 s.23). Given by the executor (opLeft/opRight), they are
++    // not read again (findings/21 s.32).
+     float left[4]{};
+     float right[4]{};
++    const float *pl = left;
++    const float *pr = right;
+     const uint32_t word = m_currentUpperInstruction;
+     const bool productSum = ps2_vu1_fmac_detail::isProductSum(word);
+     if (productSum)
+-        fmacProductOperands4(left, right);
+-    if (!fmacFlagsFast(result, dest, productSum, productSum, left, right)) [[unlikely]]
++    {
++        if (opLeft)
++        {
++            pl = opLeft;
++            pr = opRight;
++        }
++        else
++            fmacProductOperands4(left, right);
++    }
++    if (!fmacFlagsFast(result, dest, productSum, productSum, pl, pr)) [[unlikely]]
+     {
+         bool done = false;
+         if (ps2_vu1_fmac_detail::isPlainProduct(word))
+         {
+-            fmacProductOperands4(left, right);
+-            done = fmacFlagsFast(result, dest, false, true, left, right);
++            if (opLeft)
++            {
++                pl = opLeft;
++                pr = opRight;
++            }
++            else
++                fmacProductOperands4(left, right);
++            done = fmacFlagsFast(result, dest, false, true, pl, pr);
+         }
+         if (!done)
+-            applyFmacSlow(result, dest, productSum, left, right);
++            applyFmacSlow(result, dest, productSum, pl, pr);
+     }
+     applyDest(dst, result, dest);
+ }
+ 
+-PS2_VU_FMAC_INLINE void VU1Interpreter::applyFmacDestAcc(float *result, uint8_t dest)
++PS2_VU_FMAC_INLINE void VU1Interpreter::applyFmacDestAcc(float *result, uint8_t dest, const float *opLeft, const float *opRight)
+ {
+     float left[4]{};
+     float right[4]{};
++    const float *pl = left;
++    const float *pr = right;
+     const uint32_t word = m_currentUpperInstruction;
+     const bool productSum = ps2_vu1_fmac_detail::isProductSum(word);
+     if (productSum)
+-        fmacProductOperands4(left, right);
+-    if (!fmacFlagsFast(result, dest, productSum, productSum, left, right)) [[unlikely]]
++    {
++        if (opLeft)
++        {
++            pl = opLeft;
++            pr = opRight;
++        }
++        else
++            fmacProductOperands4(left, right);
++    }
++    if (!fmacFlagsFast(result, dest, productSum, productSum, pl, pr)) [[unlikely]]
+     {
+         bool done = false;
+         if (ps2_vu1_fmac_detail::isPlainProduct(word))
+         {
+-            fmacProductOperands4(left, right);
+-            done = fmacFlagsFast(result, dest, false, true, left, right);
++            if (opLeft)
++            {
++                pl = opLeft;
++                pr = opRight;
++            }
++            else
++                fmacProductOperands4(left, right);
++            done = fmacFlagsFast(result, dest, false, true, pl, pr);
+         }
+         if (!done)
+-            applyFmacSlow(result, dest, productSum, left, right);
++            applyFmacSlow(result, dest, productSum, pl, pr);
+     }
+     applyDestAcc(result, dest);
+ }
+--- a/ps2xRuntime/include/runtime/ps2_vu1_upper_inl.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1_upper_inl.h
+@@ -118,7 +118,7 @@
+     case 0x03: // ADDbc
+         if constexpr (PS2_VU_UPPER_CASE(0x00, 0x01, 0x02, 0x03))
+         {
+-            float bc = broadcast(vt, op & 3);
++            float bc = broadcast(m_state.vf[ft], op & 3);
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] + bc;
+@@ -132,7 +132,7 @@
+     case 0x07: // SUBbc
+         if constexpr (PS2_VU_UPPER_CASE(0x04, 0x05, 0x06, 0x07))
+         {
+-            float bc = broadcast(vt, op & 3);
++            float bc = broadcast(m_state.vf[ft], op & 3);
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] - bc;
+@@ -146,11 +146,12 @@
+     case 0x0B: // MADDbc
+         if constexpr (PS2_VU_UPPER_CASE(0x08, 0x09, 0x0A, 0x0B))
+         {
+-            float bc = broadcast(vt, op & 3);
++            float bc = broadcast(m_state.vf[ft], op & 3);
++            const float ops[4] = {bc, bc, bc, bc}; // the product operands (applyFmacDest)
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] + vs[c] * bc;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, vs, ops);
+             return;
+         }
+         return;
+@@ -160,11 +161,12 @@
+     case 0x0F: // MSUBbc
+         if constexpr (PS2_VU_UPPER_CASE(0x0C, 0x0D, 0x0E, 0x0F))
+         {
+-            float bc = broadcast(vt, op & 3);
++            float bc = broadcast(m_state.vf[ft], op & 3);
++            const float ops[4] = {bc, bc, bc, bc}; // the product operands (applyFmacDest)
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] - vs[c] * bc;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, vs, ops);
+             return;
+         }
+         return;
+@@ -203,21 +205,23 @@
+     case 0x1B: // MULbc
+         if constexpr (PS2_VU_UPPER_CASE(0x18, 0x19, 0x1A, 0x1B))
+         {
+-            float bc = broadcast(vt, op & 3);
++            float bc = broadcast(m_state.vf[ft], op & 3);
++            const float ops[4] = {bc, bc, bc, bc}; // the product operands (applyFmacDest)
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] * bc;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, vs, ops);
+             return;
+         }
+         return;
+     case 0x1C: // MULq
+         if constexpr (PS2_VU_UPPER_CASE(0x1C))
+         {
++            const float ops[4] = {q, q, q, q}; // the product operands (applyFmacDest)
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] * q;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, vs, ops);
+             return;
+         }
+         return;
+@@ -234,10 +238,11 @@
+     case 0x1E: // MULi
+         if constexpr (PS2_VU_UPPER_CASE(0x1E))
+         {
++            const float ops[4] = {i, i, i, i}; // the product operands (applyFmacDest)
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] * i;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, vs, ops);
+             return;
+         }
+         return;
+@@ -264,10 +269,11 @@
+     case 0x21: // MADDq
+         if constexpr (PS2_VU_UPPER_CASE(0x21))
+         {
++            const float ops[4] = {q, q, q, q}; // the product operands (applyFmacDest)
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] + vs[c] * q;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, vs, ops);
+             return;
+         }
+         return;
+@@ -284,10 +290,11 @@
+     case 0x23: // MADDi
+         if constexpr (PS2_VU_UPPER_CASE(0x23))
+         {
++            const float ops[4] = {i, i, i, i}; // the product operands (applyFmacDest)
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] + vs[c] * i;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, vs, ops);
+             return;
+         }
+         return;
+@@ -304,10 +311,11 @@
+     case 0x25: // MSUBq
+         if constexpr (PS2_VU_UPPER_CASE(0x25))
+         {
++            const float ops[4] = {q, q, q, q}; // the product operands (applyFmacDest)
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] - vs[c] * q;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, vs, ops);
+             return;
+         }
+         return;
+@@ -324,10 +332,11 @@
+     case 0x27: // MSUBi
+         if constexpr (PS2_VU_UPPER_CASE(0x27))
+         {
++            const float ops[4] = {i, i, i, i}; // the product operands (applyFmacDest)
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] - vs[c] * i;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, vs, ops);
+             return;
+         }
+         return;
+@@ -347,7 +356,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] + vs[c] * vt[c];
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, vs, vt);
+             return;
+         }
+         return;
+@@ -357,7 +366,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] * vt[c];
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, vs, vt);
+             return;
+         }
+         return;
+@@ -387,7 +396,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] - vs[c] * vt[c];
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, vs, vt);
+             return;
+         }
+         return;
+@@ -398,7 +407,9 @@
+             result[1] = acc[1] - vs[2] * vt[0];
+             result[2] = acc[2] - vs[0] * vt[1];
+             result[3] = 0.0f;
+-            applyFmacDest(vd, result, dest);
++            const float opLeft[4] = {vs[1], vs[2], vs[0], vs[3]}; // as fmacProductOperands4
++            const float opRight[4] = {vt[2], vt[0], vt[1], vt[3]};
++            applyFmacDest(vd, result, dest, opLeft, opRight);
+             return;
+         }
+         return;
+@@ -434,7 +445,7 @@
+             case 0x03: // ADDAbc
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x00, 0x01, 0x02, 0x03))
+                 {
+-                    float bc = broadcast(vt, specialOp & 3);
++                    float bc = broadcast(m_state.vf[ft], specialOp & 3);
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] + bc;
+@@ -448,7 +459,7 @@
+             case 0x07: // SUBAbc
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x04, 0x05, 0x06, 0x07))
+                 {
+-                    float bc = broadcast(vt, specialOp & 3);
++                    float bc = broadcast(m_state.vf[ft], specialOp & 3);
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] - bc;
+@@ -462,11 +473,12 @@
+             case 0x0B: // MADDAbc
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x08, 0x09, 0x0A, 0x0B))
+                 {
+-                    float bc = broadcast(vt, specialOp & 3);
++                    float bc = broadcast(m_state.vf[ft], specialOp & 3);
++                    const float ops[4] = {bc, bc, bc, bc}; // the product operands (applyFmacDest)
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] + vs[c] * bc;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, vs, ops);
+                     return;
+                 }
+                 return;
+@@ -476,11 +488,12 @@
+             case 0x0F: // MSUBAbc
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x0C, 0x0D, 0x0E, 0x0F))
+                 {
+-                    float bc = broadcast(vt, specialOp & 3);
++                    float bc = broadcast(m_state.vf[ft], specialOp & 3);
++                    const float ops[4] = {bc, bc, bc, bc}; // the product operands (applyFmacDest)
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] - vs[c] * bc;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, vs, ops);
+                     return;
+                 }
+                 return;
+@@ -598,21 +611,23 @@
+             case 0x1B: // MULAbc
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x18, 0x19, 0x1A, 0x1B))
+                 {
+-                    float bc = broadcast(vt, specialOp & 3);
++                    float bc = broadcast(m_state.vf[ft], specialOp & 3);
++                    const float ops[4] = {bc, bc, bc, bc}; // the product operands (applyFmacDest)
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] * bc;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, vs, ops);
+                     return;
+                 }
+                 return;
+             case 0x1C: // MULAq
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x1C))
+                 {
++                    const float ops[4] = {q, q, q, q}; // the product operands (applyFmacDest)
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] * q;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, vs, ops);
+                     return;
+                 }
+                 return;
+@@ -629,10 +644,11 @@
+             case 0x1E: // MULAi
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x1E))
+                 {
++                    const float ops[4] = {i, i, i, i}; // the product operands (applyFmacDest)
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] * i;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, vs, ops);
+                     return;
+                 }
+                 return;
+@@ -683,10 +699,11 @@
+             case 0x21: // MADDAq
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x21))
+                 {
++                    const float ops[4] = {q, q, q, q}; // the product operands (applyFmacDest)
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] + vs[c] * q;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, vs, ops);
+                     return;
+                 }
+                 return;
+@@ -703,10 +720,11 @@
+             case 0x23: // MADDAi
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x23))
+                 {
++                    const float ops[4] = {i, i, i, i}; // the product operands (applyFmacDest)
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] + vs[c] * i;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, vs, ops);
+                     return;
+                 }
+                 return;
+@@ -723,10 +741,11 @@
+             case 0x25: // MSUBAq
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x25))
+                 {
++                    const float ops[4] = {q, q, q, q}; // the product operands (applyFmacDest)
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] - vs[c] * q;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, vs, ops);
+                     return;
+                 }
+                 return;
+@@ -743,10 +762,11 @@
+             case 0x27: // MSUBAi
+                 if constexpr (PS2_VU_UPPER_SPECIAL_CASE(0x27))
+                 {
++                    const float ops[4] = {i, i, i, i}; // the product operands (applyFmacDest)
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] - vs[c] * i;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, vs, ops);
+                     return;
+                 }
+                 return;
+@@ -766,7 +786,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] + vs[c] * vt[c];
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, vs, vt);
+                     return;
+                 }
+                 return;
+@@ -776,7 +796,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] * vt[c];
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, vs, vt);
+                     return;
+                 }
+                 return;
+@@ -796,7 +816,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] - vs[c] * vt[c];
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, vs, vt);
+                     return;
+                 }
+                 return;
+@@ -807,7 +827,9 @@
+                     result[1] = vs[2] * vt[0];
+                     result[2] = vs[0] * vt[1];
+                     result[3] = 0.0f;
+-                    applyFmacDestAcc(result, dest);
++                    const float opLeft[4] = {vs[1], vs[2], vs[0], vs[3]}; // as fmacProductOperands4
++                    const float opRight[4] = {vt[2], vt[0], vt[1], vt[3]};
++                    applyFmacDestAcc(result, dest, opLeft, opRight);
+                     return;
+                 }
+                 return;

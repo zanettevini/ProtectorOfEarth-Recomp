@@ -1080,3 +1080,52 @@ the timing model and is left for a decision of its own.
   the XGKICK step runs on every cycle (`advanceOneCycle`) and a transfer
   is in progress at most block entries in a fight (s.30), so the check is
   needed after almost every pair anyway. Next: step 3.
+
+## 32. Hazard checks bounded at entry, FMAC operands normalised once (patches 0071-0072; D17 step 3)
+
+Fight workloads under callgrind, three passes, the resolver (57.4 M)
+left out, after s.31: 106.3 M VU instructions. The hottest block
+(`b39E8`, 26 pairs, a fifth of the VU work) cost about 107 instructions
+per pair; a per-line tally of that block showed where.
+
+- Hazard checks at block entry (`tools/vu1_translate` only): a body pair
+  still checked every lane it reads that no earlier body pair wrote,
+  against the ready cycle left from before the block. Such a write issued
+  at least one cycle before the block's first pair and is due at most its
+  latency later; pair j of the body issues at least j cycles after the
+  first one. The translator now finds the longest VF/VI write latency of
+  any instruction (it decodes one word per lower and upper opcode, with
+  registers 1-3 and all lanes, for VU1 and VU0): 4 cycles. So from the
+  fourth body pair on, those lanes are left out of the check too.
+  106.3 M -> 101.4 M (-4.6%).
+- Patch 0071: a product or product-sum instruction (MUL*, MADD*, MSUB*,
+  OPMULA, OPMSUB) normalised its operands for the arithmetic and then
+  `applyFmacDest` read and normalised them again from the registers for
+  the flag fast-path check (`fmacProductOperands4`); now the executor
+  passes the arrays it computed with. The broadcast forms normalised the
+  whole FT register and then the broadcast lane once more; they now take
+  the lane from the register (normalising twice gives what normalising
+  once does). 101.4 M -> 95.4 M (-6.0%).
+- Patch 0072: an FMAC arithmetic result is in the normal range or
+  normalised (`applyFmacDest`), so normalising it again as an operand
+  changes nothing. The translator tracks, per VF lane and ACC lane, whether
+  the lane was last written in the block by such an instruction (lower
+  writes make a lane unknown; VF0 is always known), and gives the upper
+  executor `kKnownNormal` (FS, FT or its broadcast lane, ACC) when every
+  lane the instruction writes is known (all four for OPMULA/OPMSUB, whose
+  lanes are permuted); results and flags use only the lanes written.
+  1,622 body pairs qualify. 95.4 M -> 92.8 M (-2.7%).
+- Together with s.31: 107.5 M -> 92.8 M (-13.7%).
+- What is left is spread out: the pair step (`execPairWith`, 3.8%), the
+  upper executor (3.7%), the per-cycle step (`advanceOneCycle` 3.5%,
+  `stepXgkick`/`progressXgkick` 3.6%), flag entries and their
+  application (`appendFmacFlagEntry`, `materializeFlags`, about 6%), the
+  run loop between blocks (`run`, `loopHead`, about 3.5%), the issue-cycle
+  stores of s.31 (1.3%). Next: D17 step 4 (blocks chained in generated
+  code, no return to the run loop between them) and step 5 (the XGKICK
+  step as an event, not a check on every cycle).
+- Checked: the VU1 replays (level and fight workloads; translated with
+  and without blocks, and interpreted) and the VU0 replay give the
+  reference checksums; ps2xTest 454/454; patches 0001-0072 give exactly
+  the patched tree on a clean checkout; the game builds and reaches the
+  first level.
