@@ -236,4 +236,9 @@ Each decision: what, why, alternatives, and status
 - **Instead of**: the GPU (Vulkan) GS right after the VU: left until the
   whole game can be played, so that every level's effects can be recorded
   and compared (the GS on the CPU stays the exact reference).
+- **Update (maintainer, 2026-11-29)**: the VU rewrite stops after step 8's
+  first rounds ([findings/21](findings/21-vu1-translation.md) s.35-38: the
+  programs run on the port's own VU model, both levels at 30-31 fps for
+  97.5% of the time on Windows); the smaller VU optimisations and step 7
+  (captures of the level-2 end) are left for later. Native audio is next.
 

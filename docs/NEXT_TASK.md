@@ -2,29 +2,16 @@
 
 ## For the agent
 
-0. **Order of work (decision D17):** the complete VU block rewrite
-   (findings/21 s.30, steps 1-8 of D17), then native audio (B17, D12).
-   Step 1 done (findings/21 s.31, patch 0070: ready cycles in locals,
-   -1.1%); step 2 (exact early exits) left as it is (s.31: the XGKICK
-   step can raise a stop on any cycle); next, step 3 (FMAC flags only
-   where read, the largest remaining cost: about a fifth of the VU work
-   with the operand checks). Step 3 done as s.32 (patches 0071-0072 and
-   the translator's entry bound: -13.7% since s.30 with step 1). Steps
-   4-5 as s.33 (delay slots inside blocks; one event check per cycle,
-   patch 0073): 88.4 M VU instructions, -17.8% since s.30. Step 6
-   checked (s.34: FDIV/EFU checks cost nothing measurable); patch 0074
-   (flag elision and the VI branch backup at build time, the elision
-   window into the delay slot): 85.5 M, -20.5% since s.30. Step 8 started
-   (s.35): the translated programs run on the port's own VU model
-   (`src/vu/core`, patch 0075), so VU work no longer needs patch files.
-   First rounds of trimming the model's step for translated code (s.36,
-   s.37 loop blocks): 79.7 M. Next in step 8: more of it (flag entries, the hazard maxes, the
-   per-cycle step), with `ben10_vu1_replay --core` and the interpreter as
-   references. Both levels on Windows (s.38): 97.5% of the time at
-   30-31 fps; the level-2 end still waits on the VIF1 worker, in level-2
-   programs the replay does not cover: step 7 (captures there) needs the
-   maintainer.
-   The GPU GS comes after the whole game is playable.
+0. **Now: native audio (decision D17 update, D12, KNOWN_ISSUES B17).**
+   The VU rewrite stopped after step 8's first rounds (findings/21
+   s.35-38; the remaining VU optimisations and the level-2 captures are
+   left for later). The game is silent: find why (ALASD, the game's sound
+   engine, runs in the IOP interpreter and drives the SPU2 through libsd;
+   PS2Recomp has no SPU2), then ALASD's RPC protocol and data as a native
+   sound engine with its own mixer, and CDARB's audio streams as a port
+   service.
+   Earlier VU history: the complete VU block rewrite (findings/21 s.30,
+   steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).
 
 1. **Next: faster translated VU code (decision D14, findings/21 s.11).**
    Windows after patches 0045-0063 (findings/20 s.41): the first level
