@@ -28,9 +28,10 @@
    the fights, and MSVC runs the translated VU1 code at about half the
    per-clock speed of GCC/Clang. **Now:** the maintainer builds with
    clang-cl (`build-clang.bat`, patch 0066), runs `vu-bench.bat` (both
-   builds' VU speed) and `run-clang.bat` through the fights. If clang-cl
-   is faster, make it the Windows default (DECISIONS); then the VU block
-   rewrite of findings/21 s.29.
+   builds' VU speed) and `run-clang.bat` through the fights. Done
+   (findings/19 s.12, D16): clang-cl +43% on the VU code, fights at 29-31
+   fps with one short dip to 27. Next: the VU block rewrite of
+   findings/21 s.29 for the last dips.
    Next on the worker (s.41): the GS dispatcher now polls before sleeping,
    so pushes skip the wake-up call (s.42, to measure on Windows); then the
    VU1 helpers (`materializeFlags`, `normalizeOperand`, `applyFmacSlow`,

@@ -63,6 +63,19 @@
       }
     },
     {
+      "name": "windows-clang",
+      "displayName": "Windows (clang-cl), game, optimised; the fastest Windows build (findings/19 s.12). Needs Visual Studio's \"C++ Clang Compiler for Windows\"; run from the x64 Native Tools Command Prompt for VS 2022",
+      "inherits": "base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "clang-cl",
+        "CMAKE_CXX_COMPILER": "clang-cl",
+        "BEN10_BUILD_GAME": "ON",
+        "BEN10_BUILD_TESTS": "OFF"
+      }
+    },
+    {
       "name": "windows-tests",
       "displayName": "Windows (MSVC), tests only",
       "inherits": "base",
@@ -81,6 +94,7 @@
     { "name": "linux-tests",   "configurePreset": "linux-tests" },
     { "name": "windows-debug", "configurePreset": "windows-debug", "jobs": 4 },
     { "name": "windows-release", "configurePreset": "windows-release", "jobs": 4 },
+    { "name": "windows-clang", "configurePreset": "windows-clang", "jobs": 4 },
     { "name": "windows-tests", "configurePreset": "windows-tests" }
   ],
   "testPresets": [

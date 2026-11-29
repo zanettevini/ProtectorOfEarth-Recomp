@@ -274,3 +274,15 @@ cycle loop that drains PATH1 after a microprogram ends (`flushPipelines`,
   `C:\poe\out\build\windows-clang` (MSVC's linker, so the map file keeps
   its format), `run-clang.bat` runs that build as `run-gs10.bat` does,
   `vu-bench.bat` times both builds on the fight workloads.
+- Windows, after patch 0066 (`build-clang.bat`, then `vu-bench.bat` on
+  the same PC): MSVC 38.1-40.9 M VU cycles per second, clang-cl 57.3-58.5
+  M (+43%), same checksums as Linux for both.
+- The game built with clang-cl (`run-clang.bat`: 10 GS bands, VIF1/VU1
+  worker profile), the first level to the second fight: 29-31 game frames
+  per second in every second of the fights but four (27, 29, 29, 29: one
+  stretch of the heaviest fight, frames of 37-42 ms); before, with MSVC,
+  20-26 for whole 10-second windows (findings/20 s.44). The EE waited for
+  the VIF1 worker 46-288 times per 10 s, 3-9 ms on average (MSVC: about
+  300 times, 10-13 ms); the worker used at most 784 ms per second. The
+  worker's samples in the fights: translated VU1 code 27% of the samples,
+  interpreter helpers 7%, waiting about 40%.

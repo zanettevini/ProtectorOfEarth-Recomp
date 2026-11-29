@@ -58,7 +58,7 @@ MILESTONES = [
     ("Main menu", "done",
      "memory card found (libmc bound), save created, title screen and main menu (findings/18)"),
     ("Playable level", "in progress",
-     "the first two levels played to the end on Windows (findings/20 s.43); the first level runs at the game's own 30 fps, with dips to 20-26 in the heaviest fights, where the VU1 work is the limit (findings/20 s.44)"),
+     "the first two levels played to the end on Windows (findings/20 s.43); the first level runs at the game's own 30 fps, fights included, with clang-cl (29-31, one short dip to 27; findings/19 s.12)"),
 ]
 
 # -----------------------------------------------------------------------------

@@ -8,7 +8,7 @@ and compile.
 |---|---|---|
 | Take the files off the disc | `bsdtar`/`7z` (s.3) | `tools\collect_disc.ps1` |
 | Headless Ghidra | `tools/ghidra_analyze.sh` (**tested**) | `tools\ghidra_analyze.ps1` (untested) |
-| Configure, translate, compile | `linux-*` presets (**tested**, GCC 13) | `windows-release` (**tested**, MSVC 17.14); `windows-debug` untested |
+| Configure, translate, compile | `linux-*` presets (**tested**, GCC 13) | `windows-clang` (clang-cl, the fastest; tested with the same options from a script) and `windows-release` (**tested**, MSVC 17.14); `windows-debug` untested |
 | Tests | `ctest --preset linux-tests` (**tested**: 33/33) | `ctest --preset windows-tests` (untested) |
 
 ## 1. What to install
@@ -120,7 +120,23 @@ cmake --build --preset windows-release --target ben10_poe
 ```
 
 `windows-release` is the tested one (optimised; about 8.5 minutes the first
-time on a desktop, findings/19 s.1). `windows-debug` builds without
+time on a desktop, findings/19 s.1).
+
+**Faster: clang-cl.** With Visual Studio's LLVM compiler the game's VU1
+code runs about 1.45 times faster than with MSVC, and the first level's
+fights stay at 30 fps (findings/19 s.12, decision D16). Install it once:
+Visual Studio Installer, Modify, Individual components, "C++ Clang
+Compiler for Windows" and "MSBuild support for LLVM (clang-cl) toolset".
+Then, in the same prompt, use the `windows-clang` preset instead
+(`clang-cl` must be on the PATH; the installer puts it in
+`VC\Tools\Llvm\x64\bin`):
+
+```bat
+cmake --preset windows-clang
+cmake --build --preset windows-clang --target ben10_codegen
+cmake --preset windows-clang
+cmake --build --preset windows-clang --target ben10_poe
+``` `windows-debug` builds without
 optimisation and runs much slower. If `vcvars64.bat` is called from a
 script with its output redirected and seems to hang, set
 `VSCMD_SKIP_SENDTELEMETRY=1` first and give it `< nul`.

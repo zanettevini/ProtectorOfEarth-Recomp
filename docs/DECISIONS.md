@@ -195,3 +195,20 @@ Each decision: what, why, alternatives, and status
 - **Instead of**: keeping it opt-in. `BEN10_ASYNC_VU1=0` stays, to compare
   and to rule it out when something looks wrong.
 
+## D16. clang-cl is the recommended Windows compiler
+
+- **Status**: accepted (2026-11-28, after the maintainer's measurement).
+- **What**: Windows builds use clang-cl, the LLVM compiler Visual Studio
+  installs as "C++ Clang Compiler for Windows" (`windows-clang` preset;
+  the maintainer's `build-clang.bat`). MSVC (`windows-release`) stays
+  supported and is checked to give the same results.
+- **Why**: on the same PC the translated VU1 code of a fight runs at 57-58
+  M VU cycles per second built with clang-cl against 38-41 M with MSVC,
+  with identical checksums; in the game the first level's fights went
+  from dips to 20-26 fps (MSVC) to 29-31 almost all the time
+  ([findings/19](findings/19-windows-build-and-speed.md) s.12).
+- **How**: patch 0066 (release options clang-cl accepts), `-msse4.2
+  -mpopcnt` for clang-cl in `CMakeLists.txt`.
+- **Instead of**: making the MSVC build faster by hand (forcing the
+  inlining MSVC declines). That remains possible but buys less than the
+  compiler change did.

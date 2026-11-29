@@ -57,6 +57,9 @@ game) and the [README](../README.md#-going-native) board.
   segments handed to the bands without system calls while they keep
   coming; per-primitive setup skipped in bands a primitive misses
   (patch 0065).
+- Windows built with clang-cl (D16, patch 0066): the translated VU1 code
+  runs 43% faster than with MSVC; the first level's fights hold 29-31 fps
+  (findings/19 s.12).
 
 ## Tests run
 
