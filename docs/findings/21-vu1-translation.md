@@ -1205,3 +1205,46 @@ per pair; a per-line tally of that block showed where.
   step (each instruction's own code, its stalls and flag entries worked
   out at build time where the block's entry state allows), which is a
   rewrite of the translator's output rather than more trimming.
+
+## 35. The port's own VU model (patch 0075; D17 step 8)
+
+D17 step 8: the translated VU programs no longer use PS2Recomp's
+interpreter, its state or its helpers; they run on the port's own VU
+model, `src/vu/core/` (class `ben10::vu::Core`).
+
+- How the model was made: `tools/vu_core_import/vu_core_import.py`
+  imported PS2Recomp's VU model as patched by 0001-0074 (`ps2_vu1.h`, the
+  FMAC/upper/lower executors, `ps2_vu1_core.cpp`; GPL-3.0 like the port,
+  CREDITS.md) into namespace `ben10::vu`: `Core` (was `VU1Interpreter`),
+  `Native`/`NativeLower` (the translated code's access, were
+  `VU1NativeAccess`/`VU1NativeLowerAccess`), macros `BEN10_VU_*`. Same
+  algorithms, so the same results by construction; from now on it is the
+  port's code and VU work is done there, without patch files. Only the
+  register struct `VU1State` is still PS2Recomp's type.
+- How it plugs in: the runtime keeps owning the two units (PS2Runtime's
+  `vu0()`/`vu1()`): VIF1 and the EE start programs on them and read their
+  registers (`state()`). Patch 0075 gives `VU1Interpreter` an external
+  runner (`setExternalRunner`: `execute`, `resume`, `reset`, `destroy`).
+  `vu/core/vu_core_runner.cpp` installs one per unit: a `Core` per unit
+  (kept in `externalData()`), the registers copied in before the run and
+  back after it (about 600 bytes), the pipeline state (cycle count,
+  queued results, flag entries, PATH1) kept in the `Core` between runs as
+  the interpreter kept its own. `BEN10_VU1_NATIVE=0` / `BEN10_VU0_NATIVE=0`
+  leave a unit to PS2Recomp's interpreter (comparisons).
+- The translator, the resolver and the generated code use `Core` and
+  `Native` (`vu/core/vu_core.h`, `vu/core/vu_core_lower_inl.h`); the
+  coverage line reads the model's counters.
+- `ben10_vu1_replay` runs the unit on the port's model with `--native`
+  (translated code) and with the new `--core` (the model's own per-pair
+  step for every pair, no translated code); without either, PS2Recomp's
+  interpreter, which stays the reference.
+- Checked: `--core` gives the interpreter's checksums on the level and
+  fight workloads and on VU0; `--native` (with and without blocks, and
+  VU0) gives them too; ps2xTest 454/454 with patch 0075; patches
+  0001-0075 give exactly the patched tree on a clean checkout; the game
+  builds and reaches the first level with both units on the port's model.
+  Fight workloads under callgrind: 85.4 M VU instructions (85.5 M in s.34:
+  the same code).
+- The README board counts the VU programs as native from here
+  (`tools/native_progress.py`, D14: translated code that no longer needs
+  the interpreter's state and helpers).

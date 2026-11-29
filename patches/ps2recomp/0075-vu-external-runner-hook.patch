@@ -1,0 +1,121 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] VU: a hook for another VU model (external runner)
+
+What it is for:
+  A game port may run the VU programs on its own VU model (Protector of
+  Earth Recomp: its translated VU programs no longer use the interpreter's
+  state and helpers, findings/21 s.35). The runtime keeps owning the units
+  (VU1Interpreter instances: the registers in state(), VIF1 and the EE
+  starting programs), so the model needs a place to plug in.
+
+The changes:
+  - VU1Interpreter::ExternalRunner (reset, execute, resume, destroy) and
+    setExternalRunner(unit, runner): when set for the unit, execute and
+    resume hand the call to it, reset tells it after resetting the
+    registers, and the destructor calls destroy if the runner stored
+    anything in externalData(). unit() and externalData() are public.
+  - The class is explicitly not copyable (it was not, through its atomics).
+  Without a runner nothing changes.
+
+How it was checked:
+  Linux: ps2xTest 454/454; the port's VU replays give the same checksums
+  with its own model as with the interpreter (findings/21 s.35).
+
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -97,6 +97,28 @@
+     };
+ 
+     explicit VU1Interpreter(Unit unit = Unit::VU1);
++    ~VU1Interpreter();
++    VU1Interpreter(const VU1Interpreter &) = delete;
++    VU1Interpreter &operator=(const VU1Interpreter &) = delete;
++
++    // Another VU model in place of this one (a port's own, findings/21
++    // s.35 of Protector of Earth Recomp): when one is set for the unit,
++    // execute and resume hand the call to it, and reset tells it too. It
++    // reads and writes the registers through state() and keeps whatever
++    // else it needs in externalData() (destroy frees it). Set before any
++    // unit runs.
++    struct ExternalRunner
++    {
++        void (*reset)(VU1Interpreter &vu);
++        void (*execute)(VU1Interpreter &vu, uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize,
++                        GS &gs, PS2Memory *memory, uint32_t startPC, uint32_t top, uint32_t itop, uint32_t maxCycles);
++        void (*resume)(VU1Interpreter &vu, uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize,
++                       GS &gs, PS2Memory *memory, uint32_t top, uint32_t itop, uint32_t maxCycles);
++        void (*destroy)(VU1Interpreter &vu);
++    };
++    static void setExternalRunner(Unit unit, const ExternalRunner *runner);
++    Unit unit() const { return m_unit; }
++    void *&externalData() { return m_externalData; }
+ 
+     void reset();
+ 
+@@ -223,6 +245,7 @@
+     const NativeCoverage &nativeCoverage() const { return m_coverage; }
+ 
+ private:
++    void *m_externalData = nullptr;
+     friend struct VU1NativeAccess;
+     friend struct VU1NativeLowerAccess;
+ 
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -103,6 +103,23 @@
+     m_pendingHaltT = false;
+ }
+ 
++namespace
++{
++    const VU1Interpreter::ExternalRunner *g_externalRunner[2] = {nullptr, nullptr};
++}
++
++void VU1Interpreter::setExternalRunner(Unit unit, const ExternalRunner *runner)
++{
++    g_externalRunner[unit == Unit::VU1 ? 1 : 0] = runner;
++}
++
++VU1Interpreter::~VU1Interpreter()
++{
++    const ExternalRunner *runner = g_externalRunner[m_unit == Unit::VU1 ? 1 : 0];
++    if (m_externalData != nullptr && runner != nullptr && runner->destroy != nullptr)
++        runner->destroy(*this);
++}
++
+ void VU1Interpreter::reset()
+ {
+     std::memset(&m_state, 0, sizeof(m_state));
+@@ -111,6 +128,8 @@
+     m_state.r = 0x3F800000u;
+     m_cycle = 0;
+     resetScheduler();
++    if (const ExternalRunner *runner = g_externalRunner[m_unit == Unit::VU1 ? 1 : 0]; runner != nullptr)
++        runner->reset(*this);
+ }
+ 
+ // broadcast, normalizeResult and the FMAC result/flag helpers (applyDest ...
+@@ -1182,6 +1201,11 @@
+                              uint32_t startPC, uint32_t top, uint32_t itop,
+                              uint32_t maxCycles)
+ {
++    if (const ExternalRunner *runner = g_externalRunner[m_unit == Unit::VU1 ? 1 : 0]; runner != nullptr)
++    {
++        runner->execute(*this, vuCode, codeSize, vuData, dataSize, gs, memory, startPC, top, itop, maxCycles);
++        return;
++    }
+     resetScheduler();
+     m_state.pc = startPC & microAddressMask();
+     m_state.ebit = false;
+@@ -1205,6 +1229,11 @@
+                             GS &gs, PS2Memory *memory,
+                             uint32_t top, uint32_t itop, uint32_t maxCycles)
+ {
++    if (const ExternalRunner *runner = g_externalRunner[m_unit == Unit::VU1 ? 1 : 0]; runner != nullptr)
++    {
++        runner->resume(*this, vuCode, codeSize, vuData, dataSize, gs, memory, top, itop, maxCycles);
++        return;
++    }
+     m_state.top = top;
+     m_state.itop = itop;
+     m_state.stoppedByD = false;

@@ -142,15 +142,29 @@ endif()
 # ---------------------------------------------------------------------------
 # Translated VU1 code (decision D14, findings/21)
 # ---------------------------------------------------------------------------
+# The port's own VU model (src/vu/core/, findings/21 s.35, D17 step 8):
+# the VU units of the runtime hand their programs to it
+# (vu/core/vu_core_runner.h). Optimised in every build, like the runtime.
+if(TARGET ps2_runtime)
+    add_library(ben10_vu_core STATIC
+        "${CMAKE_SOURCE_DIR}/src/vu/core/vu_core.cpp"
+        "${CMAKE_SOURCE_DIR}/src/vu/core/vu_core_runner.cpp")
+    target_include_directories(ben10_vu_core PUBLIC "${CMAKE_SOURCE_DIR}/src")
+    target_link_libraries(ben10_vu_core PUBLIC ps2_runtime)
+    if(NOT MSVC)
+        target_compile_options(ben10_vu_core PRIVATE -O2 -g)
+    endif()
+endif()
+
 # tools/vu1_translate reads the VU microprograms from the game's ELF and
 # writes one C++ function per instruction pair into generated/vu1/ (the
 # game's code: never versioned). ben10_vu1_native compiles them with the
-# resolver that hands them to the VU1 interpreter (src/vu/vu1_native.h).
+# resolver that hands them to the port's VU model (src/vu/vu1_native.h).
 set(BEN10_GAME_ELF "${CMAKE_SOURCE_DIR}/game/SLUS_216.61")
 set(BEN10_VU1_GENERATED_DIR "${CMAKE_SOURCE_DIR}/generated/vu1")
 if(TARGET ps2_runtime AND EXISTS "${BEN10_GAME_ELF}")
     add_executable(ben10_vu1_translate EXCLUDE_FROM_ALL tools/vu1_translate/vu1_translate.cpp)
-    target_link_libraries(ben10_vu1_translate PRIVATE ps2_runtime)
+    target_link_libraries(ben10_vu1_translate PRIVATE ben10_vu_core ps2_runtime)
 
     set(BEN10_VU1_GENERATED_SOURCES "${BEN10_VU1_GENERATED_DIR}/vu1_native_index.cpp")
     # 32 files of pairs and 32 of blocks (findings/21 s.24), as kFileCount
@@ -170,7 +184,7 @@ if(TARGET ps2_runtime AND EXISTS "${BEN10_GAME_ELF}")
         ${BEN10_VU1_GENERATED_SOURCES}
         "${CMAKE_SOURCE_DIR}/src/vu/vu1_native_resolver.cpp")
     target_include_directories(ben10_vu1_native PUBLIC "${CMAKE_SOURCE_DIR}/src")
-    target_link_libraries(ben10_vu1_native PUBLIC ps2_runtime)
+    target_link_libraries(ben10_vu1_native PUBLIC ben10_vu_core ps2_runtime)
     # Each translated file is heavy to optimise, and Ninja would otherwise
     # compile one per hardware thread at once: cap how many run together by
     # the machine's memory (BEN10_VU1_COMPILE_JOBS overrides; Ninja only).
@@ -266,6 +280,8 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
     file(GLOB_RECURSE BEN10_PORT_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/*.cpp")
     # The resolver is part of ben10_vu1_native (shared with the replay tool).
     list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/vu/vu1_native_resolver\\.cpp$")
+    # The port's VU model is its own library (ben10_vu_core).
+    list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/vu/core/")
     if(NOT TARGET ben10_vu1_native)
         list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/vu/vu1_native_install\\.cpp$")
     endif()
@@ -278,7 +294,7 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
     target_include_directories(ben10_poe PRIVATE
         "${CMAKE_SOURCE_DIR}/generated/default"
         "${CMAKE_SOURCE_DIR}/src")
-    target_link_libraries(ben10_poe PRIVATE ps2_runtime)
+    target_link_libraries(ben10_poe PRIVATE ben10_vu_core ps2_runtime)
     if(TARGET ben10_vu1_native)
         target_link_libraries(ben10_poe PRIVATE ben10_vu1_native)
     endif()

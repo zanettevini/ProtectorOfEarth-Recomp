@@ -1,0 +1,26 @@
+// vu_core_runner.h: the port's own VU model (vu/core/vu_core.h) plugged into
+// the runtime's VU units (findings/21 s.35, D17 step 8).
+//
+// The runtime keeps owning the two units (PS2Runtime::vu0()/vu1(), PS2Recomp
+// VU1Interpreter instances): VIF1 and the EE start programs on them, and
+// their registers (VU1Interpreter::state()) are what the rest of the runtime
+// reads and writes. installRunner (patch 0075, VU1Interpreter::
+// setExternalRunner) hands their execute/resume/reset to a ben10::vu::Core
+// per unit: it copies the registers in, runs the program with its own
+// pipeline model and the translated code, and copies them back. The Core's
+// pipeline state (cycle count, queued results, flag entries, XGKICK)
+// persists between runs, as the interpreter's own does.
+
+#pragma once
+
+#include "vu/core/vu_core.h"
+
+namespace ben10::vu
+{
+    // Hands the unit's runs to the port's model (VU1 and/or VU0). Call
+    // before any unit runs.
+    void installRunner(bool vu1, bool vu0);
+
+    // The model behind a unit, if it has run on one (nullptr otherwise).
+    const Core *coreOf(const VU1Interpreter &vu);
+}

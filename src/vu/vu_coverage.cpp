@@ -6,6 +6,7 @@
 #include "vu/vu_coverage.h"
 
 #include "ps2_runtime.h"
+#include "vu/core/vu_core_runner.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -27,10 +28,10 @@ namespace ben10::vu_coverage
 
         // Formats one unit's part of the line into out, and its busiest
         // interpreted PCs into busiest.
-        void unitPart(const VU1Interpreter &vu, Seen &seen, const char *name, char *out, size_t size,
-                      char *busiest, size_t busiestSize)
+        template <class Coverage>
+        void unitPartOf(const Coverage &c, Seen &seen, const char *name, char *out, size_t size, char *busiest,
+                        size_t busiestSize)
         {
-            const auto &c = vu.nativeCoverage();
             const uint64_t calls = c.nativeCalls.load(std::memory_order_relaxed);
             const uint64_t noTable = c.interpretedNoTable.load(std::memory_order_relaxed);
             const uint64_t noPair = c.interpretedNoPair.load(std::memory_order_relaxed);
@@ -65,6 +66,20 @@ namespace ben10::vu_coverage
             for (size_t i = 0; i < top.size() && i < 4u && used < busiestSize; ++i)
                 used += static_cast<size_t>(std::snprintf(busiest + used, busiestSize - used, " 0x%04X (%u)",
                                                           top[i].second * 8u, top[i].first));
+        }
+    }
+
+    namespace
+    {
+        // The port's model counts its own runs (findings/21 s.35); a unit
+        // left to PS2Recomp's interpreter counts in the interpreter.
+        void unitPart(const VU1Interpreter &vu, Seen &seen, const char *name, char *out, size_t size, char *busiest,
+                      size_t busiestSize)
+        {
+            if (const ben10::vu::Core *core = ben10::vu::coreOf(vu); core != nullptr)
+                unitPartOf(core->nativeCoverage(), seen, name, out, size, busiest, busiestSize);
+            else
+                unitPartOf(vu.nativeCoverage(), seen, name, out, size, busiest, busiestSize);
         }
     }
 

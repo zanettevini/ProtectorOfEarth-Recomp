@@ -54,6 +54,7 @@
 #include "runtime/gs/gs_frontend.h"
 #if defined(BEN10_HAVE_VU1_NATIVE)
 #include "vu/vu1_native.h"
+#include "vu/core/vu_core_runner.h"
 #endif
 
 #include <algorithm>
@@ -118,7 +119,7 @@ int main(int argc, char **argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <capture folder> [--vu0] [--sum] [--reps N] [--native [--no-blocks]]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <capture folder> [--vu0] [--sum] [--reps N] [--core | --native [--no-blocks]]\n", argv[0]);
         return 2;
     }
     const std::string folder = argv[1];
@@ -139,18 +140,32 @@ int main(int argc, char **argv)
             printSums = true;
         else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc)
             reps = std::max(1, std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--core") == 0)
+        {
+#if defined(BEN10_HAVE_VU1_NATIVE)
+            // The port's own VU model with no translated code: its own
+            // per-pair step for every pair (findings/21 s.35).
+            ben10::vu::installRunner(!vu0Mode, vu0Mode);
+            std::fprintf(stderr, "the port's VU model, no translated code\n");
+#else
+            std::fprintf(stderr, "--core: this build has no port VU model (no game ELF at configure time)\n");
+            return 2;
+#endif
+        }
         else if (std::strcmp(argv[i], "--native") == 0)
         {
 #if defined(BEN10_HAVE_VU1_NATIVE)
             native = true;
+            // The port's own VU model runs the unit (findings/21 s.35).
+            ben10::vu::installRunner(!vu0Mode, vu0Mode);
             if (vu0Mode)
             {
-                VU1Interpreter::setNativeResolverVu0(&ben10::vu1_native::resolveVu0);
+                ben10::vu::Core::setNativeResolverVu0(&ben10::vu1_native::resolveVu0);
                 std::fprintf(stderr, "translated VU0 code: %zu pairs\n", ben10::vu1_native::vu0PairCount());
             }
             else
             {
-                VU1Interpreter::setNativeResolver(&ben10::vu1_native::resolve);
+                ben10::vu::Core::setNativeResolver(&ben10::vu1_native::resolve);
                 std::fprintf(stderr, "translated VU1 code: %zu pairs, %zu blocks\n", ben10::vu1_native::pairCount(),
                              ben10::vu1_native::blockCount());
             }
@@ -245,11 +260,19 @@ int main(int argc, char **argv)
                 seconds > 0.0 ? static_cast<double>(totalCycles) / seconds / 1e6 : 0.0);
     // How much ran translated (VU1Interpreter::nativeCoverage, findings/21
     // s.27): with --native every pair of the game's programs should.
-    const auto &coverage = vu.nativeCoverage();
-    std::printf("translated calls %llu, pairs interpreted %llu (no table %llu, no pair %llu)\n",
+    const auto print = [](const auto &coverage)
+    {
+        std::printf("translated calls %llu, pairs interpreted %llu (no table %llu, no pair %llu)\n",
                 static_cast<unsigned long long>(coverage.nativeCalls.load()),
                 static_cast<unsigned long long>(coverage.interpretedNoTable.load() + coverage.interpretedNoPair.load()),
                 static_cast<unsigned long long>(coverage.interpretedNoTable.load()),
                 static_cast<unsigned long long>(coverage.interpretedNoPair.load()));
+    };
+#if defined(BEN10_HAVE_VU1_NATIVE)
+    if (const ben10::vu::Core *core = ben10::vu::coreOf(vu); core != nullptr)
+        print(core->nativeCoverage());
+    else
+#endif
+        print(vu.nativeCoverage());
     return 0;
 }

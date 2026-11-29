@@ -82,7 +82,7 @@ namespace ben10::vu1_native
         // has exactly the code memory's words at pc (only pairs marked vu0
         // when vu0Only).
         void resolveFor(const uint8_t *vuCode, uint32_t codeSize,
-                        VU1Interpreter::NativePairFn *table, uint32_t entries, bool vu0Only)
+                        ben10::vu::Core::NativePairFn *table, uint32_t entries, bool vu0Only)
         {
             std::call_once(g_once, buildIndex);
             for (uint32_t slot = 0; slot < entries && slot < g_byPc.size(); ++slot)
@@ -125,13 +125,13 @@ namespace ben10::vu1_native
     }
 
     void resolveVu0(const uint8_t *vuCode, uint32_t codeSize,
-                    VU1Interpreter::NativePairFn *table, uint32_t entries)
+                    ben10::vu::Core::NativePairFn *table, uint32_t entries)
     {
         resolveFor(vuCode, codeSize, table, entries, true);
     }
 
     void resolve(const uint8_t *vuCode, uint32_t codeSize,
-                 VU1Interpreter::NativePairFn *table, uint32_t entries)
+                 ben10::vu::Core::NativePairFn *table, uint32_t entries)
     {
         resolveFor(vuCode, codeSize, table, entries, false);
     }

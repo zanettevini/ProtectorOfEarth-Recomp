@@ -14,10 +14,13 @@
    patch 0073): 88.4 M VU instructions, -17.8% since s.30. Step 6
    checked (s.34: FDIV/EFU checks cost nothing measurable); patch 0074
    (flag elision and the VI branch backup at build time, the elision
-   window into the delay slot): 85.5 M, -20.5% since s.30. Next: step 7
-   (captures of the level-2 end and the cave, to measure there) and step
-   8 (block code generated per pair without the general step, s.34 last
-   point).
+   window into the delay slot): 85.5 M, -20.5% since s.30. Step 8 started
+   (s.35): the translated programs run on the port's own VU model
+   (`src/vu/core`, patch 0075), so VU work no longer needs patch files.
+   Next in step 8: the model's per-pair step trimmed for translated code
+   (s.34 last point: block code per pair without the general step), with
+   `ben10_vu1_replay --core` and the interpreter as references. Step 7
+   (captures of the level-2 end and the cave) needs the maintainer.
    The GPU GS comes after the whole game is playable.
 
 1. **Next: faster translated VU code (decision D14, findings/21 s.11).**
@@ -163,7 +166,7 @@
    common VU0 macro operations (patches 0054-0056 fixed what they
    found). R27 (PCSX2 and the runtime disagree on exponent-255 floats)
    waits for the ps2autotests results.
-5. Send patches 0002-0074 upstream to PS2Recomp.
+5. Send patches 0002-0075 upstream to PS2Recomp.
 
 ## For the maintainer (when testing on Windows)
 
