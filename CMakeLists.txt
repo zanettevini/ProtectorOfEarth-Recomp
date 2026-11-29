@@ -32,12 +32,17 @@ option(BEN10_BUILD_TESTS "Build the automated tests" ON)
 # "inlining failed ... target specific option mismatch" (findings/14 s.3).
 if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
     set(BEN10_ARCH_FLAGS "-march=x86-64-v2" CACHE STRING "CPU flags for GCC/Clang")
-    add_compile_options(${BEN10_ARCH_FLAGS})
+    # -ffp-contract=off: with a CPU level that has FMA (x86-64-v3), GCC fuses
+    # a * b + c by default and the VU results change (findings/19 s.13).
+    add_compile_options(${BEN10_ARCH_FLAGS} -ffp-contract=off)
 elseif(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     # clang-cl (Windows): like GCC/Clang it needs to be told the CPU has
-    # SSE4.2; the same x86-64-v2 level (findings/19 s.12).
+    # SSE4.2; the same x86-64-v2 level (findings/19 s.12). No contraction of
+    # a * b + c into one FMA: PS2Recomp's runtime is built with /arch:AVX2,
+    # where clang would fuse such expressions and round once instead of
+    # twice (findings/19 s.13).
     set(BEN10_ARCH_FLAGS "-msse4.2;-mpopcnt" CACHE STRING "CPU flags for clang-cl")
-    add_compile_options(${BEN10_ARCH_FLAGS})
+    add_compile_options(${BEN10_ARCH_FLAGS} -ffp-contract=off)
 endif()
 
 # ---------------------------------------------------------------------------

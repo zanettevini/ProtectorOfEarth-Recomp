@@ -286,3 +286,21 @@ cycle loop that drains PATH1 after a microprogram ends (`flushPipelines`,
   300 times, 10-13 ms); the worker used at most 784 ms per second. The
   worker's samples in the fights: translated VU1 code 27% of the samples,
   interpreter helpers 7%, waiting about 40%.
+
+## 13. AVX2 does not speed up the VU code, and FMA contraction changes results
+
+- Tried on Linux: the replay built with `-march=x86-64-v3` (AVX2, FMA)
+  instead of x86-64-v2 ran the fight workloads at about 67 M VU cycles
+  per second against 45-58 M, but with a different total cycle count
+  (11,770,720 against 11,783,720 for 40 passes) and different checksums:
+  GCC fuses `a * b + c` into one FMA by default (`-ffp-contract=fast`),
+  which rounds once instead of twice, so VU float results change.
+- With `-ffp-contract=off` added, x86-64-v3 gives the reference checksums
+  and the same speed as x86-64-v2 (71-73 M against 67-74 M on the same
+  machine, three runs each): the gain was only the wrong arithmetic.
+- So `CMakeLists.txt` now passes `-ffp-contract=off` to GCC/Clang and to
+  clang-cl, whatever CPU level is chosen. It matters already for clang-cl:
+  PS2Recomp's `EnableFastReleaseMode` builds the runtime (the VU
+  interpreter's helpers, the GS rasteriser) with `/arch:AVX2`, where
+  clang's default (`-ffp-contract=on`) may fuse within an expression. The
+  x86-64-v2 default stays.
