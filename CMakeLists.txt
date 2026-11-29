@@ -140,6 +140,20 @@ if(NOT MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
+# The port's SPU2 model (decision D18 step 1, findings/23)
+# ---------------------------------------------------------------------------
+# The sound chip as the port's own code. No dependency on the runtime, so the
+# tests can use it without the game.
+add_library(ben10_spu2 STATIC
+    "${CMAKE_SOURCE_DIR}/src/audio/spu2/spu2_model.cpp"
+    "${CMAKE_SOURCE_DIR}/src/audio/spu2/spu2_gauss.cpp")
+target_include_directories(ben10_spu2 PUBLIC "${CMAKE_SOURCE_DIR}/src")
+target_compile_features(ben10_spu2 PUBLIC cxx_std_20)
+if(NOT MSVC)
+    target_compile_options(ben10_spu2 PRIVATE -O2 -g)
+endif()
+
+# ---------------------------------------------------------------------------
 # Translated VU1 code (decision D14, findings/21)
 # ---------------------------------------------------------------------------
 # The port's own VU model (src/vu/core/, findings/21 s.35, D17 step 8):
@@ -282,6 +296,8 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
     list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/vu/vu1_native_resolver\\.cpp$")
     # The port's VU model is its own library (ben10_vu_core).
     list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/vu/core/")
+    # The SPU2 model is its own library (ben10_spu2).
+    list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/audio/spu2/")
     if(NOT TARGET ben10_vu1_native)
         list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/vu/vu1_native_install\\.cpp$")
     endif()
@@ -294,7 +310,7 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
     target_include_directories(ben10_poe PRIVATE
         "${CMAKE_SOURCE_DIR}/generated/default"
         "${CMAKE_SOURCE_DIR}/src")
-    target_link_libraries(ben10_poe PRIVATE ben10_vu_core ps2_runtime)
+    target_link_libraries(ben10_poe PRIVATE ben10_vu_core ben10_spu2 ps2_runtime)
     if(TARGET ben10_vu1_native)
         target_link_libraries(ben10_poe PRIVATE ben10_vu1_native)
     endif()

@@ -28,7 +28,9 @@ this project's.
 
 | Project | Used for |
 |---|---|
-| [PCSX2](https://github.com/PCSX2/pcsx2) | PS2 reference behaviour: the tests' expected values cite its interpreter (GPL-3.0) |
+| [PCSX2](https://github.com/PCSX2/pcsx2) | PS2 reference behaviour: the tests' expected values cite its interpreter; its SPU2 (`pcsx2/SPU2`: mixer, envelope, register defaults) is the reference for the port's SPU2 model, docs/findings/23 (GPL-3.0) |
+| [psx-spx](https://psx-spx.consoledev.net/) (nocash and contributors) | the SPU's documented behaviour (ADPCM, envelope, interpolation table) for the port's SPU2 model and its tests, docs/findings/23 |
+| Near (byuu), with credit to nocash and Ryphecha | the closed-form fit of the SPU interpolation table that `src/audio/spu2/spu2_gauss.cpp` evaluates (as documented in PCSX2's `interpolate_table.h`) |
 | [PS2SDK](https://github.com/ps2dev/ps2sdk) | the open-source libcdvd/libsif, used to recognise the Sony library functions in the stripped executable (docs/findings/15) |
 | [Mind over Recomp](https://github.com/Maxilure/MindOver-Recomp) (Maxilure) | the repository organisation, the AGENTS.md rules and the `native_progress.py` board idea (GPL-3.0) |
 | [Gitaroo Man Native](https://github.com/erinxocon/gitaroo-man-native), [BT2 Recomp](https://github.com/oric212/BT2-Recomp), [BT3-Recomp](https://github.com/z3xox/BT3-Recomp) | other PS2 ports built with PS2Recomp (docs/findings/02) |

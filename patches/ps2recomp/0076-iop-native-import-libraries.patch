@@ -1,0 +1,210 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] IOP: native import libraries for interpreted modules
+
+What it is for:
+  A game's own IOP modules run in the IOP interpreter and call Sony's
+  libraries through import stubs. A port may want to answer one of those
+  libraries with native code (Protector of Earth Recomp: libsd, the sound
+  library, on its own SPU2 model, findings/22-23), while the module that
+  calls it is still interpreted. ps2xIOP only knows its built-in HLE
+  libraries (sysmem, thbase, sifcmd, ...); every other import jumps into
+  the library's IRX code.
+
+The changes:
+  - New public header ps2x/iop/iop_native_imports.h: NativeImportCall
+    (arguments $a0-$a3 and the stack words, the return value, IOP RAM,
+    scheduling a call of a guest function with two arguments after N IOP
+    cycles) and registerNativeImportLibrary(name, handler), a process-wide
+    registry.
+  - IopEmulator::dispatchImport asks the registry before resolving an
+    import to a loaded module's export; a handler that returns false lets
+    the call continue as before.
+  - Scheduled guest callbacks carry a second argument ($a1).
+  Without a registered library nothing changes.
+
+How it was checked:
+  Linux: the port's native libsd answers ALASD's libsd imports
+  (findings/23); ps2xTest 454/454.
+
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -16,10 +16,12 @@
+ #include "imports/iop_timrman.h"
+ #include "imports/iop_vblank.h"
+ #include "iop_emulator_const.h"
++#include "ps2x/iop/iop_native_imports.h"
+ 
+ #include <algorithm>
+ #include <cctype>
+ #include <map>
++#include <mutex>
+ #include <optional>
+ #include <span>
+ #include <sstream>
+@@ -61,6 +63,29 @@
+             return true;
+         }
+ 
++        // Native import libraries (iop_native_imports.h): name -> handler.
++        struct NativeImportRegistry
++        {
++            std::mutex mutex;
++            std::vector<std::pair<std::string, NativeImportHandler>> libraries;
++        };
++
++        NativeImportRegistry &nativeImportRegistry()
++        {
++            static NativeImportRegistry registry;
++            return registry;
++        }
++
++        NativeImportHandler findNativeImportLibrary(std::string_view library)
++        {
++            NativeImportRegistry &registry = nativeImportRegistry();
++            std::lock_guard<std::mutex> lock(registry.mutex);
++            for (const auto &entry : registry.libraries)
++                if (iequals(entry.first, library))
++                    return entry.second;
++            return {};
++        }
++
+     }
+ 
+     class IopEmulator::Impl final : public IopGuestExecutor
+@@ -91,6 +116,7 @@
+             uint32_t function = 0u;
+             uint32_t gp = 0u;
+             uint32_t argument = 0u;
++            uint32_t argument2 = 0u; // $a1 (native import callbacks)
+         };
+ 
+         explicit Impl(IopHost &hostRef)
+@@ -342,6 +368,51 @@
+             if (iequals(call.library, "heaplib") && heaplib.dispatchImport(call.ordinal, cpu))
+                 return ImportDisposition::Handled;
+ 
++            if (const NativeImportHandler native = findNativeImportLibrary(call.library))
++            {
++                // The program answers this library natively (iop_native_imports.h).
++                class Call final : public NativeImportCall
++                {
++                public:
++                    Call(Impl &impl, CpuState &cpu) : m_impl(impl), m_cpu(cpu) {}
++                    uint32_t argument(int index) const override
++                    {
++                        if (index < 4)
++                            return m_cpu.gpr[4 + index];
++                        uint32_t value = 0u;
++                        (void)m_impl.memory.readRam(m_cpu.gpr[29] + 0x10u + 4u * static_cast<uint32_t>(index - 4),
++                                                    &value, sizeof(value));
++                        return value;
++                    }
++                    void setResult(uint32_t value) override { m_cpu.gpr[2] = value; }
++                    bool readMemory(uint32_t address, void *destination, size_t size) const override
++                    {
++                        return m_impl.memory.readRam(address, destination, size);
++                    }
++                    bool writeMemory(uint32_t address, const void *source, size_t size) override
++                    {
++                        return m_impl.memory.writeRam(address, source, size);
++                    }
++                    void scheduleGuestCall(uint32_t function, uint32_t a0, uint32_t a1, uint64_t delayCycles) override
++                    {
++                        ScheduledGuestCallback callback;
++                        callback.function = function;
++                        callback.gp = m_cpu.gpr[28];
++                        callback.argument = a0;
++                        callback.argument2 = a1;
++                        m_impl.pendingGuestCallbacks.emplace(m_impl.totalCycles + delayCycles, callback);
++                    }
++                    uint64_t cycles() const override { return m_impl.totalCycles; }
++
++                private:
++                    Impl &m_impl;
++                    CpuState &m_cpu;
++                };
++                Call nativeCall(*this, cpu);
++                if (native(call.ordinal, nativeCall))
++                    return ImportDisposition::Handled;
++            }
++
+             const uint32_t target = imports.resolve(call.library, call.ordinal, call.version);
+             if (target != 0u)
+             {
+@@ -537,7 +608,7 @@
+                     {
+                         (void)callFunction(callback.function,
+                                            callback.argument,
+-                                           0u,
++                                           callback.argument2,
+                                            0u,
+                                            0u,
+                                            callback.gp,
+@@ -835,3 +906,21 @@
+     }
+ 
+ }
++
++namespace ps2x::iop
++{
++    void registerNativeImportLibrary(std::string_view library, NativeImportHandler handler)
++    {
++        detail::NativeImportRegistry &registry = detail::nativeImportRegistry();
++        std::lock_guard<std::mutex> lock(registry.mutex);
++        for (auto &entry : registry.libraries)
++        {
++            if (detail::iequals(entry.first, library))
++            {
++                entry.second = std::move(handler);
++                return;
++            }
++        }
++        registry.libraries.emplace_back(std::string(library), std::move(handler));
++    }
++}
+--- /dev/null
++++ b/ps2xIOP/include/ps2x/iop/iop_native_imports.h
+@@ -0,0 +1,43 @@
++#pragma once
++
++// Native import libraries for interpreted IOP modules.
++//
++// A program built on ps2xIOP can answer an IOP library's imports (for
++// example "libsd") with its own native functions: when an interpreted
++// module calls an import of a registered library, the handler runs instead
++// of the library's IRX code. The handler reads the call's arguments,
++// accesses IOP RAM, sets the return value and may schedule a call of a guest
++// function (a callback the module registered) a little later, as hardware
++// interrupt handlers would run.
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <string_view>
++
++namespace ps2x::iop
++{
++    class NativeImportCall
++    {
++    public:
++        virtual ~NativeImportCall() = default;
++
++        // Argument index: 0-3 are $a0-$a3, 4 and up the words at $sp + 0x10.
++        [[nodiscard]] virtual uint32_t argument(int index) const = 0;
++        virtual void setResult(uint32_t value) = 0;
++        [[nodiscard]] virtual bool readMemory(uint32_t address, void *destination, size_t size) const = 0;
++        virtual bool writeMemory(uint32_t address, const void *source, size_t size) = 0;
++        // Calls function(a0, a1) with the caller's $gp after delayCycles IOP cycles.
++        virtual void scheduleGuestCall(uint32_t function, uint32_t a0, uint32_t a1, uint64_t delayCycles) = 0;
++        [[nodiscard]] virtual uint64_t cycles() const = 0;
++    };
++
++    // Returns true when it handled the ordinal; false lets the call go to the
++    // library's own code (or the "unhandled import" path).
++    using NativeImportHandler = std::function<bool(uint32_t ordinal, NativeImportCall &call)>;
++
++    // Registers (or replaces) the handler of one library, by its import name
++    // (case-insensitive). Call it before the modules that import the library
++    // run; the registry is process-wide.
++    void registerNativeImportLibrary(std::string_view library, NativeImportHandler handler);
++}

@@ -89,6 +89,11 @@ game) and the [README](../README.md#-going-native) board.
   interpreter and their register writes go nowhere. A command trace
   (`BEN10_TRACE_ALASD`). Plan: decision D18 (SPU2 model, native libsd,
   native ALASD).
+- First sound (findings/23): the port's own SPU2 model (`src/audio/spu2`,
+  12 tests in `ben10_audio_tests`) played through raylib's audio stream;
+  libsd answered natively for the interpreted ALASD and CDARB through an
+  IOP import hook (patch 0076). On Linux the title, the menus and the first
+  level make sound (stereo); not yet heard on Windows; no reverb yet.
 
 ## Tests run
 

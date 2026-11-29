@@ -245,7 +245,8 @@ Each decision: what, why, alternatives, and status
 
 ## D18. Native audio in three layers: SPU2 model, libsd, ALASD
 
-- **Status**: proposed (agent, 2026-11-29), waiting for the maintainer.
+- **Status**: accepted (maintainer, 2026-11-29). Steps 1 and 2 done
+  ([findings/23](findings/23-spu2-model-and-native-libsd.md)).
 - **Why**: the game is silent because nothing models the SPU2
   ([findings/22](findings/22-audio-alasd.md) s.3). Its driver ALASD is a
   thin layer: it turns the EE's commands into libsd parameter lists every

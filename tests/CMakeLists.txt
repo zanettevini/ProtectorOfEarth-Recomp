@@ -57,3 +57,11 @@ endif()
 
 include(GoogleTest)
 gtest_discover_tests(ben10_instruction_tests DISCOVERY_TIMEOUT 60)
+
+# ben10_audio_tests: the port's SPU2 model (src/audio/spu2, findings/23).
+# Needs neither the game nor the runtime.
+file(GLOB BEN10_AUDIO_TEST_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/audio/*.cpp")
+add_executable(ben10_audio_tests ${BEN10_AUDIO_TEST_SOURCES})
+target_link_libraries(ben10_audio_tests PRIVATE ben10_spu2 GTest::gtest_main)
+gtest_discover_tests(ben10_audio_tests DISCOVERY_TIMEOUT 60)

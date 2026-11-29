@@ -5,9 +5,9 @@
 //   2 MB RAM. The game fills that RAM through its IOP modules: CDARB
 //   streams sound banks from the disc into it (destination kinds 2 and 4,
 //   findings/17 s.5), and ALASD plays from it. PS2Recomp has no SPU2 RAM,
-//   so this is where the port keeps those bytes. Today only the native
-//   CDARB writes here; the native sound engine (ALASD replacement, D12)
-//   will read from it.
+//   so the port keeps those bytes in its own SPU2 model (spu2_device.h,
+//   findings/23): the native CDARB writes here, the native libsd moves data
+//   in and out, the voices play from it.
 //
 // Addresses are SPU2 byte addresses, 0 to 0x1FFFFF.
 #pragma once

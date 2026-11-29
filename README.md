@@ -67,14 +67,14 @@ The game's code is already translated to C++. What is still emulated is the **PS
 | Main menu | ✅ | memory card found (libmc bound), save created, title screen and main menu (findings/18) |
 | Playable level | 🔧 | the first two levels played to the end on Windows (findings/20 s.43); the first level runs at the game's own 30 fps, fights included, with clang-cl (29-31, one short dip to 27; findings/19 s.12) |
 
-**PS2 pieces replaced by the port's own code: 11 of 27 (41%)** `▰▰▰▰▱▱▱▱▱▱`
+**PS2 pieces replaced by the port's own code: 13 of 27 (48%)** `▰▰▰▰▰▱▱▱▱▱`
 
 | PS2 piece | Replaced | Becomes |
 |---|---|---|
-| IOP modules | `▰▱▱▱▱▱▱▱▱▱` 1 / 9 | port services answering each request (RPC) of the game, without running the IRX |
+| IOP modules | `▰▰▱▱▱▱▱▱▱▱` 2 / 9 | port services answering each request (RPC) of the game, without running the IRX |
 | VU microprograms | `▰▰▰▰▰▰▰▰▰▰` 9 / 9 | C++ translated at build time from the .DVP.ovlytab table (findings/11), run on the port's own VU model, src/vu/core (findings/21 s.35) |
 | Graphics (GS) | `▱▱▱▱▱▱▱▱▱▱` 0 / 4 | the port's Vulkan renderer |
-| Sound | `▰▰▰▰▰▱▱▱▱▱` 1 / 2 | each audio frame straight to the PC's output |
+| Sound | `▰▰▰▰▰▰▰▰▰▰` 2 / 2 | each audio frame straight to the PC's output |
 | Controllers | `▱▱▱▱▱▱▱▱▱▱` 0 / 1 | SDL3: keyboard, mouse and any controller |
 | Saves | `▱▱▱▱▱▱▱▱▱▱` 0 / 1 | save files on the PC, no memory card |
 | Videos | `▱▱▱▱▱▱▱▱▱▱` 0 / 1 | the PC's video decoder (if the game has MPEG videos) |
