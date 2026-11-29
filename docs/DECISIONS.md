@@ -212,3 +212,28 @@ Each decision: what, why, alternatives, and status
 - **Instead of**: making the MSVC build faster by hand (forcing the
   inlining MSVC declines). That remains possible but buys less than the
   compiler change did.
+
+## D17. Order of work: the complete VU block rewrite, then native audio
+
+- **Status**: accepted (maintainer decision, 2026-11-29).
+- **What**: first the translated VU blocks get their own execution model
+  ([findings/21](findings/21-vu1-translation.md) s.30, last point), in
+  this order: (1) pipeline state in locals inside a block, written back at
+  its exits; (2) exact early exits; (3) FMAC flags computed only where an
+  instruction reads them; (4) branches, delay slots and loops inside the
+  generated code, blocks chained without the run loop; (5) XGKICK copied in
+  batches; (6) FDIV/EFU timing at translation time; (7) more VU captures
+  (the end of level 2, the cave, later levels) and the VU0 programs through
+  the same path; (8) no dependence on the interpreter, so the programs
+  count as native on the README board. Every step must give the
+  interpreter's checksums (registers, flags, VU memory, GS output, cycle
+  count) on all captures. Then native audio: why the game is silent
+  (KNOWN_ISSUES B17), then ALASD and CDARB's audio streams as port
+  services (D12).
+- **Why**: the end of level 2 is still limited by the VU1 work
+  ([findings/20](findings/20-vu1-census-and-gs-thread.md) s.46); the game
+  has no sound.
+- **Instead of**: the GPU (Vulkan) GS right after the VU: left until the
+  whole game can be played, so that every level's effects can be recorded
+  and compared (the GS on the CPU stays the exact reference).
+

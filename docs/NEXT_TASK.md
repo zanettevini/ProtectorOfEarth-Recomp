@@ -2,6 +2,10 @@
 
 ## For the agent
 
+0. **Order of work (decision D17):** the complete VU block rewrite
+   (findings/21 s.30, steps 1-8 of D17), then native audio (B17, D12).
+   The GPU GS comes after the whole game is playable.
+
 1. **Next: faster translated VU code (decision D14, findings/21 s.11).**
    Windows after patches 0045-0063 (findings/20 s.41): the first level
    runs at the game's own 30 fps almost all the time, in a fight with
