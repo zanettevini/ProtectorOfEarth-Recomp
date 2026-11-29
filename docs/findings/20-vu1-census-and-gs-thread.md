@@ -1353,3 +1353,23 @@ per second in one-minute averages in the first level.
   three times; `synth3.gsr` up to record 17,800 on 16 bands, 12 runs:
   12 times the reference (before the fix: 11 different hashes in 12
   runs). ps2xTest 454/454.
+
+## 45. Windows with clang-cl; how evenly ten bands share the work
+
+- With the clang-cl build (findings/19 s.12) the first level's fights ran
+  at 29-31 game frames per second. In the heaviest 10 s window the GS was
+  again close to its limit: 4.28 million draws and 150,000 CLUT loads,
+  band 0 drew 5.2 s and waited 2.7 s for the other bands, and the
+  producers were held by the queue limit 2,042 times (0.64 s; 7.9% of the
+  VIF1 worker's samples in `AsyncBackend::push`). In the other windows the
+  queue limit held them for 0-0.01 s.
+- Each band's share of the level recording, `--row-band K 10` under
+  callgrind (`--toggle-collect='GSCpuBackend::Submit*'`, 60,000 records):
+  bands 0-7 1.01-1.08 G instructions, bands 8 and 9 0.70-0.71 G; 9.83 G in
+  all against 9.55 G for one backend (3% done twice). A 448-row frame has
+  28 strips of 16 rows, so bands 0-7 get 3 strips and bands 8-9 get 2: the
+  slowest band does 10.7% of the rows instead of 10%. Smaller strips do
+  not help much (8 rows: 6 of 56 strips, still 10.7%; 1 row: 10.04%) and
+  cost more work done twice, so the strips stay. The GS needs less work
+  per pixel, or a renderer on the GPU (the "Graphics (GS)" piece of the
+  README board), not a better split.
