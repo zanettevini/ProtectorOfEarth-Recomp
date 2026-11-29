@@ -11,7 +11,14 @@
 // a backend and comparing the hashes checks a change on cases the game's
 // own recording may not reach. It holds no game data.
 //
-//   ben10_gs_synth OUT [--seed N] [--records N] [--any-texture 1]
+//   ben10_gs_synth OUT [--seed N] [--records N] [--any-texture 1] [--repeat-passes 1]
+//
+// --repeat-passes 1: also small render-target passes (one to three draws
+// into a frame of at most 128x128 pixels, mostly without Z and with a
+// blend that does not read the frame), repeated byte for byte later with
+// other draws, uploads and CLUT loads in between, and draws that sample
+// the pass's frame: the case the async backend leaves out when it repeats
+// unchanged (findings/20 s.47).
 //
 // By default the recording follows the rule the row bands rely on
 // (gs_async_backend.cpp): a TEXFLUSH before every textured draw, and no
@@ -171,6 +178,7 @@ int main(int argc, char **argv)
     uint64_t seed = 1;
     long records = 60000;
     bool anyTexture = false;
+    bool repeatPasses = false;
     for (int i = 2; i + 1 < argc; i += 2)
     {
         const std::string arg = argv[i];
@@ -180,6 +188,8 @@ int main(int argc, char **argv)
             records = std::atol(argv[i + 1]);
         else if (arg == "--any-texture")
             anyTexture = std::atoi(argv[i + 1]) != 0;
+        else if (arg == "--repeat-passes")
+            repeatPasses = std::atoi(argv[i + 1]) != 0;
     }
     std::FILE *file = std::fopen(argv[1], "wb");
     if (!file)
@@ -202,9 +212,63 @@ int main(int argc, char **argv)
 
     constexpr GSPrimType kTypes[] = {GS_PRIM_TRIANGLE, GS_PRIM_TRISTRIP, GS_PRIM_TRIFAN, GS_PRIM_TRIANGLE,
                                      GS_PRIM_SPRITE, GS_PRIM_SPRITE, GS_PRIM_POINT, GS_PRIM_LINE};
+    std::vector<GSPrimitiveBatch> lastPass;
     for (long n = 0; n < records; ++n)
     {
         const uint32_t kind = rnd.below(100u);
+        if (repeatPasses && kind >= 5u && rnd.chance(12))
+        {
+            if (lastPass.empty() || rnd.chance(35))
+            {
+                // A new pass: one to three draws into one small frame.
+                lastPass.clear();
+                GSDrawState base = randomState(rnd, GS_PRIM_TRIANGLE);
+                GSContext &c = base.context;
+                c.frame.fbp = 400u + rnd.below(80u);
+                c.frame.fbw = 1u + rnd.below(2u);
+                c.scissor.x0 = 0;
+                c.scissor.y0 = 0;
+                c.scissor.x1 = static_cast<uint16_t>(16u + rnd.below(112u));
+                c.scissor.y1 = static_cast<uint16_t>(16u + rnd.below(112u));
+                c.xyoffset.ofx = 0;
+                c.xyoffset.ofy = 0;
+                if (rnd.chance(80))
+                {
+                    c.zbuf.zmask = true;
+                    c.test = (c.test & ~(3ull << 17)) | (1ull << 17); // ZTST ALWAYS
+                }
+                if (rnd.chance(70))
+                    c.test &= ~(1ull << 14); // no DATE
+                if (rnd.chance(60))
+                    c.alpha = (c.alpha & ~0xFFull) | 0x2Aull; // (0 - 0) * FIX + Cs
+                const uint32_t draws = 1u + rnd.below(3u);
+                for (uint32_t d = 0; d < draws; ++d)
+                {
+                    const GSPrimType type = rnd.chance(50) ? GS_PRIM_TRIANGLE : GS_PRIM_SPRITE;
+                    GSPrimitiveBatch batch{};
+                    batch.state = base;
+                    batch.state.prim.type = type;
+                    batch.state.context.tex0.tbp0 = rnd.below(512u * 32u);
+                    int tries = 0;
+                    while (batch.state.prim.tme && samplesOwnBuffers(batch.state) && tries++ < 50)
+                        batch.state.context.tex0.tbp0 = rnd.below(512u * 32u);
+                    if (samplesOwnBuffers(batch.state))
+                        batch.state.prim.tme = false;
+                    batch.vertexCount = type == GS_PRIM_SPRITE ? 2 : 3;
+                    for (uint32_t i = 0; i < batch.vertexCount; ++i)
+                        batch.vertices[i] = randomVertex(rnd, batch.state, rnd.real(0.0f, 128.0f), rnd.real(0.0f, 128.0f), 80.0f);
+                    lastPass.push_back(batch);
+                }
+            }
+            // The pass (new or repeated), after a TEXFLUSH.
+            out.tag(Tag::TextureFlush);
+            for (const GSPrimitiveBatch &batch : lastPass)
+            {
+                out.tag(Tag::Submit);
+                out.put(batch);
+            }
+            continue;
+        }
         if (kind < 2u)
         {
             GSTex0Reg tex0{};
@@ -256,7 +320,24 @@ int main(int argc, char **argv)
             const GSPrimType type = rnd.pick(kTypes);
             GSPrimitiveBatch batch{};
             batch.state = randomState(rnd, type);
-            if (!anyTexture && batch.state.prim.tme)
+            if (repeatPasses && !lastPass.empty() && rnd.chance(25))
+            {
+                // Sample the last pass's frame.
+                const GSContext &pc = lastPass.front().state.context;
+                batch.state.prim.tme = true;
+                batch.state.context.tex0.tbp0 = pc.frame.fbp * 32u;
+                batch.state.context.tex0.tbw = static_cast<uint8_t>(pc.frame.fbw);
+                batch.state.context.tex0.psm = pc.frame.psm;
+                batch.state.context.tex0.tw = 7;
+                batch.state.context.tex0.th = 7;
+                batch.state.textureWidth = 128;
+                batch.state.textureHeight = 128;
+                if (samplesOwnBuffers(batch.state))
+                    batch.state.prim.tme = false;
+                else
+                    out.tag(Tag::TextureFlush);
+            }
+            else if (!anyTexture && batch.state.prim.tme)
             {
                 // Frames and Z buffers stay in the lower pages; textures
                 // move until they miss this draw's own buffers.

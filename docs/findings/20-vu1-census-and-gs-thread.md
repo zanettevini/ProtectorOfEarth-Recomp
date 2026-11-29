@@ -1398,3 +1398,59 @@ per second in one-minute averages in the first level.
   recording can be made at a place reached by playing; the recording's
   structs have the same layout on MSVC/clang-cl and GCC (no bitfields), so
   a Windows recording replays on Linux.
+
+## 47. The cave: one render target drawn again and again; identical passes left out (patch 0067)
+
+- A recording of the cave (`run-record-cave.bat`: the clang-cl build with
+  `BEN10_GS_RECORD_KEY=1`, F9 held in the slow stretch; 10 s, 2,419,136
+  records, 896 MB) replays on Linux: the recording's structs have the same
+  layout on clang-cl and GCC, and `--sync` against `--bands 10` gives the
+  same hashes. The replay shows the cave's barriers: 16,000 segments per
+  10 s of replay, texture and written-after-read barriers in equal numbers.
+- Counting which draws end segments (a temporary counter in the
+  dispatcher): nearly all are draws into a 128x128 render target at FBP
+  361 (36,626 draws in the 10 s, 1.7% of all), and draws into the main
+  frame that sample it (TBP0 11552 = 361 x 32). The
+  game, for each surface patch of the cave, draws two triangles covering
+  the target with a scrolling texture (the same texture and coordinates
+  each time within a frame; TEST: Z test ALWAYS, no Z write; ALPHA:
+  (0 - 0) x FIX + Cs, so the source colour only), then draws the patch in
+  the main frame sampling the target. 18,313 such passes in 10 s; 17,222
+  repeat the pass before them (same texture), 1,091 change it.
+- Every redraw writes pages the segment read, and every use reads pages it
+  wrote, so the bands met at a barrier every pass. But a draw whose pixels
+  depend only on the draw (no Z read or write, no destination alpha test,
+  no antialiasing, a blend that reads neither Cd nor Ad; FBMSK, the alpha
+  test and FBA only choose which bits of the draw's own value are
+  written) leaves every pixel it touches with the same value however often
+  it runs; so does a run of such draws. So when a pass is byte for byte the
+  same as the last pass on the same pages, and nothing has written those
+  pages or the pages it read since, drawing it again changes no byte.
+- `src/gs/gs_async_backend.cpp` (banded mode): consecutive draws into the
+  same small frame (at most 32 pages) that qualify are collected as a
+  pass; at its end, its signature (FNV-1a of the draws' bytes and of the
+  CLUT, `GSCpuBackend::ClutHash`, patch 0067) is compared with the
+  remembered pass on the same frame. Equal and still valid: the pass is
+  left out (its commands are reported done). Otherwise it goes through
+  the usual band rules and is remembered. The memo is dropped by any
+  draw, transfer, clear, VRAM write, initialisation or reset that writes
+  the pass's frame or the pages its draws read.
+  `BEN10_GS_SKIP_REPEATED_PASSES=0` turns it off; the `[gs-async]` line
+  counts the passes and draws left out.
+- Checked (Linux):
+  - the cave: the same hashes with `--sync` and 10 bands; 11,965 passes
+    (23,930 draws) left out in the first 10 s of replay, segments 16,072
+    -> 4,418, written-after-read barriers 7,565 -> 715, texture barriers
+    7,583 -> 755. Replay time on 2 bands (2-core machine) 20.2-20.6 s ->
+    13.3-13.4 s;
+  - the level recording (438 passes left out) and the six random
+    recordings (none): reference hashes with 2, 3, 6, 10 and 16 bands,
+    twice each;
+  - `ben10_gs_synth --repeat-passes 1` (new): random small passes, repeated
+    byte for byte with draws, uploads and CLUT loads in between, and draws
+    sampling the pass's frame. Three recordings of 40,000 records (seeds
+    11-13), 845-889 passes left out each, hashes every 2,000 records equal
+    to `--sync` with 2, 6, 10 and 16 bands, twice each. Two deliberate
+    mistakes were caught by them: every draw counted as qualifying, and
+    the memo not dropped on writes;
+  - ps2xTest 454/454; the game reaches the first level.

@@ -610,6 +610,7 @@ namespace ben10::gs_async
         void Initialize(uint8_t *vram, uint32_t vramSize) override
         {
             drain();
+            m_memoReset.store(true, std::memory_order_release);
             m_vram = vram;
             m_vramSize = vramSize;
             m_main->Initialize(vram, vramSize);
@@ -620,6 +621,7 @@ namespace ben10::gs_async
         void Reset() override
         {
             drain();
+            m_memoReset.store(true, std::memory_order_release);
             m_main->Reset();
             for (auto &band : m_bands)
                 band->Reset();
@@ -655,6 +657,7 @@ namespace ben10::gs_async
         bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override
         {
             drain();
+            m_memoReset.store(true, std::memory_order_release);
             return m_main->ClearFramebuffer(context, rgba);
         }
 
@@ -673,6 +676,7 @@ namespace ben10::gs_async
         void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override
         {
             drain();
+            m_memoReset.store(true, std::memory_order_release);
             m_main->WriteVram(psm, base, bw, x, y, value);
         }
 
@@ -982,46 +986,22 @@ namespace ben10::gs_async
                     batch.swap(m_queue);
                     taken = m_submitted;
                 }
+                if (m_memoReset.exchange(false, std::memory_order_acq_rel))
+                    m_passMemo.valid = false;
                 for (Command &command : batch)
                 {
-                    if (auto *submit = std::get_if<SubmitCommand>(&command))
+                    if (std::holds_alternative<SubmitCommand>(command))
                     {
-                        const GSDrawState &state = submit->batch.state;
                         ++m_stats.draws;
-                        if (banded)
-                        {
-                            const PageSet *texture = state.prim.tme ? &cachedTexturePages(submit->batch) : nullptr;
-                            const WriteSets &sets = cachedWrittenPages(state);
-                            if (drawsOverItself(submit->batch, sets, texture))
-                            {
-                                // Rows of this one draw share memory: drawn
-                                // whole, in order, on the main backend.
-                                runSegment(segment, Barrier::Serial);
-                                m_main->Submit(submit->batch);
-                                ++m_stats.serialDraws;
-                                reportDone(1u);
-                                continue;
-                            }
-                            // Bands run a segment at their own pace: a band
-                            // still on an earlier draw (or CLUT load) could
-                            // read a page that a faster band is already
-                            // writing for this draw (findings/20 s.44).
-                            if ((sets.written & m_segmentReads).any())
-                                runSegment(segment, Barrier::Reread);
-                            if (texture)
-                            {
-                                if ((*texture & m_segmentWrites).any())
-                                    runSegment(segment, Barrier::Texture); // the texture may be in an unfinished band
-                                m_segmentReads |= *texture;
-                            }
-                            if (layoutConflict(state, sets))
-                                runSegment(segment, Barrier::Layout);
-                            recordLayouts(state, sets);
-                            m_segmentWrites |= sets.written;
-                        }
-                        segment.push_back(&command);
+                        if (banded && collectPassDraw(command, segment))
+                            continue;
+                        dispatchDraw(command, segment, banded);
+                        if (segment.size() >= kSegmentLimit)
+                            runSegment(segment, Barrier::Length);
+                        continue;
                     }
-                    else if (auto *clut = std::get_if<LoadClutCommand>(&command))
+                    closePass(segment);
+                    if (auto *clut = std::get_if<LoadClutCommand>(&command))
                     {
                         ++m_stats.clutLoads;
                         if (banded)
@@ -1061,6 +1041,8 @@ namespace ben10::gs_async
                                               : transfer->command.direction == 3u ? PageSet{}
                                                                                   : PageSet{}.set();
                         }
+                        if (m_passMemo.valid && (m_transferPages & (m_passMemo.frame | m_passMemo.inputs)).any())
+                            m_passMemo.valid = false;
                         if (!banded || m_transferPages.all() || (m_segmentWrites & m_transferPages).any())
                             runSegment(segment, Barrier::Transfer);
                         else if ((m_segmentReads & m_transferPages).any())
@@ -1078,11 +1060,187 @@ namespace ben10::gs_async
                     if (segment.size() >= kSegmentLimit)
                         runSegment(segment, Barrier::Length);
                 }
+                closePass(segment);
                 runSegment(segment, Barrier::Idle);
                 batch.clear();
                 reportIfDue();
             }
         }
+
+        // One draw through the band rules (or whole on the main backend).
+        void dispatchDraw(Command &command, std::vector<Command *> &segment, bool banded)
+        {
+            auto &submit = std::get<SubmitCommand>(command);
+            const GSDrawState &state = submit.batch.state;
+            if (banded)
+            {
+                const PageSet *texture = state.prim.tme ? &cachedTexturePages(submit.batch) : nullptr;
+                const WriteSets &sets = cachedWrittenPages(state);
+                // A write to the pages of the remembered pass, or to what it
+                // read, and the pass can no longer be left out (s.47).
+                if (m_passMemo.valid && (sets.written & (m_passMemo.frame | m_passMemo.inputs)).any())
+                    m_passMemo.valid = false;
+                if (drawsOverItself(submit.batch, sets, texture))
+                {
+                    // Rows of this one draw share memory: drawn
+                    // whole, in order, on the main backend.
+                    runSegment(segment, Barrier::Serial);
+                    m_main->Submit(submit.batch);
+                    ++m_stats.serialDraws;
+                    reportDone(1u);
+                    return;
+                }
+                // Bands run a segment at their own pace: a band
+                // still on an earlier draw (or CLUT load) could
+                // read a page that a faster band is already
+                // writing for this draw (findings/20 s.44).
+                if ((sets.written & m_segmentReads).any())
+                    runSegment(segment, Barrier::Reread);
+                if (texture)
+                {
+                    if ((*texture & m_segmentWrites).any())
+                        runSegment(segment, Barrier::Texture); // the texture may be in an unfinished band
+                    m_segmentReads |= *texture;
+                }
+                if (layoutConflict(state, sets))
+                    runSegment(segment, Barrier::Layout);
+                recordLayouts(state, sets);
+                m_segmentWrites |= sets.written;
+            }
+            segment.push_back(&command);
+        }
+
+        // Repeated render-target passes (findings/20 s.47). The game draws
+        // into a small render target and samples it, then draws the same
+        // thing into it again for the next surface, thousands of times a
+        // second in places: every redraw is a write to pages the segment
+        // read (a barrier) and every use a read of pages it wrote (another).
+        // A pass is a run of consecutive draws into the same small frame
+        // (at most kPassMaxPages pages) whose pixels do not depend on what
+        // the frame held before: no Z test that reads Z and no Z write, no
+        // destination alpha test, no antialiasing, and a blend (if any)
+        // that does not read the frame. Each pixel such a draw touches ends
+        // up a function of the draw alone, so running a pass a second time
+        // on its own result changes no byte. When a pass is identical to the
+        // last one on the same pages (the draws' bytes and the CLUT), and
+        // nothing has written those pages or the pages it read since, it is
+        // left out: GS memory ends up exactly as if it had been drawn.
+        static constexpr size_t kPassMaxPages = 32;
+        struct PassMemo
+        {
+            bool valid = false;
+            PageSet frame;  // the pass's frame pages
+            PageSet inputs; // the pages its draws read (textures)
+            uint64_t signature = 0;
+        };
+        static uint64_t fnv(uint64_t hash, const void *data, size_t size)
+        {
+            const auto *bytes = static_cast<const uint8_t *>(data);
+            for (size_t i = 0; i < size; ++i)
+                hash = (hash ^ bytes[i]) * 0x100000001b3ull;
+            return hash;
+        }
+        // Whether the draw's pixels depend only on the draw (see above).
+        static bool overwritesOnly(const GSDrawState &state)
+        {
+            const GSContext &ctx = state.context;
+            if (state.prim.aa1)
+                return false;
+            if (!ctx.zbuf.zmask || ((ctx.test >> 17) & 3u) >= 2u)
+                return false; // writes or reads Z
+            if ((ctx.test >> 14) & 1u)
+                return false; // DATE reads the frame's alpha
+            if (state.prim.abe)
+            {
+                const uint64_t a = ctx.alpha;
+                const uint32_t A = a & 3u, B = (a >> 2) & 3u, C = (a >> 4) & 3u, D = (a >> 6) & 3u;
+                if (A == 1u || B == 1u || C == 1u || D == 1u)
+                    return false; // the blend reads the frame (Cd or Ad)
+            }
+            return true;
+        }
+        bool collectPassDraw(Command &command, std::vector<Command *> &segment)
+        {
+            if (!m_passesEnabled)
+                return false;
+            const GSPrimitiveBatch &batch = std::get<SubmitCommand>(command).batch;
+            const GSDrawState &state = batch.state;
+            if (!overwritesOnly(state))
+            {
+                closePass(segment);
+                return false;
+            }
+            const WriteSets sets = cachedWrittenPages(state);
+            if (sets.frame.count() > kPassMaxPages || sets.frame.all())
+            {
+                closePass(segment);
+                return false;
+            }
+            PageSet texture;
+            if (state.prim.tme)
+            {
+                texture = cachedTexturePages(batch);
+                if ((texture & sets.frame).any())
+                {
+                    closePass(segment);
+                    return false; // samples its own frame
+                }
+            }
+            if (!m_pass.empty() && !(sets.frame == m_passFrame))
+                closePass(segment);
+            if (m_pass.empty())
+            {
+                m_passFrame = sets.frame;
+                m_passInputs.reset();
+                m_passSignature = 0xcbf29ce484222325ull;
+            }
+            m_pass.push_back(&command);
+            m_passInputs |= texture;
+            m_passSignature = fnv(m_passSignature, &batch, sizeof(batch));
+            return true;
+        }
+        // Ends the pass being collected: left out if it repeats the
+        // remembered one, otherwise dispatched draw by draw and remembered.
+        void closePass(std::vector<Command *> &segment)
+        {
+            if (m_pass.empty())
+                return;
+            uint64_t signature = m_passSignature;
+            const uint64_t clut = m_main->ClutHash();
+            signature = fnv(signature, &clut, sizeof(clut));
+            if (m_passMemo.valid && m_passMemo.frame == m_passFrame && m_passMemo.signature == signature)
+            {
+                ++m_stats.passesLeftOut;
+                m_stats.passDrawsLeftOut += m_pass.size();
+                reportDone(m_pass.size());
+                m_pass.clear();
+                return;
+            }
+            for (Command *draw : m_pass)
+            {
+                dispatchDraw(*draw, segment, true);
+                if (segment.size() >= kSegmentLimit)
+                    runSegment(segment, Barrier::Length);
+            }
+            m_pass.clear();
+            m_passMemo.valid = true;
+            m_passMemo.frame = m_passFrame;
+            m_passMemo.inputs = m_passInputs;
+            m_passMemo.signature = signature;
+        }
+        std::vector<Command *> m_pass;
+        PageSet m_passFrame;
+        PageSet m_passInputs;
+        uint64_t m_passSignature = 0;
+        PassMemo m_passMemo;
+        const bool m_passesEnabled = []()
+        {
+            const char *v = std::getenv("BEN10_GS_SKIP_REPEATED_PASSES");
+            return !(v && v[0] == '0');
+        }();
+        // Set by Reset, Initialize, ClearFramebuffer and WriteVram (they
+        // change GS memory outside the queue); read by the dispatcher.
+        std::atomic<bool> m_memoReset{false};
 
         // The pixels a draw can reach, inside the scissor: for a sprite the
         // rectangle DrawSprite draws (truncated corners less the XYOFFSET,
@@ -1307,12 +1465,14 @@ namespace ben10::gs_async
             { return std::chrono::duration<double>(d).count(); };
             const auto &b = m_stats.barriers;
             std::fprintf(stderr,
-                         "[gs-async] last %.1f s: %llu draws and %llu CLUT loads in %llu segments (ended by texture %llu, CLUT %llu, "
+                         "[gs-async] last %.1f s: %llu draws and %llu CLUT loads in %llu segments (%llu repeated render-target passes left out, %llu draws; ended by texture %llu, CLUT %llu, "
                          "transfer %llu, length %llu, idle %llu, layout %llu, serial draw %llu, written after read %llu; %llu serial draws; %llu transfer commands ran ahead of the segment, %llu of them with page copies); band 0 drew %.2f s and waited %.2f s for the "
                          "other bands; producers held by the queue limit %llu times (%.2f s), drains %llu (%.2f s)\n",
                          seconds(elapsed), static_cast<unsigned long long>(m_stats.draws),
                          static_cast<unsigned long long>(m_stats.clutLoads),
                          static_cast<unsigned long long>(m_stats.segments),
+                         static_cast<unsigned long long>(m_stats.passesLeftOut),
+                         static_cast<unsigned long long>(m_stats.passDrawsLeftOut),
                          static_cast<unsigned long long>(b[0]), static_cast<unsigned long long>(b[1]),
                          static_cast<unsigned long long>(b[2]), static_cast<unsigned long long>(b[3]),
                          static_cast<unsigned long long>(b[4]), static_cast<unsigned long long>(b[5]),
@@ -1402,6 +1562,8 @@ namespace ben10::gs_async
             uint64_t serialDraws = 0;  // draws made whole on the main backend
             uint64_t transfersAhead = 0; // transfer commands run without a barrier
             uint64_t transfersOverlaid = 0; // of them, with copies of pages queued draws read
+            uint64_t passesLeftOut = 0;     // repeated render-target passes (s.47)
+            uint64_t passDrawsLeftOut = 0;
             Clock::duration band0{};
             Clock::duration otherBands{};
         };

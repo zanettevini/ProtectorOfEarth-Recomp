@@ -30,8 +30,12 @@
    clang-cl (`build-clang.bat`, patch 0066), runs `vu-bench.bat` (both
    builds' VU speed) and `run-clang.bat` through the fights. Done
    (findings/19 s.12, D16): clang-cl +43% on the VU code, fights at 29-31
-   fps with one short dip to 27. Next: the VU block rewrite of
-   findings/21 s.29 for the last dips.
+   fps with one short dip to 27. Two full levels (findings/20 s.46): the
+   cave of level 1 was GS-bound (one render target redrawn ~1,800 times a
+   second, a barrier each time), fixed by leaving out identical passes
+   (s.47, patch 0067): the maintainer rebuilds (`build-clang.bat`) and
+   plays both levels again (`run-clang.bat`). Then the end of level 2 is
+   VU-bound: the VU block rewrite of findings/21 s.29.
    Next on the worker (s.41): the GS dispatcher now polls before sleeping,
    so pushes skip the wake-up call (s.42, to measure on Windows); then the
    VU1 helpers (`materializeFlags`, `normalizeOperand`, `applyFmacSlow`,
@@ -138,7 +142,7 @@
    common VU0 macro operations (patches 0054-0056 fixed what they
    found). R27 (PCSX2 and the runtime disagree on exponent-255 floats)
    waits for the ps2autotests results.
-5. Send patches 0002-0066 upstream to PS2Recomp.
+5. Send patches 0002-0067 upstream to PS2Recomp.
 
 ## For the maintainer (when testing on Windows)
 
