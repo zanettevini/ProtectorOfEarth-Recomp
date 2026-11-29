@@ -20,8 +20,10 @@
    First rounds of trimming the model's step for translated code (s.36,
    s.37 loop blocks): 79.7 M. Next in step 8: more of it (flag entries, the hazard maxes, the
    per-cycle step), with `ben10_vu1_replay --core` and the interpreter as
-   references. Step 7
-   (captures of the level-2 end and the cave) needs the maintainer.
+   references. Both levels on Windows (s.38): 97.5% of the time at
+   30-31 fps; the level-2 end still waits on the VIF1 worker, in level-2
+   programs the replay does not cover: step 7 (captures there) needs the
+   maintainer.
    The GPU GS comes after the whole game is playable.
 
 1. **Next: faster translated VU code (decision D14, findings/21 s.11).**

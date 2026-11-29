@@ -168,7 +168,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = vs[c] + bc;
-            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode, instr);
             return;
         }
         return;
@@ -182,7 +182,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = vs[c] - bc;
-            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode, instr);
             return;
         }
         return;
@@ -197,7 +197,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = acc[c] + vs[c] * bc;
-            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+            applyFmacDest(vd, result, dest, vs, ops, kElideMode, instr);
             return;
         }
         return;
@@ -212,7 +212,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = acc[c] - vs[c] * bc;
-            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+            applyFmacDest(vd, result, dest, vs, ops, kElideMode, instr);
             return;
         }
         return;
@@ -256,7 +256,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = vs[c] * bc;
-            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+            applyFmacDest(vd, result, dest, vs, ops, kElideMode, instr);
             return;
         }
         return;
@@ -267,7 +267,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = vs[c] * q;
-            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+            applyFmacDest(vd, result, dest, vs, ops, kElideMode, instr);
             return;
         }
         return;
@@ -288,7 +288,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = vs[c] * i;
-            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+            applyFmacDest(vd, result, dest, vs, ops, kElideMode, instr);
             return;
         }
         return;
@@ -308,7 +308,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = vs[c] + q;
-            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode, instr);
             return;
         }
         return;
@@ -319,7 +319,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = acc[c] + vs[c] * q;
-            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+            applyFmacDest(vd, result, dest, vs, ops, kElideMode, instr);
             return;
         }
         return;
@@ -329,7 +329,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = vs[c] + i;
-            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode, instr);
             return;
         }
         return;
@@ -340,7 +340,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = acc[c] + vs[c] * i;
-            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+            applyFmacDest(vd, result, dest, vs, ops, kElideMode, instr);
             return;
         }
         return;
@@ -350,7 +350,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = vs[c] - q;
-            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode, instr);
             return;
         }
         return;
@@ -361,7 +361,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = acc[c] - vs[c] * q;
-            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+            applyFmacDest(vd, result, dest, vs, ops, kElideMode, instr);
             return;
         }
         return;
@@ -371,7 +371,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = vs[c] - i;
-            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode, instr);
             return;
         }
         return;
@@ -382,7 +382,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = acc[c] - vs[c] * i;
-            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+            applyFmacDest(vd, result, dest, vs, ops, kElideMode, instr);
             return;
         }
         return;
@@ -392,7 +392,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = vs[c] + vt[c];
-            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode, instr);
             return;
         }
         return;
@@ -402,7 +402,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = acc[c] + vs[c] * vt[c];
-            applyFmacDest(vd, result, dest, vs, vt, kElideMode);
+            applyFmacDest(vd, result, dest, vs, vt, kElideMode, instr);
             return;
         }
         return;
@@ -412,7 +412,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = vs[c] * vt[c];
-            applyFmacDest(vd, result, dest, vs, vt, kElideMode);
+            applyFmacDest(vd, result, dest, vs, vt, kElideMode, instr);
             return;
         }
         return;
@@ -432,7 +432,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = vs[c] - vt[c];
-            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode, instr);
             return;
         }
         return;
@@ -442,7 +442,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             BEN10_VU_UNROLL_LANES
             for (int c = 0; c < 4; c++)
                 result[c] = acc[c] - vs[c] * vt[c];
-            applyFmacDest(vd, result, dest, vs, vt, kElideMode);
+            applyFmacDest(vd, result, dest, vs, vt, kElideMode, instr);
             return;
         }
         return;
@@ -455,7 +455,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             result[3] = 0.0f;
             const float opLeft[4] = {vs[1], vs[2], vs[0], vs[3]}; // as fmacProductOperands4
             const float opRight[4] = {vt[2], vt[0], vt[1], vt[3]};
-            applyFmacDest(vd, result, dest, opLeft, opRight, kElideMode);
+            applyFmacDest(vd, result, dest, opLeft, opRight, kElideMode, instr);
             return;
         }
         return;
@@ -495,7 +495,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = vs[c] + bc;
-                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode, instr);
                     return;
                 }
                 return;
@@ -509,7 +509,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = vs[c] - bc;
-                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode, instr);
                     return;
                 }
                 return;
@@ -524,7 +524,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = acc[c] + vs[c] * bc;
-                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                    applyFmacDestAcc(result, dest, vs, ops, kElideMode, instr);
                     return;
                 }
                 return;
@@ -539,7 +539,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = acc[c] - vs[c] * bc;
-                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                    applyFmacDestAcc(result, dest, vs, ops, kElideMode, instr);
                     return;
                 }
                 return;
@@ -642,7 +642,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = vs[c] * bc;
-                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                    applyFmacDestAcc(result, dest, vs, ops, kElideMode, instr);
                     return;
                 }
                 return;
@@ -653,7 +653,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = vs[c] * q;
-                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                    applyFmacDestAcc(result, dest, vs, ops, kElideMode, instr);
                     return;
                 }
                 return;
@@ -674,7 +674,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = vs[c] * i;
-                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                    applyFmacDestAcc(result, dest, vs, ops, kElideMode, instr);
                     return;
                 }
                 return;
@@ -718,7 +718,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = vs[c] + q;
-                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode, instr);
                     return;
                 }
                 return;
@@ -729,7 +729,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = acc[c] + vs[c] * q;
-                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                    applyFmacDestAcc(result, dest, vs, ops, kElideMode, instr);
                     return;
                 }
                 return;
@@ -739,7 +739,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = vs[c] + i;
-                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode, instr);
                     return;
                 }
                 return;
@@ -750,7 +750,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = acc[c] + vs[c] * i;
-                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                    applyFmacDestAcc(result, dest, vs, ops, kElideMode, instr);
                     return;
                 }
                 return;
@@ -760,7 +760,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = vs[c] - q;
-                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode, instr);
                     return;
                 }
                 return;
@@ -771,7 +771,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = acc[c] - vs[c] * q;
-                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                    applyFmacDestAcc(result, dest, vs, ops, kElideMode, instr);
                     return;
                 }
                 return;
@@ -781,7 +781,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = vs[c] - i;
-                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode, instr);
                     return;
                 }
                 return;
@@ -792,7 +792,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = acc[c] - vs[c] * i;
-                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                    applyFmacDestAcc(result, dest, vs, ops, kElideMode, instr);
                     return;
                 }
                 return;
@@ -802,7 +802,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = vs[c] + vt[c];
-                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode, instr);
                     return;
                 }
                 return;
@@ -812,7 +812,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = acc[c] + vs[c] * vt[c];
-                    applyFmacDestAcc(result, dest, vs, vt, kElideMode);
+                    applyFmacDestAcc(result, dest, vs, vt, kElideMode, instr);
                     return;
                 }
                 return;
@@ -822,7 +822,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = vs[c] * vt[c];
-                    applyFmacDestAcc(result, dest, vs, vt, kElideMode);
+                    applyFmacDestAcc(result, dest, vs, vt, kElideMode, instr);
                     return;
                 }
                 return;
@@ -832,7 +832,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = vs[c] - vt[c];
-                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode, instr);
                     return;
                 }
                 return;
@@ -842,7 +842,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     BEN10_VU_UNROLL_LANES
                     for (int c = 0; c < 4; c++)
                         result[c] = acc[c] - vs[c] * vt[c];
-                    applyFmacDestAcc(result, dest, vs, vt, kElideMode);
+                    applyFmacDestAcc(result, dest, vs, vt, kElideMode, instr);
                     return;
                 }
                 return;
@@ -855,7 +855,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
                     result[3] = 0.0f;
                     const float opLeft[4] = {vs[1], vs[2], vs[0], vs[3]}; // as fmacProductOperands4
                     const float opRight[4] = {vt[2], vt[0], vt[1], vt[3]};
-                    applyFmacDestAcc(result, dest, opLeft, opRight, kElideMode);
+                    applyFmacDestAcc(result, dest, opLeft, opRight, kElideMode, instr);
                     return;
                 }
                 return;

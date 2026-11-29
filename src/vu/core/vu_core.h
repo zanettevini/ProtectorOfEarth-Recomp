@@ -539,10 +539,13 @@ private:
     // opLeft/opRight: the product operands (normalised) of a product or
     // product-sum instruction, as its executor already has them (nullptr:
     // read from the registers, fmacProductOperands4; findings/21 s.32).
-    void applyFmacDest(float *dst, float *result, uint8_t dest, const float *opLeft = nullptr,
-                       const float *opRight = nullptr, int elideMode = -1);
-    void applyFmacDestAcc(float *result, uint8_t dest, const float *opLeft = nullptr, const float *opRight = nullptr,
-                          int elideMode = -1);
+    // word: the upper instruction (the executor's own, a constant in
+    // translated code; findings/21 s.38), not read back from
+    // m_currentUpperInstruction.
+    void applyFmacDest(float *dst, float *result, uint8_t dest, const float *opLeft, const float *opRight, int elideMode,
+                       uint32_t word);
+    void applyFmacDestAcc(float *result, uint8_t dest, const float *opLeft, const float *opRight, int elideMode,
+                          uint32_t word);
     // productLeft/productRight: the product operands of a product-sum
     // instruction, read once by applyFmacDest (nullptr: read here).
     void normalizeFmacResult(float *result, uint8_t dest, uint8_t laneFlags[4],

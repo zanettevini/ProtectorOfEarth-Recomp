@@ -1310,3 +1310,28 @@ Fight workloads under callgrind, resolver left out, from s.35's 85.4 M.
   size (a division per qword); VU memory is 4 or 16 KB, so a mask gives the
   same offset (the division stays for any other size). Instruction count
   the same (79.9 M), one division less per qword in time.
+
+## 38. Both levels on Windows with the port's model; FMAC word passed on (clang-cl)
+
+- The maintainer played the first two levels with the clang-cl build of
+  s.35-37 (`run-clang.bat`: 10 GS bands, the VIF1 worker, its sampling
+  profile). Of 1,178 one-second windows, 1,148 (97.5%) ran at the game's
+  own 30-31 fps; 23 at 25-29; one at 23; two at 14 (vblanks fell to 28 in
+  them as well: the whole program was held, not the VU). The end of level
+  2 still has about ten seconds at 23-28 fps, with the EE waiting for the
+  VIF1 worker (204 times in 10 s, 14 ms on average).
+- The first runs of that build ended at the first jumping puzzle after the
+  boss cutscene: the sampling profiler's stack walk (KNOWN_ISSUES B19), not
+  the game; found with the new crash report.
+- The worker's profile in its busiest window (57% busy): translated blocks
+  of the level-2 programs at the top (`b0A68` 9.7%, `b14F8` 7.1%,
+  `b0E98` 3.3%, `b0508` 2.6%: programs the replay captures do not cover
+  yet, D17 step 7), then `isProductSum` 3.5% as a function of its own: in
+  the clang-cl build, `applyFmacDest` read the instruction word back from
+  `m_currentUpperInstruction` and did not fold the opcode test (GCC
+  did: no change in its instruction count, 79.86 M). The executor now
+  passes its own word (`instr`, a constant in translated code) to
+  `applyFmacDest`/`applyFmacDestAcc`, and the opcode tests are `constexpr`.
+- Checked: the replays (`--native`, `--core`, interpreter, VU0) give the
+  reference checksums; the game builds and reaches the first level on
+  Linux.

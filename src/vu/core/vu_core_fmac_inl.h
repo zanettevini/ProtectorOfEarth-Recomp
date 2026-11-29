@@ -37,7 +37,7 @@ namespace ps2_vu1_fmac_detail
     // Whether the upper word computes ACC +/- a product (MADD, MSUB,
     // OPMSUB and their ACC/bc/q/i forms): their result is rounded twice in
     // float (product, then sum), once in the exact model.
-    inline bool isProductSum(uint32_t upper)
+    constexpr bool isProductSum(uint32_t upper)
     {
         const uint32_t op = upper & 0x3Fu;
         const uint32_t special = op >= 0x3Cu ? ((upper & 3u) | ((upper >> 4) & 0x7Cu)) : 0xFFu;
@@ -51,7 +51,7 @@ namespace ps2_vu1_fmac_detail
 
     // Whether the upper word is a plain product (MUL, MULA and their bc/q/i
     // forms, OPMULA): its exact result is zero exactly when an operand is.
-    inline bool isPlainProduct(uint32_t upper)
+    constexpr bool isPlainProduct(uint32_t upper)
     {
         const uint32_t op = upper & 0x3Fu;
         const uint32_t special = op >= 0x3Cu ? ((upper & 3u) | ((upper >> 4) & 0x7Cu)) : 0xFFu;
@@ -699,7 +699,7 @@ BEN10_VU_NOINLINE void Core::applyFmacSlow(float *result, uint8_t dest, bool pro
 }
 
 BEN10_VU_FMAC_INLINE void Core::applyFmacDest(float *dst, float *result, uint8_t dest, const float *opLeft,
-                                                       const float *opRight, int elideMode)
+                                                       const float *opRight, int elideMode, uint32_t word)
 {
     // The product operands of a product-sum instruction, read once for the
     // fast-path check and the sticky flags (the registers do not change in
@@ -712,7 +712,6 @@ BEN10_VU_FMAC_INLINE void Core::applyFmacDest(float *dst, float *result, uint8_t
     float right[4];
     const float *pl = left;
     const float *pr = right;
-    const uint32_t word = m_currentUpperInstruction;
     const bool productSum = ps2_vu1_fmac_detail::isProductSum(word);
     if (productSum)
     {
@@ -745,14 +744,13 @@ BEN10_VU_FMAC_INLINE void Core::applyFmacDest(float *dst, float *result, uint8_t
 }
 
 BEN10_VU_FMAC_INLINE void Core::applyFmacDestAcc(float *result, uint8_t dest, const float *opLeft, const float *opRight,
-                                                          int elideMode)
+                                                          int elideMode, uint32_t word)
 {
     // (filled only when read: below, or by fmacProductOperands4)
     float left[4];
     float right[4];
     const float *pl = left;
     const float *pr = right;
-    const uint32_t word = m_currentUpperInstruction;
     const bool productSum = ps2_vu1_fmac_detail::isProductSum(word);
     if (productSum)
     {

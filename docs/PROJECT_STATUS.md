@@ -80,6 +80,9 @@ game) and the [README](../README.md#-going-native) board.
   PS2Recomp's interpreter on every capture. Its step trimmed for translated code
   (s.36-37): 79.7 M VU instructions on the fight workloads (-25.9% since
   s.30, -32.9% since s.29).
+- Windows (clang-cl), both levels played with the port's VU model
+  (findings/21 s.38): 97.5% of the seconds at 30-31 fps; about ten seconds
+  at 23-28 at the end of level 2 (the EE waiting for the VIF1 worker).
 
 ## Tests run
 
