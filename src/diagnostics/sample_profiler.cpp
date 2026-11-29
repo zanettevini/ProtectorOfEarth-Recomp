@@ -105,14 +105,36 @@ namespace ben10::sample_profiler
         return found;
     }
 
+    int walkFrames(CONTEXT &context, DWORD64 frames[kMaxFrames], volatile int &count);
+
     // Walks the suspended thread's stack from its registers. Only reads
     // memory and the loaded modules' unwind tables: no allocation.
+    // The unwinder reads the suspended thread's stack and the code's unwind
+    // data; at some points (KNOWN_ISSUES B19: the first level's first jumping
+    // puzzle, the VIF1 worker sampled) it read address 0x48 inside ntdll and
+    // ended the game. The walk runs under SEH: a frame it cannot read ends
+    // the walk with the frames found so far.
     int walk(CONTEXT &context, DWORD64 frames[kMaxFrames])
     {
-        int count = 0;
+        volatile int count = 0;
+        __try
+        {
+            count = walkFrames(context, frames, count);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+        return count;
+    }
+
+    // (walk's loop; count is updated as it goes, so the frames found before
+    // a fault are kept)
+    int walkFrames(CONTEXT &context, DWORD64 frames[kMaxFrames], volatile int &count)
+    {
         while (count < kMaxFrames && context.Rip != 0)
         {
-            frames[count++] = context.Rip;
+            frames[count] = context.Rip;
+            count = count + 1;
             DWORD64 imageBase = 0;
             PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
             if (function == nullptr)
