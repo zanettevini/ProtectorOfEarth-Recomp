@@ -16,6 +16,9 @@
 //     BEN10_GS_RECORD_AFTER=S    start S seconds after the backend is made
 //                                (default 0)
 //     BEN10_GS_RECORD_SECONDS=S  record for S seconds (default 10)
+//     BEN10_GS_RECORD_KEY=1      and only once F9 is held (after S seconds
+//                                of BEN10_GS_RECORD_AFTER): to record a
+//                                place reached by playing (findings/20 s.46)
 //   A recording holds the game's textures and frames: it is game data and
 //   stays in user/, never in the repository (AGENTS.md s.2).
 //
@@ -38,6 +41,8 @@
 //   change nothing and are not recorded.
 
 #pragma once
+
+#include <functional>
 
 #include "runtime/gs/gs_backend.h"
 
@@ -81,8 +86,10 @@ namespace ben10::gs_record
     class RecordingBackend final : public GSRasterBackend
     {
     public:
+        // startWhen: when set, recording starts only once it returns true
+        // (checked on each call until then, after startSeconds).
         RecordingBackend(std::unique_ptr<GSRasterBackend> inner, std::string path,
-                         double startSeconds, double lengthSeconds);
+                         double startSeconds, double lengthSeconds, std::function<bool()> startWhen = {});
         ~RecordingBackend() override;
 
         void Initialize(uint8_t *vram, uint32_t vramSize) override;
@@ -123,6 +130,7 @@ namespace ben10::gs_record
         std::string m_path;
         double m_startSeconds;
         double m_lengthSeconds;
+        std::function<bool()> m_startWhen;
         double m_createdAt;
         double m_startedAt = 0.0;
         bool m_done = false;

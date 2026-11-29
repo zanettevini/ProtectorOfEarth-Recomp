@@ -17,9 +17,9 @@ namespace ben10::gs_record
     }
 
     RecordingBackend::RecordingBackend(std::unique_ptr<GSRasterBackend> inner, std::string path,
-                                       double startSeconds, double lengthSeconds)
+                                       double startSeconds, double lengthSeconds, std::function<bool()> startWhen)
         : m_inner(std::move(inner)), m_path(std::move(path)), m_startSeconds(startSeconds),
-          m_lengthSeconds(lengthSeconds), m_createdAt(nowSeconds())
+          m_lengthSeconds(lengthSeconds), m_startWhen(std::move(startWhen)), m_createdAt(nowSeconds())
     {
     }
 
@@ -37,6 +37,8 @@ namespace ben10::gs_record
         if (!m_file)
         {
             if (now - m_createdAt < m_startSeconds)
+                return false;
+            if (m_startWhen && !m_startWhen())
                 return false;
             m_file = std::fopen(m_path.c_str(), "wb");
             if (!m_file)

@@ -1373,3 +1373,28 @@ per second in one-minute averages in the first level.
   cost more work done twice, so the strips stay. The GS needs less work
   per pixel, or a renderer on the GPU (the "Graphics (GS)" piece of the
   README board), not a better split.
+
+## 46. Two full levels with clang-cl: the cave is GS-bound, the end of level 2 VU-bound
+
+- The maintainer played both levels and the start of the third with
+  `run-clang.bat` (the clang-cl build after findings/19 s.13; 1,189
+  `[fps]` lines, 20 minutes). Most of both levels ran at 30 game frames
+  per second. Two stretches did not:
+  - **The cave in the first level** (about four minutes): 22-27 fps. The
+    GS was the limit: the producers were held by the queue limit 3.5-5.3 s
+    of every 10 s; band 0 drew 5.5-6.7 s and waited 1.9-3.3 s; the band
+    threads used 650-850 ms per second, the VIF1 worker less. What differs
+    from the rest of the level is the barriers: 30,000-43,000 segments per
+    10 s, ended mostly by texture barriers (9,000-18,000) and
+    written-after-read barriers (8,000-18,000, the rule of s.44), in about
+    equal numbers, against 500-1,300 idle ends. So the cave draws
+    something that reads pages and then draws over them again and again
+    (an effect sampling a buffer it renders to), and the bands meet at a
+    barrier every 60-80 draws.
+  - **The end of the second level** (a fight, about one minute): 24-29
+    fps with the VIF1 worker at 800-916 ms per second: the VU1 work.
+- To see the cave's draws exactly, `BEN10_GS_RECORD_KEY=1` makes the GS
+  recorder (`src/gs/gs_record.h`) start only when F9 is held, so a
+  recording can be made at a place reached by playing; the recording's
+  structs have the same layout on MSVC/clang-cl and GCC (no bitfields), so
+  a Windows recording replays on Linux.

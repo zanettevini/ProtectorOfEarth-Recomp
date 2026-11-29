@@ -29,7 +29,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <functional>
 #include <thread>
+
+// raylib's key state (declared here rather than including raylib.h, which
+// clashes with the runtime's own declarations in a unity build).
+extern "C" bool IsKeyDown(int key);
+namespace
+{
+    constexpr int kRaylibKeyF9 = 298; // KEY_F9 in raylib.h
+}
 
 namespace ben10::gs_async
 {
@@ -68,10 +77,20 @@ namespace ben10::gs_async
         std::unique_ptr<GSRasterBackend> backend = makeAsyncBackend(bands, idleSpinMicros, bandSpinMicros);
         if (const char *record = std::getenv("BEN10_GS_RECORD"); record && *record)
         {
+            // BEN10_GS_RECORD_KEY=1: start when F9 is held (raylib's
+            // IsKeyDown reads the key state the window thread keeps; read
+            // here from the VIF1 worker, as the pad code reads it from the
+            // game thread).
+            std::function<bool()> startWhen;
+            const char *key = std::getenv("BEN10_GS_RECORD_KEY");
+            if (key && *key && *key != '0')
+                startWhen = []()
+                { return IsKeyDown(kRaylibKeyF9); };
             backend = std::make_unique<gs_record::RecordingBackend>(
                 std::move(backend), record, envSeconds("BEN10_GS_RECORD_AFTER", 0.0),
-                envSeconds("BEN10_GS_RECORD_SECONDS", 10.0));
-            std::fprintf(stderr, "[gs-record] will record into %s (BEN10_GS_RECORD_AFTER, BEN10_GS_RECORD_SECONDS)\n", record);
+                envSeconds("BEN10_GS_RECORD_SECONDS", 10.0), std::move(startWhen));
+            std::fprintf(stderr, "[gs-record] will record into %s (BEN10_GS_RECORD_AFTER, BEN10_GS_RECORD_SECONDS%s)\n", record,
+                         (key && *key && *key != '0') ? "; starts when F9 is held" : "");
         }
         runtime.gs().setRasterBackend(std::move(backend));
         std::fprintf(stderr, "[gs] rasteriser off the game thread, %u row band(s) (BEN10_GS_THREADS; BEN10_GS_SYNC=1 turns it off), "

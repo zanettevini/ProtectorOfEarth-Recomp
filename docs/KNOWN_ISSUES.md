@@ -14,6 +14,7 @@
 | B15 | ~~Face buttons opened the co-op pause menu in the level~~ resolved: every pad port mirrored player 1's input; only port 0 has a controller now (patch 0015) | | [findings/20](findings/20-vu1-census-and-gs-thread.md) s.9 |
 | B16 | ~~The game stopped in a fight in the first level (indirect call to `0x0020F648`)~~ resolved: 11 virtual methods hidden behind stray words between functions were missing from the function list; two new rules in `CreatePointerTargetFunctions.java` find them | | [findings/20](findings/20-vu1-census-and-gs-thread.md) s.17 |
 | B17 | No sound: the game plays silent on Windows (maintainer, 2026-11-28); cause not investigated yet (the audio driver ALASD and its CDARB streams still run in the IOP interpreter, R8) | sound | decision D12; left for later by the maintainer |
+| B18 | The game stopped at the start of the third level on Windows (maintainer, 2026-11-28; the window was then closed, the log has no stop message); not investigated yet | the third level | performance first, by the maintainer's choice |
 | B7 | ~~Windows (MSVC) build untested~~ resolved: the MSVC Release build (`windows-release`) compiles, links and reaches the first level; the Windows tests preset is still untested | | [findings/19](findings/19-windows-build-and-speed.md) s.1 |
 | B8 | ~~The test machine lacked the disc data files~~ resolved: `GAME.DIR`, `IOPRP300.IMG` and `GAME.WAD` (SHA-1 checked) are now in `game/` on the test machine | | [findings/15](findings/15-first-boot.md) s.8 |
 
