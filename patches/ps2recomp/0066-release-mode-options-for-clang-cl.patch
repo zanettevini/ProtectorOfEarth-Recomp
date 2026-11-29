@@ -1,0 +1,66 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] Release mode: options clang-cl accepts
+
+What it is for:
+  EnableFastReleaseMode gives MSVC builds /O2 /GL /fp:fast /Qspectre- and
+  more. clang-cl (LLVM's MSVC-compatible driver, shipped with Visual
+  Studio) also sets MSVC, so it got the same list and stopped at once:
+  "no such file or directory: '/Qspectre-'". On the maintainer's PC the
+  translated VU1 code ran at 41.6 M VU cycles per second built with MSVC,
+  against 60 M with GCC or Clang on a slower Linux machine
+  (findings/19 s.12), so clang-cl is worth having on Windows.
+
+The changes:
+  - EnableFastReleaseMode: with clang-cl (MSVC and a Clang compiler ID),
+    /O2 /Ob2 /Oi /Gy /Gw /GF /Zc:inline /DNDEBUG /arch:AVX2 /GS- and the
+    linker's /OPT:REF /OPT:ICF. Left out: /Qspectre- (unknown to
+    clang-cl, which adds no Spectre mitigations unless asked), /GL and
+    /LTCG (link-time code generation needs lld-link's LTO), /fp:fast
+    (clang-cl reads it as -ffast-math, which also assumes no NaN or
+    infinity), and the IPO property. MSVC builds are unchanged.
+
+How it was checked:
+  Only the clang-cl branch is new; MSVC, GCC and Clang builds get the same
+  options as before. Linux: the patch set applies to a clean checkout and
+  gives the patched tree. Windows: build-clang.bat (findings/19 s.12).
+
+--- a/ps2xRuntime/cmake/ReleaseMode.cmake
++++ b/ps2xRuntime/cmake/ReleaseMode.cmake
+@@ -4,6 +4,37 @@
+ 
+ function(EnableFastReleaseMode TargetName)
+     message("> Enabling optimization for: ${TargetName}")
++    if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
++        # clang-cl: the same options where it has them. Not /Qspectre-
++        # (unknown to clang-cl, which adds no Spectre mitigations unless
++        # asked), not /GL and /LTCG (link-time code generation needs
++        # lld-link's LTO), and not /fp:fast, which clang-cl reads as
++        # -ffast-math: that also assumes no NaN or infinity and may reorder
++        # float arithmetic, where MSVC's /fp:fast keeps both.
++        target_compile_options(${TargetName} PRIVATE
++            $<$<CONFIG:Release>:
++                /O2
++                /Ob2
++                /Oi
++                /Gy
++                /Gw
++                /GF
++                /Zc:inline
++                /DNDEBUG
++                /arch:AVX2
++                /GS-
++            >
++        )
++        if(TARGET ${TargetName})
++            target_link_options(${TargetName} PRIVATE
++                $<$<CONFIG:Release>:
++                    /OPT:REF
++                    /OPT:ICF
++                >
++            )
++        endif()
++        return()
++    endif()
+     if(MSVC)
+         target_compile_options(${TargetName} PRIVATE
+             $<$<CONFIG:Release>:

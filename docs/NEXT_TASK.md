@@ -23,6 +23,14 @@
    `run-gs10.bat` again through the first level's fights; compare the
    `[gs-async]` lines (band 0 time, held time, CLUT loads) and the
    worker's samples with s.44. Then the worker's VU1 work.
+   Measured since (findings/20 s.44 run, findings/21 s.29, findings/19
+   s.12): the GS no longer holds the worker; the worker's VU1 work limits
+   the fights, and MSVC runs the translated VU1 code at about half the
+   per-clock speed of GCC/Clang. **Now:** the maintainer builds with
+   clang-cl (`build-clang.bat`, patch 0066), runs `vu-bench.bat` (both
+   builds' VU speed) and `run-clang.bat` through the fights. If clang-cl
+   is faster, make it the Windows default (DECISIONS); then the VU block
+   rewrite of findings/21 s.29.
    Next on the worker (s.41): the GS dispatcher now polls before sleeping,
    so pushes skip the wake-up call (s.42, to measure on Windows); then the
    VU1 helpers (`materializeFlags`, `normalizeOperand`, `applyFmacSlow`,
@@ -129,7 +137,7 @@
    common VU0 macro operations (patches 0054-0056 fixed what they
    found). R27 (PCSX2 and the runtime disagree on exponent-255 floats)
    waits for the ps2autotests results.
-5. Send patches 0002-0065 upstream to PS2Recomp.
+5. Send patches 0002-0066 upstream to PS2Recomp.
 
 ## For the maintainer (when testing on Windows)
 

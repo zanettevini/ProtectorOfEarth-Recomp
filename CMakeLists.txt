@@ -33,6 +33,11 @@ option(BEN10_BUILD_TESTS "Build the automated tests" ON)
 if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
     set(BEN10_ARCH_FLAGS "-march=x86-64-v2" CACHE STRING "CPU flags for GCC/Clang")
     add_compile_options(${BEN10_ARCH_FLAGS})
+elseif(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    # clang-cl (Windows): like GCC/Clang it needs to be told the CPU has
+    # SSE4.2; the same x86-64-v2 level (findings/19 s.12).
+    set(BEN10_ARCH_FLAGS "-msse4.2;-mpopcnt" CACHE STRING "CPU flags for clang-cl")
+    add_compile_options(${BEN10_ARCH_FLAGS})
 endif()
 
 # ---------------------------------------------------------------------------

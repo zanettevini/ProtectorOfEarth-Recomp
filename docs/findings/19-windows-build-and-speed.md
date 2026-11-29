@@ -246,3 +246,31 @@ cycle loop that drains PATH1 after a microprogram ends (`flushPipelines`,
   translator now keeps them on the heap: with a 1 MB stack it runs, and
   writes `generated/vu1` byte for byte as before.
 
+
+## 12. MSVC against GCC and Clang on the translated VU1 code; a clang-cl build (patch 0066)
+
+- The fight workloads (findings/21 s.29, 120 workloads, 294,593 VU
+  cycles), `ben10_vu1_replay user/vu1_captures_fight --native --reps 20`,
+  best of three to five runs:
+  - Linux (2-core cloud machine, Xeon at 2.3 GHz): GCC 13, 60.7 M VU
+    cycles per second; Clang 18, 60.5 M. Same checksums.
+  - Windows (the maintainer's PC, a much faster desktop CPU), MSVC 17.14
+    Release: 41.9 M. Same checksums as Linux.
+  So the MSVC build runs the translated VU1 code at about two thirds of
+  what GCC and Clang reach on a CPU with about half the clock: per clock,
+  roughly half the speed. The Windows profiles had already shown helpers
+  that GCC inlines as separate functions (`normalizeOperand`,
+  `materializeFlags`, the `blockPair*` templates).
+- clang-cl, the MSVC-compatible driver of LLVM that Visual Studio installs
+  with the "C++ Clang Compiler for Windows" component, did not build:
+  PS2Recomp's `EnableFastReleaseMode` gives every MSVC-like compiler
+  `/Qspectre-`, which clang-cl does not know. Patch 0066 gives clang-cl
+  its own list (the same options where it has them; no `/GL`/`/LTCG`,
+  which need lld-link's LTO; no `/fp:fast`, which clang-cl reads as
+  `-ffast-math`); `CMakeLists.txt` gives clang-cl `-msse4.2 -mpopcnt`
+  (x86-64-v2, as `-march=x86-64-v2` for GCC and Clang).
+- The whole game builds with Clang 18 on Linux (`out/build/linux-clang`).
+- The maintainer's scripts: `build-clang.bat` builds with clang-cl into
+  `C:\poe\out\build\windows-clang` (MSVC's linker, so the map file keeps
+  its format), `run-clang.bat` runs that build as `run-gs10.bat` does,
+  `vu-bench.bat` times both builds on the fight workloads.
