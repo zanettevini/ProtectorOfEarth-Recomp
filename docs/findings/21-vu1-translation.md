@@ -1129,3 +1129,37 @@ per pair; a per-line tally of that block showed where.
   reference checksums; ps2xTest 454/454; patches 0001-0072 give exactly
   the patched tree on a clean checkout; the game builds and reaches the
   first level.
+
+## 33. Delay slots inside blocks, one event check per cycle (patch 0073; D17 steps 4-5)
+
+- D17 step 4, `tools/vu1_translate` only: a block ends at a branch or an
+  E bit, and its delay slot pair then went back through the run loop
+  (its checks, the table, an indirect call) for one pair. The block now
+  runs it itself, after the run loop's checks (`loopHead`), with the
+  ordinary per-pair step: what the resolver puts at that address does the
+  same (the per-pair step, or a block that cannot be entered with a
+  branch or E bit pending). The delay slot's words are part of the block's
+  words, so the resolver uses the block only where they are in code
+  memory; a reserved delay slot pair is left out. 310 blocks.
+  90.8 M VU instructions (-2.2% from s.32's 92.8 M).
+- D17 step 5, patch 0073: advanceOneCycle checked the commit cycle and
+  the XGKICK transfer on every VU cycle, and while a transfer ran added a
+  cycle of credit (a qword moves every second cycle). The cycle of the
+  next qword follows from the cycle count alone: `m_xgkickNextCycle`,
+  and `xgkickEvent` adds the credit of the cycles in between and moves
+  the qword as before. On its own that saved little (90.65 M, -0.15%):
+  the transfer check had only moved. Then one field, `m_nextEventCycle`
+  (at most the earlier of the commit cycle and the next qword's cycle;
+  lowered with them, recomputed after a cycle's events), is the only
+  check of an ordinary cycle: 88.4 M (-2.5%).
+- Since s.30 (107.5 M): -17.8%; since s.29's 118.8 M: -25.6%.
+- Batching the XGKICK copies themselves (moving qwords before their
+  cycle) was looked at and left: the VU program may store into VU memory
+  during a transfer (double buffering), so a qword moved early could miss
+  a store; doing it exactly needs the copies undone or redone on such a
+  store. `progressXgkick` is now about 4% of the VU work.
+- Checked: the VU1 replays (level and fight workloads; translated with
+  and without blocks, and interpreted) and the VU0 replay give the
+  reference checksums; ps2xTest 454/454; patches 0001-0073 give exactly
+  the patched tree on a clean checkout; the game builds and reaches the
+  first level.

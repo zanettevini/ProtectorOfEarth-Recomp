@@ -80,8 +80,9 @@ fix and how it was found.
 | `0070-vu-block-local-ready-cycles.patch` | VU: translated block bodies keep the ready cycles of their writes in locals and write them when the body ends; same results | findings/21 s.31 |
 | `0071-vu-fmac-product-operands-once.patch` | VU: the FMAC flag check takes the product operands the executor already normalised; broadcast lanes normalised once; same results | findings/21 s.32 |
 | `0072-vu-upper-known-normalised-operands.patch` | VU: translated upper instructions copy operands the translator knows are normalised instead of normalising them again; same results | findings/21 s.32 |
+| `0073-vu-xgkick-step-as-event.patch` | VU: one event check per VU cycle (commits and PATH1); the PATH1 (XGKICK) step only at the cycles a qword moves; same results | findings/21 s.33 |
 
-Patches 0002-0010, 0012, 0015, 0017, 0054-0056 and 0064 fix PS2 behaviour (0011 is a keyboard-mapping fix of the runtime, 0013, 0014, 0016 and 0019-0022 and 0024-0031, 0033, 0035-0042, 0044, 0045, 0047, 0049, 0050, 0052, 0053, 0057-0062, 0065, 0067-0072 speed-ups, 0034 an optional speed-up that moves the end of VIF1 transfers later in EE time, 0023 and 0063 MSVC build fixes with the same results, 0018, 0032, 0046 and 0048 hooks for translated VU code, 0051 a hook for the port's banded GS renderer) and should also go to upstream
+Patches 0002-0010, 0012, 0015, 0017, 0054-0056 and 0064 fix PS2 behaviour (0011 is a keyboard-mapping fix of the runtime, 0013, 0014, 0016 and 0019-0022 and 0024-0031, 0033, 0035-0042, 0044, 0045, 0047, 0049, 0050, 0052, 0053, 0057-0062, 0065, 0067-0073 speed-ups, 0034 an optional speed-up that moves the end of VIF1 transfers later in EE time, 0023 and 0063 MSVC build fixes with the same results, 0018, 0032, 0046 and 0048 hooks for translated VU code, 0051 a hook for the port's banded GS renderer) and should also go to upstream
 PS2Recomp.
 
 CMake keeps a stamp (`thirdparty/PS2Recomp/.ben10_patches_applied`, the

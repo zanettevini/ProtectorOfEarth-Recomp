@@ -460,6 +460,9 @@ int main(int argc, char **argv)
         uint32_t pc = 0;
         std::vector<std::pair<uint32_t, uint32_t>> words; // (lower, upper) per pair
         bool vu0 = true;
+        // The last word is the delay slot of the branch or E bit that ends
+        // the block, run in the block after it (findings/21 s.33).
+        bool delay = false;
     };
     std::map<std::pair<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>>, Block> blocks;
     for (const Entry &e : entries)
@@ -526,7 +529,19 @@ int main(int argc, char **argv)
                 continue; // no body pair: nothing to gain
             Block b;
             b.pc = seq[l].pc;
-            for (size_t i = l; i <= last; ++i)
+            // A branch or an E bit ends the block: its delay slot pair runs
+            // next, through the run loop's checks and the ordinary step;
+            // the block runs it itself (not a reserved pair: those fall
+            // back to the interpreter).
+            const auto &ld = seq[last].info->decoded;
+            size_t end = last;
+            if ((isBranch(seq[last]) || ld.eBit) && !ld.dBit && !ld.tBit && last + 1 < seq.size() &&
+                !seq[last + 1].info->decoded.upperUsage.reserved && !seq[last + 1].info->decoded.lowerUsage.reserved)
+            {
+                end = last + 1;
+                b.delay = true;
+            }
+            for (size_t i = l; i <= end; ++i)
             {
                 b.words.emplace_back(seq[i].lower, seq[i].upper);
                 b.vu0 = b.vu0 && seq[i].info->vu0;
@@ -546,6 +561,7 @@ int main(int argc, char **argv)
     size_t elidedPairs = 0;
     size_t noZeroResetPairs = 0;
     size_t knownNormalPairs = 0;
+    size_t delayBlocks = 0;
     // Whether a pair can write VF0 or VI0, asked of the interpreter's own
     // executors (VU1NativeAccess::upperLowerMayWriteZeroRegs).
     const auto probeGsOwner = std::make_unique<GS>();
@@ -621,7 +637,9 @@ int main(int argc, char **argv)
                 o << "VU1NativeAccess::execPairUpperLower<BEN10_VU1_U(" << (un + 1)
                   << "), BEN10_VU1_L(" << (ln + 1) << "), k_" << bid << "_" << i << ">(vu, k_" << bid << "_" << i << ", frame);\n";
         };
-        const size_t count = block.words.size();
+        // Pairs up to the one that ends the block (the delay slot pair, if
+        // any, comes after them).
+        const size_t count = block.words.size() - (block.delay ? 1u : 0u);
         // Flag results left out (findings/20 s.28). Body pair i's FMAC
         // result (MAC, status, sticky) is due 4 cycles after it issues and
         // stays in the flag registers until the next FMAC result j replaces
@@ -992,12 +1010,38 @@ int main(int argc, char **argv)
             const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
             o << "        VU1NativeAccess::blockSetPc(vu, frame, 0x" << std::hex << pc << std::dec << "u);\n"
               << "        if (VU1NativeAccess::loopHead(vu, frame) == Result::Break)\n"
-              << "            return Result::Break;\n"
-              << "        return ";
-            ordinaryStep(o, i);
+              << "            return Result::Break;\n";
+            if (!block.delay)
+            {
+                o << "        return ";
+                ordinaryStep(o, i);
+            }
+            else
+            {
+                // Then the delay slot pair, as the run loop would run it next:
+                // its checks, then the ordinary step (the function the
+                // resolver puts at that address does the same: the per-pair
+                // step, or a block that cannot be entered with a branch or
+                // E bit pending). The step that continued left the PC at the
+                // next pair, inside code memory (the resolver checked the
+                // block's words there).
+                o << "        if (";
+                std::ostringstream step;
+                ordinaryStep(step, i);
+                std::string st = step.str();
+                st.pop_back(); // the newline
+                st.pop_back(); // the semicolon
+                o << st << " == Result::Break)\n"
+                  << "            return Result::Break;\n"
+                  << "        if (VU1NativeAccess::loopHead(vu, frame) == Result::Break)\n"
+                  << "            return Result::Break;\n"
+                  << "        return ";
+                ordinaryStep(o, count);
+                ++delayBlocks;
+            }
         }
         o << "    }\n";
-        blockTables[f] << "        {0x" << std::hex << block.pc << std::dec << "u, " << count << "u, kWords_" << bid << ", &" << bid
+        blockTables[f] << "        {0x" << std::hex << block.pc << std::dec << "u, " << block.words.size() << "u, kWords_" << bid << ", &" << bid
                        << ", " << (block.vu0 ? "true" : "false") << "},\n";
         ++blockCounts[f];
         blockPairs += count;
@@ -1083,6 +1127,7 @@ int main(int argc, char **argv)
 
     std::printf("vu1_translate: longest VF/VI write latency %u cycles\n", kMaxWriteLatency);
     std::printf("vu1_translate: %zu block body pairs with operands known to be normalised\n", knownNormalPairs);
+    std::printf("vu1_translate: %zu blocks run their delay slot pair\n", delayBlocks);
     std::printf("vu1_translate: %zu overlay entries, %zu distinct pairs (%zu also valid on VU0), %zu upper and %zu lower words, "
                 "%zu blocks of %zu pairs (%zu with flag results left out, %zu body pairs without the VF0/VI0 reset) -> %s\n",
                 entries.size(), n, vu0Pairs, upperFile.size(), lowerFile.size(), blocks.size(), blockPairs, elidedPairs,

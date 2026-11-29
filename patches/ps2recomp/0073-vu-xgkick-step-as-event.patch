@@ -1,0 +1,167 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] VU: one event check per cycle; the PATH1 (XGKICK) step only at the cycles a qword moves
+
+What it is for:
+  advanceOneCycle checked the XGKICK transfer on every VU cycle and, while
+  one ran, added a cycle of credit (stepXgkick, patch 0069), moving a
+  qword every second cycle. The credit is fixed by the cycle count alone,
+  so the cycle of the next qword is known in advance (findings/21 s.33).
+
+The changes:
+  - m_xgkickNextCycle: the cycle at which the next qword moves
+    (UINT64_MAX when no transfer runs); startXgkick sets it to the next
+    cycle (the transfer starts with one credit), resetScheduler clears it.
+  - advanceOneCycle calls xgkickEvent when the cycle reaches it, instead
+    of stepXgkick on every cycle. xgkickEvent gives the transfer the credit
+    the cycles in between added (one), then calls progressXgkick as the
+    per-cycle step did (this cycle's credit, the qword, the tag checks,
+    the end of the packet), and sets the next cycle: two later while the
+    transfer runs. With no VU memory it looks again at the next cycle.
+  - flushPipelines' PATH1-only loop does the same. stepXgkick is gone.
+  - m_nextEventCycle: at most the earlier of m_nextCommitCycle and
+    m_xgkickNextCycle (lowered with them in notePipelineReady and
+    startXgkick; raising them leaves it lower, which only costs a look).
+    advanceOneCycle compares the cycle with it alone, and on a match runs
+    the commit and the PATH1 step as before, then sets it to the earlier
+    of the two again.
+  Same qwords moved on the same cycles; the credit is only read by
+  progressXgkick.
+
+How it was checked:
+  Linux: the VU1 replays (level and fight workloads, translated with and
+  without blocks, and interpreted) and the VU0 replay give the same
+  checksums (registers, flags, VU memory, GS output and cycle count);
+  ps2xTest 454/454 (findings/21 s.33).
+
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -380,6 +380,13 @@
+     // once while m_cycle is below it, instead of scanning ~50 entries on
+     // every cycle.
+     uint64_t m_nextCommitCycle = 0;
++    // The cycle at which PATH1 (XGKICK) next moves a qword: UINT64_MAX when
++    // no transfer runs (findings/21 s.33). The cycles in between only add
++    // their credit, so they make no call.
++    uint64_t m_xgkickNextCycle = UINT64_MAX;
++    // At most the earlier of the two (advanceOneCycle checks only this one):
++    // lowered with either, recomputed after the events of a cycle.
++    uint64_t m_nextEventCycle = 0;
+     // One bit per slot of each pipeline array, set while the slot is valid,
+     // so the commit pass visits only queued entries (in slot order, as the
+     // full scan did).
+@@ -600,27 +607,24 @@
+     void notePipelineReady(uint64_t readyCycle) noexcept
+     {
+         if (readyCycle < m_nextCommitCycle)
++        {
+             m_nextCommitCycle = readyCycle;
++            if (readyCycle < m_nextEventCycle)
++                m_nextEventCycle = readyCycle;
++        }
+     }
+     uint64_t earliestPendingReadyCycle() const noexcept;
+     void advanceOneCycle();
+     void advanceTo(uint64_t targetCycle);
+     void flushPipelines();
+     void progressXgkick();
+-    // progressXgkick's per-cycle step, inline: a cycle that only adds its
+-    // credit (PATH1 moves a qword every other cycle) makes no call
+-    // (findings/21 s.30).
+-    void stepXgkick()
+-    {
+-        if (!m_xgkick.active || !m_activeVuData || m_activeVuDataSize == 0u)
+-            return;
+-        if (m_xgkick.cycleCredit + 1u < 2u)
+-        {
+-            ++m_xgkick.cycleCredit;
+-            return;
+-        }
+-        progressXgkick();
+-    }
++    // PATH1's step at m_xgkickNextCycle (advanceOneCycle). Every cycle adds
++    // one credit and two credits move a qword: the first qword moves one
++    // cycle after the XGKICK issues (it starts with one credit), the next
++    // ones two cycles apart (none left after a qword). The cycles in between
++    // only added their credit, which this step adds for them before its own
++    // (findings/21 s.33; progressXgkick was called on every cycle before).
++    void xgkickEvent();
+     void finishXgkick();
+     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
+     void markPairWrites(const DecodedInstructionPair &decoded);
+@@ -1370,10 +1374,14 @@
+     // flushPipelines; nothing reads it during a run (findings/20 s.29).
+     // LSU commits become visible at the cycle boundary before PATH1 consumes
+     // its next qword from VU memory.
+-    if (m_cycle >= m_nextCommitCycle)
+-        commitReadyPipelines();
+-    if (m_xgkick.active)
+-        stepXgkick();
++    if (m_cycle >= m_nextEventCycle) [[unlikely]]
++    {
++        if (m_cycle >= m_nextCommitCycle)
++            commitReadyPipelines();
++        if (m_cycle >= m_xgkickNextCycle)
++            xgkickEvent();
++        m_nextEventCycle = std::min(m_nextCommitCycle, m_xgkickNextCycle);
++    }
+ }
+ 
+ // The flag instructions call this on every read, mostly with nothing due
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -75,6 +75,7 @@
+     m_viWritePipeline = {};
+     m_accWritePipeline = {};
+     m_xgkick.resetControl();
++    m_xgkickNextCycle = UINT64_MAX;
+     m_vfReady = {};
+     m_viReady = {};
+     m_accReady = {};
+@@ -83,6 +84,7 @@
+     m_accLatestWrite = {};
+     m_nextWriteSequence = 0;
+     m_nextCommitCycle = 0;
++    m_nextEventCycle = 0;
+     m_immediatePendingUntil = 0;
+     m_flagHead = 0;
+     m_flagCount = 0;
+@@ -567,6 +569,29 @@
+     m_xgkick.sourceAddress = sourceAddress;
+     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
+     m_xgkick.issueCycle = m_cycle;
++    m_xgkickNextCycle = m_cycle + 1u; // its credit reaches two at the next cycle
++    m_nextEventCycle = std::min(m_nextEventCycle, m_xgkickNextCycle);
++}
++
++void VU1Interpreter::xgkickEvent()
++{
++    if (!m_xgkick.active)
++    {
++        m_xgkickNextCycle = UINT64_MAX;
++        return;
++    }
++    if (!m_activeVuData || m_activeVuDataSize == 0u)
++    {
++        // No VU memory: a cycle adds nothing (as progressXgkick); look again
++        // at the next one.
++        m_xgkickNextCycle = m_cycle + 1u;
++        return;
++    }
++    // The cycles since the last qword (or the start) added their credit:
++    // one before this cycle, as with a step on every cycle.
++    m_xgkick.cycleCredit = 1u;
++    progressXgkick(); // this cycle's credit, then the qword
++    m_xgkickNextCycle = m_xgkick.active ? m_cycle + 2u : UINT64_MAX;
+ }
+ 
+ 
+@@ -617,7 +642,8 @@
+             {
+                 ++m_cycle;
+                 m_state.cycles = m_cycle;
+-                stepXgkick();
++                if (m_cycle >= m_xgkickNextCycle)
++                    xgkickEvent();
+             }
+             continue;
+         }

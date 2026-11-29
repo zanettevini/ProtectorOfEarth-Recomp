@@ -9,9 +9,12 @@
    step can raise a stop on any cycle); next, step 3 (FMAC flags only
    where read, the largest remaining cost: about a fifth of the VU work
    with the operand checks). Step 3 done as s.32 (patches 0071-0072 and
-   the translator's entry bound: -13.7% since s.30 with step 1); next,
-   step 4 (blocks chained in generated code) and step 5 (XGKICK as an
-   event).
+   the translator's entry bound: -13.7% since s.30 with step 1). Steps
+   4-5 as s.33 (delay slots inside blocks; one event check per cycle,
+   patch 0073): 88.4 M VU instructions, -17.8% since s.30. Next: step 6
+   (FDIV/EFU timing at translation time), then the flag entries that are
+   still queued (about 6%: elision across a loop's back edge) and steps
+   7-8.
    The GPU GS comes after the whole game is playable.
 
 1. **Next: faster translated VU code (decision D14, findings/21 s.11).**
@@ -157,7 +160,7 @@
    common VU0 macro operations (patches 0054-0056 fixed what they
    found). R27 (PCSX2 and the runtime disagree on exponent-255 floats)
    waits for the ps2autotests results.
-5. Send patches 0002-0072 upstream to PS2Recomp.
+5. Send patches 0002-0073 upstream to PS2Recomp.
 
 ## For the maintainer (when testing on Windows)
 
