@@ -487,7 +487,12 @@ void Core::progressXgkick()
         }
 
         const uint32_t qwordOffset = m_xgkick.copiedBytes;
-        const uint32_t firstSource = (m_xgkick.sourceAddress + m_xgkick.copiedBytes) % m_activeVuDataSize;
+        // (VU memory is 4 or 16 KB: a mask instead of a division when its
+        // size is a power of two, the same value; findings/21 s.37)
+        const uint32_t sourceOffset = m_xgkick.sourceAddress + m_xgkick.copiedBytes;
+        const uint32_t firstSource = (m_activeVuDataSize & (m_activeVuDataSize - 1u)) == 0u
+                                         ? (sourceOffset & (m_activeVuDataSize - 1u))
+                                         : sourceOffset % m_activeVuDataSize;
         if (firstSource + 16u <= m_activeVuDataSize)
         {
             // The qword does not wrap around VU memory: one copy.

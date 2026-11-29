@@ -1306,3 +1306,7 @@ Fight workloads under callgrind, resolver left out, from s.35's 85.4 M.
 - Checked: the VU1 replays (level and fight; with and without blocks) and
   VU0 give the reference checksums; the game builds and reaches the first
   level.
+- PATH1 (XGKICK) took each qword's source offset modulo the VU memory
+  size (a division per qword); VU memory is 4 or 16 KB, so a mask gives the
+  same offset (the division stays for any other size). Instruction count
+  the same (79.9 M), one division less per qword in time.
