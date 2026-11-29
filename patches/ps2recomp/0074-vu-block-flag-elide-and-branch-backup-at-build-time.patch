@@ -1,0 +1,614 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] VU: block body pairs get the flag-elide choice and the VI branch backup recording at build time
+
+What it is for:
+  Two per-pair costs of translated block bodies (findings/21 s.34):
+  - A body pair whose FMAC flag entry may be left out (findings/20 s.28)
+    set m_flagElide around its upper instruction, and every FMAC
+    instruction read the member back.
+  - Every body pair that writes a VI register a following branch reads
+    early recorded the old value (recordViWriteForBranch), though only a
+    branch reads it and inside a body the next pair is never one.
+
+The changes:
+  - fmacFlagsFast, applyFmacDest and applyFmacDestAcc take elideMode
+    (default -1: read m_flagElide, as before; 0 or 1: given). execUpperT
+    passes it from kKnownNormal bits 3 (may be left out) and 4 (may not);
+    neither bit: -1.
+  - execPairWith takes recordBranchBackup (default true);
+    blockPairLocalUpper/blockPairLocalUpperLower pass kRecordBranch.
+  The translator gives bit 3 or 4 to every FMAC arithmetic word of a body,
+  keeps setting m_flagElide only for MSVC (whose block bodies call the
+  shared per-word functions), records the branch backup only in the last
+  body pair (the next pair can be a branch) and resets it only in the
+  first (the backup then stays not valid in between, as each pair's reset
+  left it). A body left early by a stop request (an error report) may then
+  leave the backup not valid where it was recorded; nothing reads it
+  before the next program start resets it (the stop request stays set
+  until then).
+
+How it was checked:
+  Linux: the VU1 replays (level and fight workloads, translated with and
+  without blocks, and interpreted) and the VU0 replay give the same
+  checksums (registers, flags, VU memory, GS output and cycle count);
+  ps2xTest 454/454 (findings/21 s.34).
+
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -451,10 +451,14 @@
+     // neither their ready cycle nor the pending mark here; the block writes
+     // both for its last writes when it leaves (VU1NativeAccess::blockPairLocal*).
+     // resetBranchBackup = false: see the reset of m_viBranchBackupValid.
++    // recordBranchBackup = false: a block body pair whose next pair is
++    // another body pair (no branch reads the backup before the next
++    // reset; findings/21 s.34).
+     template <class UpperExec, class LowerExec, class Timing>
+     StepResult execPairWith(const DecodedInstructionPair &decoded, RunFrame &frame, UpperExec upper, LowerExec lower,
+                             Timing timing, bool immediateWrites = false, bool blockBody = false, bool inBudget = false,
+-                            bool mayWriteZeroRegs = true, bool localMarks = false, bool resetBranchBackup = true);
++                            bool mayWriteZeroRegs = true, bool localMarks = false, bool resetBranchBackup = true,
++                            bool recordBranchBackup = true);
+     struct DynamicTiming
+     {
+         const DecodedInstructionPair &decoded;
+@@ -532,7 +536,9 @@
+     // translator found already normalised (an FMAC result of the same
+     // block in every lane the instruction writes), read without
+     // normalising them again: bit 0 FS, bit 1 FT (the broadcast lane for
+-    // the broadcast forms), bit 2 ACC.
++    // the broadcast forms), bit 2 ACC. Bits 3 and 4 (findings/21 s.34):
++    // whether the instruction's flag entry may be left out (m_flagElide,
++    // known at build time: bit 3 yes, bit 4 no; neither: read the member).
+     template <bool kConst, uint32_t kInstr, uint8_t kKnownNormal = 0u>
+     void execUpperT(uint32_t instr);
+     void execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint32_t upperInstr);
+@@ -545,14 +551,17 @@
+ 
+     void applyDest(float *dst, const float *result, uint8_t dest);
+     void applyDestAcc(const float *result, uint8_t dest);
++    // elideMode (findings/21 s.34): -1 reads m_flagElide, 0 and 1 give it
++    // (translated code that knows it at build time).
+     bool fmacFlagsFast(const float *result, uint8_t dest, bool productSum, bool operands,
+-                       const float *productLeft, const float *productRight);
++                       const float *productLeft, const float *productRight, int elideMode = -1);
+     // opLeft/opRight: the product operands (normalised) of a product or
+     // product-sum instruction, as its executor already has them (nullptr:
+     // read from the registers, fmacProductOperands4; findings/21 s.32).
+     void applyFmacDest(float *dst, float *result, uint8_t dest, const float *opLeft = nullptr,
+-                       const float *opRight = nullptr);
+-    void applyFmacDestAcc(float *result, uint8_t dest, const float *opLeft = nullptr, const float *opRight = nullptr);
++                       const float *opRight = nullptr, int elideMode = -1);
++    void applyFmacDestAcc(float *result, uint8_t dest, const float *opLeft = nullptr, const float *opRight = nullptr,
++                          int elideMode = -1);
+     // productLeft/productRight: the product operands of a product-sum
+     // instruction, read once by applyFmacDest (nullptr: read here).
+     void normalizeFmacResult(float *result, uint8_t dest, uint8_t laneFlags[4],
+@@ -1027,7 +1036,8 @@
+ template <class UpperExec, class LowerExec, class Timing>
+ PS2_VU_FORCEINLINE VU1Interpreter::StepResult VU1Interpreter::execPairWith(const DecodedInstructionPair &decoded, RunFrame &f, UpperExec upper, LowerExec lower,
+                                                                            Timing timing, bool immediateWrites, bool blockBody, bool inBudget,
+-                                                                           bool mayWriteZeroRegs, bool localMarks, bool resetBranchBackup)
++                                                                           bool mayWriteZeroRegs, bool localMarks, bool resetBranchBackup,
++                                                                           bool recordBranchBackup)
+ {
+     if (decoded.upperUsage.reserved || decoded.lowerUsage.reserved)
+     {
+@@ -1225,7 +1235,7 @@
+     }
+ 
+     timing.mark(*this);
+-    if (writtenVi != 0u && decoded.lowerUsage.delaysNextBranchRead)
++    if (recordBranchBackup && writtenVi != 0u && decoded.lowerUsage.delaysNextBranchRead)
+         recordViWriteForBranch(writtenVi, oldVi);
+ 
+     // VF0 and VI0 are constant: whatever an instruction wrote there is
+@@ -1693,7 +1703,7 @@
+     };
+     template <void (*Upper)(VU1Interpreter &), LowerFn Lower, const Pair &P, uint32_t kPc, bool kFirst,
+               uint8_t kU0, uint8_t kU1, uint8_t kL0, uint8_t kL1, uint16_t kVi, uint8_t kAcc, bool kElide = false,
+-              bool kZeroWrite = true, bool kResetBranch = true>
++              bool kZeroWrite = true, bool kResetBranch = true, bool kRecordBranch = true>
+     static PS2_VU_FORCEINLINE bool blockPairLocalUpperLower(VU1Interpreter &vu, Frame &frame, uint64_t extra)
+     {
+         if constexpr (!kFirst)
+@@ -1710,14 +1720,15 @@
+                 { runUpper<Upper, kElide>(v); },
+                 [upperWord](VU1Interpreter &v, Frame &fr) PS2_VU_LAMBDA_INLINE
+                 { Lower(v, fr.vuData, fr.dataSize, *fr.gs, fr.memory, upperWord); },
+-                LocalTiming<P, kU0, kU1, kL0, kL1, kVi, kAcc>{extra}, true, true, true, kZeroWrite, true, kResetBranch) == Result::Continue) [[likely]]
++                LocalTiming<P, kU0, kU1, kL0, kL1, kVi, kAcc>{extra}, true, true, true, kZeroWrite, true, kResetBranch,
++                kRecordBranch) == Result::Continue) [[likely]]
+             return true;
+         vu.m_state.pc = kPc;
+         return false;
+     }
+     template <void (*Upper)(VU1Interpreter &), const Pair &P, uint32_t kPc, bool kFirst,
+               uint8_t kU0, uint8_t kU1, uint8_t kL0, uint8_t kL1, uint16_t kVi, uint8_t kAcc, bool kElide = false,
+-              bool kZeroWrite = true, bool kResetBranch = true>
++              bool kZeroWrite = true, bool kResetBranch = true, bool kRecordBranch = true>
+     static PS2_VU_FORCEINLINE bool blockPairLocalUpper(VU1Interpreter &vu, Frame &frame, uint64_t extra)
+     {
+         if constexpr (!kFirst)
+@@ -1735,7 +1746,8 @@
+                 { runUpper<Upper, kElide>(v); },
+                 [lowerWord, upperWord](VU1Interpreter &v, Frame &fr) PS2_VU_LAMBDA_INLINE
+                 { v.execLower(lowerWord, fr.vuData, fr.dataSize, *fr.gs, fr.memory, upperWord); },
+-                LocalTiming<P, kU0, kU1, kL0, kL1, kVi, kAcc>{extra}, true, true, true, kZeroWrite, true, kResetBranch) == Result::Continue) [[likely]]
++                LocalTiming<P, kU0, kU1, kL0, kL1, kVi, kAcc>{extra}, true, true, true, kZeroWrite, true, kResetBranch,
++                kRecordBranch) == Result::Continue) [[likely]]
+             return true;
+         vu.m_state.pc = kPc;
+         return false;
+--- a/ps2xRuntime/include/runtime/ps2_vu1_fmac_inl.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1_fmac_inl.h
+@@ -544,7 +544,7 @@
+ // of the products) and returns true; otherwise it changes nothing and
+ // returns false, and the per-lane code runs.
+ PS2_VU_FMAC_INLINE bool VU1Interpreter::fmacFlagsFast(const float *result, uint8_t dest, bool productSum, bool operands,
+-                                                      const float *productLeft, const float *productRight)
++                                                      const float *productLeft, const float *productRight, int elideMode)
+ {
+ #if PS2_VU_FMAC_SIMD
+     if (dest == 0u)
+@@ -602,7 +602,7 @@
+     // before a later FMAC result replaces them), nothing is queued when Z and
+     // S are already sticky: the entry would change nothing anyone sees
+     // (findings/20 s.28).
+-    if (m_flagElide && (m_flagStickyIssued & 0x3u) == 0x3u)
++    if ((elideMode < 0 ? m_flagElide : elideMode != 0) && (m_flagStickyIssued & 0x3u) == 0x3u)
+         return true;
+ 
+     // Each lane's flags: its sign (S), and Z for the zero lanes. MAC holds
+@@ -619,6 +619,7 @@
+     (void)operands;
+     (void)productLeft;
+     (void)productRight;
++    (void)elideMode;
+     return false;
+ #endif
+ }
+@@ -687,7 +688,7 @@
+ }
+ 
+ PS2_VU_FMAC_INLINE void VU1Interpreter::applyFmacDest(float *dst, float *result, uint8_t dest, const float *opLeft,
+-                                                       const float *opRight)
++                                                       const float *opRight, int elideMode)
+ {
+     // The product operands of a product-sum instruction, read once for the
+     // fast-path check and the sticky flags (the registers do not change in
+@@ -711,7 +712,7 @@
+         else
+             fmacProductOperands4(left, right);
+     }
+-    if (!fmacFlagsFast(result, dest, productSum, productSum, pl, pr)) [[unlikely]]
++    if (!fmacFlagsFast(result, dest, productSum, productSum, pl, pr, elideMode)) [[unlikely]]
+     {
+         bool done = false;
+         if (ps2_vu1_fmac_detail::isPlainProduct(word))
+@@ -723,7 +724,7 @@
+             }
+             else
+                 fmacProductOperands4(left, right);
+-            done = fmacFlagsFast(result, dest, false, true, pl, pr);
++            done = fmacFlagsFast(result, dest, false, true, pl, pr, elideMode);
+         }
+         if (!done)
+             applyFmacSlow(result, dest, productSum, pl, pr);
+@@ -731,7 +732,8 @@
+     applyDest(dst, result, dest);
+ }
+ 
+-PS2_VU_FMAC_INLINE void VU1Interpreter::applyFmacDestAcc(float *result, uint8_t dest, const float *opLeft, const float *opRight)
++PS2_VU_FMAC_INLINE void VU1Interpreter::applyFmacDestAcc(float *result, uint8_t dest, const float *opLeft, const float *opRight,
++                                                          int elideMode)
+ {
+     float left[4]{};
+     float right[4]{};
+@@ -749,7 +751,7 @@
+         else
+             fmacProductOperands4(left, right);
+     }
+-    if (!fmacFlagsFast(result, dest, productSum, productSum, pl, pr)) [[unlikely]]
++    if (!fmacFlagsFast(result, dest, productSum, productSum, pl, pr, elideMode)) [[unlikely]]
+     {
+         bool done = false;
+         if (ps2_vu1_fmac_detail::isPlainProduct(word))
+@@ -761,7 +763,7 @@
+             }
+             else
+                 fmacProductOperands4(left, right);
+-            done = fmacFlagsFast(result, dest, false, true, pl, pr);
++            done = fmacFlagsFast(result, dest, false, true, pl, pr, elideMode);
+         }
+         if (!done)
+             applyFmacSlow(result, dest, productSum, pl, pr);
+--- a/ps2xRuntime/include/runtime/ps2_vu1_upper_inl.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1_upper_inl.h
+@@ -88,6 +88,9 @@
+ {
+     using namespace ps2_vu1_upper_detail;
+     const uint32_t instr = kConst ? kInstr : instrArg;
++    // The flag entry may be left out (bit 3), may not (bit 4), or the
++    // member says (findings/21 s.34).
++    constexpr int kElideMode = (kKnownNormal & 0x8u) != 0u ? 1 : ((kKnownNormal & 0x10u) != 0u ? 0 : -1);
+     m_currentUpperInstruction = instr;
+     // Fields (written out here: the short helpers of src/lib/vu/ps2_vu1_detail.h
+     // would clash with macros of the same names in other headers).
+@@ -137,7 +140,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] + bc;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+             return;
+         }
+         return;
+@@ -151,7 +154,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] - bc;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+             return;
+         }
+         return;
+@@ -166,7 +169,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] + vs[c] * bc;
+-            applyFmacDest(vd, result, dest, vs, ops);
++            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+             return;
+         }
+         return;
+@@ -181,7 +184,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] - vs[c] * bc;
+-            applyFmacDest(vd, result, dest, vs, ops);
++            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+             return;
+         }
+         return;
+@@ -225,7 +228,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] * bc;
+-            applyFmacDest(vd, result, dest, vs, ops);
++            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+             return;
+         }
+         return;
+@@ -236,7 +239,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] * q;
+-            applyFmacDest(vd, result, dest, vs, ops);
++            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+             return;
+         }
+         return;
+@@ -257,7 +260,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] * i;
+-            applyFmacDest(vd, result, dest, vs, ops);
++            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+             return;
+         }
+         return;
+@@ -277,7 +280,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] + q;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+             return;
+         }
+         return;
+@@ -288,7 +291,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] + vs[c] * q;
+-            applyFmacDest(vd, result, dest, vs, ops);
++            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+             return;
+         }
+         return;
+@@ -298,7 +301,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] + i;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+             return;
+         }
+         return;
+@@ -309,7 +312,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] + vs[c] * i;
+-            applyFmacDest(vd, result, dest, vs, ops);
++            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+             return;
+         }
+         return;
+@@ -319,7 +322,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] - q;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+             return;
+         }
+         return;
+@@ -330,7 +333,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] - vs[c] * q;
+-            applyFmacDest(vd, result, dest, vs, ops);
++            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+             return;
+         }
+         return;
+@@ -340,7 +343,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] - i;
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+             return;
+         }
+         return;
+@@ -351,7 +354,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] - vs[c] * i;
+-            applyFmacDest(vd, result, dest, vs, ops);
++            applyFmacDest(vd, result, dest, vs, ops, kElideMode);
+             return;
+         }
+         return;
+@@ -361,7 +364,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] + vt[c];
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+             return;
+         }
+         return;
+@@ -371,7 +374,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] + vs[c] * vt[c];
+-            applyFmacDest(vd, result, dest, vs, vt);
++            applyFmacDest(vd, result, dest, vs, vt, kElideMode);
+             return;
+         }
+         return;
+@@ -381,7 +384,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] * vt[c];
+-            applyFmacDest(vd, result, dest, vs, vt);
++            applyFmacDest(vd, result, dest, vs, vt, kElideMode);
+             return;
+         }
+         return;
+@@ -401,7 +404,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] - vt[c];
+-            applyFmacDest(vd, result, dest);
++            applyFmacDest(vd, result, dest, nullptr, nullptr, kElideMode);
+             return;
+         }
+         return;
+@@ -411,7 +414,7 @@
+             PS2_VU_UNROLL_LANES
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] - vs[c] * vt[c];
+-            applyFmacDest(vd, result, dest, vs, vt);
++            applyFmacDest(vd, result, dest, vs, vt, kElideMode);
+             return;
+         }
+         return;
+@@ -424,7 +427,7 @@
+             result[3] = 0.0f;
+             const float opLeft[4] = {vs[1], vs[2], vs[0], vs[3]}; // as fmacProductOperands4
+             const float opRight[4] = {vt[2], vt[0], vt[1], vt[3]};
+-            applyFmacDest(vd, result, dest, opLeft, opRight);
++            applyFmacDest(vd, result, dest, opLeft, opRight, kElideMode);
+             return;
+         }
+         return;
+@@ -464,7 +467,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] + bc;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -478,7 +481,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] - bc;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -493,7 +496,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] + vs[c] * bc;
+-                    applyFmacDestAcc(result, dest, vs, ops);
++                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -508,7 +511,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] - vs[c] * bc;
+-                    applyFmacDestAcc(result, dest, vs, ops);
++                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -631,7 +634,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] * bc;
+-                    applyFmacDestAcc(result, dest, vs, ops);
++                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -642,7 +645,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] * q;
+-                    applyFmacDestAcc(result, dest, vs, ops);
++                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -663,7 +666,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] * i;
+-                    applyFmacDestAcc(result, dest, vs, ops);
++                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -707,7 +710,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] + q;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -718,7 +721,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] + vs[c] * q;
+-                    applyFmacDestAcc(result, dest, vs, ops);
++                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -728,7 +731,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] + i;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -739,7 +742,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] + vs[c] * i;
+-                    applyFmacDestAcc(result, dest, vs, ops);
++                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -749,7 +752,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] - q;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -760,7 +763,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] - vs[c] * q;
+-                    applyFmacDestAcc(result, dest, vs, ops);
++                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -770,7 +773,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] - i;
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -781,7 +784,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] - vs[c] * i;
+-                    applyFmacDestAcc(result, dest, vs, ops);
++                    applyFmacDestAcc(result, dest, vs, ops, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -791,7 +794,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] + vt[c];
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -801,7 +804,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] + vs[c] * vt[c];
+-                    applyFmacDestAcc(result, dest, vs, vt);
++                    applyFmacDestAcc(result, dest, vs, vt, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -811,7 +814,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] * vt[c];
+-                    applyFmacDestAcc(result, dest, vs, vt);
++                    applyFmacDestAcc(result, dest, vs, vt, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -821,7 +824,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = vs[c] - vt[c];
+-                    applyFmacDestAcc(result, dest);
++                    applyFmacDestAcc(result, dest, nullptr, nullptr, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -831,7 +834,7 @@
+                     PS2_VU_UNROLL_LANES
+                     for (int c = 0; c < 4; c++)
+                         result[c] = acc[c] - vs[c] * vt[c];
+-                    applyFmacDestAcc(result, dest, vs, vt);
++                    applyFmacDestAcc(result, dest, vs, vt, kElideMode);
+                     return;
+                 }
+                 return;
+@@ -844,7 +847,7 @@
+                     result[3] = 0.0f;
+                     const float opLeft[4] = {vs[1], vs[2], vs[0], vs[3]}; // as fmacProductOperands4
+                     const float opRight[4] = {vt[2], vt[0], vt[1], vt[3]};
+-                    applyFmacDestAcc(result, dest, opLeft, opRight);
++                    applyFmacDestAcc(result, dest, opLeft, opRight, kElideMode);
+                     return;
+                 }
+                 return;

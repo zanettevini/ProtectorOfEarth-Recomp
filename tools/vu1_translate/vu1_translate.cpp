@@ -656,6 +656,16 @@ int main(int argc, char **argv)
         // it with its own next one, so the registers are right whenever an
         // instruction can read them.
         std::vector<bool> elide(count, false);
+        // With its delay slot pair in the block (and no D or T bit there),
+        // the block's last two pairs are known too: the cycle bound below
+        // then covers them as well, so the run cannot stop for its budget
+        // before them either, and a flag read in them is seen here
+        // (findings/21 s.34). The window may then reach the delay slot.
+        const auto &tailInfo = pairInfo.at({block.pc + static_cast<uint32_t>(block.words.size() - 1u) * 8u,
+                                            block.words.back().first, block.words.back().second})
+                                   .decoded;
+        const bool tailKnown = block.delay && !tailInfo.dBit && !tailInfo.tBit;
+        const size_t windowEnd = tailKnown ? count : count - 2u; // last index a window may reach
         {
             const auto reads = [&](size_t k)
             {
@@ -671,9 +681,9 @@ int main(int argc, char **argv)
                 if (!queuesFmac(block.words[i].second) || reads(i))
                     continue;
                 size_t j = i + 1;
-                while (j < count && !queuesFmac(block.words[j].second))
+                while (j < block.words.size() && !queuesFmac(block.words[j].second))
                     ++j;
-                if (j >= count || j + 3 > count - 2)
+                if (j >= block.words.size() || j + 3 > windowEnd)
                     continue;
                 bool read = false;
                 for (size_t k = i + 1; k <= j + 3 && !read; ++k)
@@ -694,7 +704,7 @@ int main(int argc, char **argv)
         // plus that wait plus the sum of its pairs' latencies.
         uint64_t bodyBound = 0;
         bool bodyXgkick = false;
-        for (size_t i = 0; i + 1 < count; ++i)
+        for (size_t i = 0; i < (tailKnown ? block.words.size() : count - 1u); ++i)
         {
             const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
             const auto &[lower, upper] = block.words[i];
@@ -791,7 +801,6 @@ int main(int argc, char **argv)
         std::vector<Row> rows;
         // Pending-mark writes: (index, latency).
         std::vector<std::pair<size_t, uint32_t>> pendingWrites;
-        bool recordedBranch = false;
         // Lanes known to hold a normalised value (findings/21 s.32): VF0,
         // and the lanes an FMAC arithmetic instruction of this block wrote
         // last (applyFmacDest: its result is normalised, or within the
@@ -859,6 +868,9 @@ int main(int argc, char **argv)
                     knownNormal |= 0x4u;
                 if (knownNormal != 0u)
                     ++knownNormalPairs;
+                // Whether its flag entry may be left out, known here
+                // (findings/21 s.34): execUpperT's bits 3 and 4.
+                knownNormal |= elide[i] ? 0x8u : 0x10u;
             }
             char upperRef[64];
             if (knownNormal != 0u)
@@ -916,11 +928,14 @@ int main(int argc, char **argv)
             const bool zeroWrite = mayWriteZero(lower, upper);
             if (!zeroWrite)
                 ++noZeroResetPairs;
-            // The VI branch backup (recordViWriteForBranch) is only valid
-            // after a pair that records one; pair i resets it only if the
-            // previous body pair may have (or i is the first one).
-            const bool resetBranch = i == 0u || recordedBranch;
-            recordedBranch = d.lowerUsage.delaysNextBranchRead && viWrites != 0u;
+            // The VI branch backup (recordViWriteForBranch) is read only by a
+            // branch, and the next pair resets it unless it records one
+            // itself: only the last body pair (whose next pair can be a
+            // branch) records it, so after the first pair (which resets
+            // whatever was there before the block) it stays not valid
+            // (findings/21 s.34).
+            const bool resetBranch = i == 0u;
+            const bool recordBranch = i + 2u == count;
             // What this pair leaves normalised: lanes the lower instruction
             // writes are not known; the upper's FMAC arithmetic result is,
             // unless the lower instruction writes the same register.
@@ -937,9 +952,10 @@ int main(int argc, char **argv)
                     knownAcc[c] = form.arith;
             for (uint32_t c = 0; c < 4u; ++c)
                 knownVf[0][c] = true; // VF0 is reset to (0, 0, 0, 1) after a write
-            char masks[128];
-            std::snprintf(masks, sizeof(masks), ", 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, %s, %s, %s", u0, u1, l0, l1, vi, acc,
-                          elide[i] ? "true" : "false", zeroWrite ? "true" : "false", resetBranch ? "true" : "false");
+            char masks[192];
+            std::snprintf(masks, sizeof(masks), ", 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, BEN10_VU1_ELIDE(%s), %s, %s, %s", u0, u1, l0,
+                          l1, vi, acc, elide[i] ? "true" : "false", zeroWrite ? "true" : "false", resetBranch ? "true" : "false",
+                          recordBranch ? "true" : "false");
             if ((upper & 0x80000000u) != 0u)
                 fb << "        if (!VU1NativeAccess::blockPairLocalUpper<" << upperRef << ", k_" << bid << "_" << i
                    << ", 0x" << std::hex << pc << std::dec << "u, " << (i == 0 ? "true" : "false") << masks << ">(vu, frame, "
@@ -1061,6 +1077,7 @@ int main(int argc, char **argv)
                 "#define BEN10_VU1_U(w) &ben10::vu1_native::upper::u##w\n"
                 "#define BEN10_VU1_UN(w, n) &ben10::vu1_native::upper::u##w\n"
                 "#define BEN10_VU1_L(w) &ben10::vu1_native::lower::l##w\n"
+                "#define BEN10_VU1_ELIDE(e) e\n"
                 "#else\n"
                 "namespace ben10::vu1_native::inl\n{\n"
                 "    template <uint32_t W>\n"
@@ -1073,6 +1090,8 @@ int main(int argc, char **argv)
                 "}\n"
                 "#define BEN10_VU1_U(w) &ben10::vu1_native::inl::u<0x##w##u>\n"
                 "#define BEN10_VU1_UN(w, n) &ben10::vu1_native::inl::un<0x##w##u, n>\n"
+                "// (the executor knows whether the flag entry may be left out: N bit 3)\n"
+                "#define BEN10_VU1_ELIDE(e) false\n"
                 "#define BEN10_VU1_L(w) &ben10::vu1_native::inl::l<0x##w##u>\n"
                 "#endif\n\n"
                 "namespace ben10::vu1_native::upper\n{\n";

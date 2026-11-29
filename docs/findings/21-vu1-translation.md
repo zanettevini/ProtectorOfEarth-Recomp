@@ -1163,3 +1163,45 @@ per pair; a per-line tally of that block showed where.
   reference checksums; ps2xTest 454/454; patches 0001-0073 give exactly
   the patched tree on a clean checkout; the game builds and reaches the
   first level.
+
+## 34. FDIV/EFU timing checked; flag elision known at build time (patch 0074; D17 step 6)
+
+- D17 step 6 (FDIV/EFU timing at translation time) checked and left: the
+  hazard checks on the FDIV and EFU results (`m_fdiv`, `m_efu`) cost
+  about 0.05 M of the 88.4 M VU instructions (s.33) on the fight
+  workloads. Nothing to gain there.
+- Patch 0074 and `tools/vu1_translate`:
+  - A body pair whose FMAC flag entry may be left out (findings/20
+    s.28) set `m_flagElide` around its upper instruction, and every FMAC
+    instruction read the member back. The executor now gets the choice at
+    build time (`kKnownNormal` bits 3 and 4 -> `elideMode` of
+    `applyFmacDest`/`fmacFlagsFast`); MSVC builds, whose block bodies call
+    the shared per-word functions, still set the member.
+  - Every body pair that writes a VI register a following branch reads
+    early recorded the old value (`recordViWriteForBranch`); only a branch
+    reads it, and inside a body the next pair is never one. Now only the
+    last body pair records it and only the first resets it (it stays not
+    valid in between, as each pair's reset left it). A body left early by
+    a stop request (an error report) may leave it not valid where it was
+    recorded; nothing reads it before the next program start resets it.
+  - With the delay slot pair in the block (s.33, no D or T bit there), the
+    cycle bound of `blockCanEnterWithin` now covers the block's last two
+    pairs too, so the run cannot stop for its budget before them, and the
+    flag-elision window (findings/20 s.28) may reach them: flag results
+    left out in 2,066 pairs (1,961 before).
+  - Together: 88.4 M -> 85.5 M (-3.3%). Since s.30 (107.5 M): -20.5%;
+    since s.29's 118.8 M: -28.0%.
+- Checked: the VU1 replays (level and fight workloads; translated with
+  and without blocks, and interpreted) and the VU0 replay give the
+  reference checksums; ps2xTest 454/454; patches 0001-0074 give exactly
+  the patched tree on a clean checkout; the game builds and reaches the
+  first level.
+- What is left (85.5 M, about 97 host instructions per VU cycle) is the
+  general pair step every translated pair still goes through
+  (`execPairWith`, the executors' operand and result handling, the FMAC
+  range check that keeps results exact, flag entries, the cycle step,
+  PATH1 copies, the run loop between blocks), each 1.5-4%. Going further
+  means D17 step 8: block code generated per pair without the general
+  step (each instruction's own code, its stalls and flag entries worked
+  out at build time where the block's entry state allows), which is a
+  rewrite of the translator's output rather than more trimming.
