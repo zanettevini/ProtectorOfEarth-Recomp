@@ -83,6 +83,12 @@ game) and the [README](../README.md#-going-native) board.
 - Windows (clang-cl), both levels played with the port's VU model
   (findings/21 s.38): 97.5% of the seconds at 30-31 fps; about ten seconds
   at 23-28 at the end of level 2 (the EE waiting for the VIF1 worker).
+- Audio, why it is silent (findings/22): nothing models the SPU2; the
+  game's driver ALASD (17 RPC functions, a 10 ms tick that turns voice
+  changes into libsd parameter lists) and Sony's libsd run in the IOP
+  interpreter and their register writes go nowhere. A command trace
+  (`BEN10_TRACE_ALASD`). Plan: decision D18 (SPU2 model, native libsd,
+  native ALASD).
 
 ## Tests run
 

@@ -2,14 +2,15 @@
 
 ## For the agent
 
-0. **Now: native audio (decision D17 update, D12, KNOWN_ISSUES B17).**
-   The VU rewrite stopped after step 8's first rounds (findings/21
-   s.35-38; the remaining VU optimisations and the level-2 captures are
-   left for later). The game is silent: find why (ALASD, the game's sound
-   engine, runs in the IOP interpreter and drives the SPU2 through libsd;
-   PS2Recomp has no SPU2), then ALASD's RPC protocol and data as a native
-   sound engine with its own mixer, and CDARB's audio streams as a port
-   service.
+0. **Now: native audio (decisions D18, D12; KNOWN_ISSUES B17).**
+   Why it is silent and what ALASD is: [findings/22](findings/22-audio-alasd.md)
+   (nothing models the SPU2; ALASD's 17 RPC functions, its 10 ms tick and
+   libsd parameter lists). Plan D18, waiting for the maintainer's choice:
+   (1) an SPU2 model in `src/audio/`, (2) libsd as native functions, first
+   under the interpreted ALASD through a `ps2xIOP` import hook, (3) ALASD
+   as a native service, compared with step 2. Open reading: the stream
+   service and SetVoice's start fields (s.9). `BEN10_TRACE_ALASD=1` logs
+   the EE's ALASD commands.
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).
 

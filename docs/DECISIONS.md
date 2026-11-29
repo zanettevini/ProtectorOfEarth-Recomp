@@ -242,3 +242,30 @@ Each decision: what, why, alternatives, and status
   97.5% of the time on Windows); the smaller VU optimisations and step 7
   (captures of the level-2 end) are left for later. Native audio is next.
 
+
+## D18. Native audio in three layers: SPU2 model, libsd, ALASD
+
+- **Status**: proposed (agent, 2026-11-29), waiting for the maintainer.
+- **Why**: the game is silent because nothing models the SPU2
+  ([findings/22](findings/22-audio-alasd.md) s.3). Its driver ALASD is a
+  thin layer: it turns the EE's commands into libsd parameter lists every
+  10 ms (s.4-7).
+- **What**, in this order:
+  1. An SPU2 model in `src/audio/` (port's own code, like the GS on the
+     CPU): 2 cores x 24 voices, ADPCM, pitch, ADSR, volume slides, key
+     on/off, loop and end flags, reverb later; 48 kHz stereo to the host
+     device. Tested offline against known ADPCM blocks and envelopes.
+  2. libsd as native functions on the model. While ALASD is still
+     interpreted, a `ps2xIOP` patch lets an interpreted module's `libsd`
+     imports call these native functions instead of `LIBSD.IRX` (one
+     interpreted module less, and the first audible result).
+  3. ALASD as a native service on the same libsd functions: the 17
+     functions and the batch, the 10 ms tick, the streams read from
+     `GAME.WAD` directly. Its parameter lists are compared with the
+     interpreted ALASD's from step 2 (same commands in, same lists out).
+     Then `ALASD.IRX` (and `CDARB.IRX` for audio) leave the interpreter.
+- **Instead of**: writing native ALASD first (no audible result until all
+  of it works, and no reference to compare with), or a high-level
+  "sample player" that guesses what the game meant (the way PS2Recomp's
+  sdrdrv backend works): ALASD's own logic is small and readable, so
+  keeping it exact is cheaper than guessing.
