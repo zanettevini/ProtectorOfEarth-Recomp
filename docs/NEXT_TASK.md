@@ -6,8 +6,10 @@
    Steps 1 and 2 of D18 are done ([findings/23](findings/23-spu2-model-and-native-libsd.md)):
    the port's SPU2 model (`src/audio/spu2`, `ben10_audio_tests`) and libsd
    answered natively through patch 0076; the game makes sound on Linux
-   (dumped with `BEN10_AUDIO_DUMP=<file.wav>`). **Now:** the maintainer
-   listens on Windows (music, effects, voices) and says what sounds wrong.
+   (dumped with `BEN10_AUDIO_DUMP=<file.wav>`). First listening on Windows:
+   left only, short effects missing or cut; both fixed on Linux (patch 0077,
+   the SPU2 on the IOP's clock; findings/23 s.7). **Now:** the maintainer
+   listens again on Windows and says what still sounds wrong.
    Then: reverb (the game sets effect attributes on both cores), the
    silence between New Game and the level (findings/23 s.6), and step 3:
    ALASD as a native service (findings/22 s.8), compared with step 2's

@@ -4,25 +4,36 @@
 
 #include "raylib.h"
 
+#include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
-#include <thread>
 #include <vector>
 
 namespace ben10::audio
 {
     namespace
     {
+        constexpr uint64_t kIopCyclesPerSample = 768u;  // 36.864 MHz / 48 kHz
+        constexpr uint64_t kMaxCatchUpFrames = 48000u;  // after a longer gap (a pause), skip ahead
+        constexpr size_t kRingFrames = 8192u;           // ~170 ms
+        constexpr int kStreamFrames = 1024;             // raylib buffer: 21 ms, two of them
+
         // Created on first use and never destroyed: raylib's audio thread
         // may still call the stream callback while the program exits.
         struct Device
         {
-            std::mutex mutex;
+            std::mutex mutex; // the model
             spu2::Model model;
+            bool clockStarted = false;
+            uint64_t lastCycle = 0;
+            std::vector<int16_t> scratch;
+
+            std::mutex ringMutex; // the samples waiting for the host
+            std::vector<int16_t> ring = std::vector<int16_t>(kRingFrames * 2u);
+            size_t readFrame = 0, writeFrame = 0, queued = 0;
+            uint64_t dropped = 0, missing = 0;
         };
 
         Device &device()
@@ -30,9 +41,6 @@ namespace ben10::audio
             static Device *instance = new Device();
             return *instance;
         }
-
-        // Frames per stream buffer: 1024 at 48 kHz = 21 ms. raylib keeps two.
-        constexpr int kStreamFrames = 1024;
 
         std::atomic<bool> g_started{false};
         AudioStream g_stream{};
@@ -82,42 +90,56 @@ namespace ben10::audio
                 return;
             for (size_t i = 0; i < frames * 2u; ++i)
                 writeLe16(g_dump, static_cast<uint16_t>(samples[i]));
+            const uint32_t before = g_dumpFrames;
             g_dumpFrames += static_cast<uint32_t>(frames);
             // Keep the header right every second, so a killed run still
             // leaves a playable file.
-            if ((g_dumpFrames % spu2::kSampleRate) < frames)
+            if (before / spu2::kSampleRate != g_dumpFrames / spu2::kSampleRate)
             {
                 writeWavHeader(g_dump, g_dumpFrames);
                 std::fflush(g_dump);
             }
         }
 
-        void mixInto(int16_t *out, size_t frames)
+        void pushFrames(Device &d, const int16_t *samples, size_t frames)
         {
+            std::lock_guard<std::mutex> lock(d.ringMutex);
+            for (size_t f = 0; f < frames; ++f)
             {
-                Device &d = device();
-                std::lock_guard<std::mutex> lock(d.mutex);
-                d.model.mix(out, frames);
+                if (d.queued == kRingFrames)
+                {
+                    // The game ran ahead of the host: drop the oldest frame.
+                    d.readFrame = (d.readFrame + 1u) % kRingFrames;
+                    --d.queued;
+                    ++d.dropped;
+                }
+                d.ring[2u * d.writeFrame] = samples[2u * f];
+                d.ring[2u * d.writeFrame + 1u] = samples[2u * f + 1u];
+                d.writeFrame = (d.writeFrame + 1u) % kRingFrames;
+                ++d.queued;
             }
-            dumpFrames(out, frames);
         }
 
         // raylib's audio thread asks for 'frames' stereo 16-bit frames.
         void streamCallback(void *buffer, unsigned int frames)
         {
-            mixInto(static_cast<int16_t *>(buffer), frames);
-        }
-
-        // Without a host audio device: mix in real time anyway.
-        void headlessLoop()
-        {
-            std::vector<int16_t> buffer(480u * 2u); // 10 ms
-            auto next = std::chrono::steady_clock::now();
-            for (;;)
+            Device &d = device();
+            int16_t *out = static_cast<int16_t *>(buffer);
+            std::lock_guard<std::mutex> lock(d.ringMutex);
+            for (unsigned int f = 0; f < frames; ++f)
             {
-                mixInto(buffer.data(), 480u);
-                next += std::chrono::milliseconds(10);
-                std::this_thread::sleep_until(next);
+                if (d.queued == 0u)
+                {
+                    // The game is behind real time: silence for the gap.
+                    out[2u * f] = 0;
+                    out[2u * f + 1u] = 0;
+                    ++d.missing;
+                    continue;
+                }
+                out[2u * f] = d.ring[2u * d.readFrame];
+                out[2u * f + 1u] = d.ring[2u * d.readFrame + 1u];
+                d.readFrame = (d.readFrame + 1u) % kRingFrames;
+                --d.queued;
             }
         }
     }
@@ -126,6 +148,45 @@ namespace ben10::audio
     {
         Device &d = device();
         return Spu2Lock(d.mutex, d.model);
+    }
+
+    void spu2AdvanceTo(uint64_t iopCycle)
+    {
+        Device &d = device();
+        size_t frames = 0;
+        {
+            std::lock_guard<std::mutex> lock(d.mutex);
+            if (!d.clockStarted || iopCycle < d.lastCycle)
+            {
+                d.clockStarted = true;
+                d.lastCycle = iopCycle;
+                return;
+            }
+            uint64_t pending = (iopCycle - d.lastCycle) / kIopCyclesPerSample;
+            d.lastCycle += pending * kIopCyclesPerSample;
+            if (pending > kMaxCatchUpFrames)
+                pending = kMaxCatchUpFrames;
+            frames = static_cast<size_t>(pending);
+            if (frames == 0u)
+                return;
+            d.scratch.resize(frames * 2u);
+            d.model.mix(d.scratch.data(), frames);
+        }
+        // d.scratch is only used here, on the IOP's thread.
+        pushFrames(d, d.scratch.data(), frames);
+        dumpFrames(d.scratch.data(), frames);
+
+        // Every 30 s of chip time: how often the host and the game disagreed.
+        static uint64_t producedFrames = 0;
+        const uint64_t before = producedFrames;
+        producedFrames += frames;
+        if (before / (30u * spu2::kSampleRate) != producedFrames / (30u * spu2::kSampleRate))
+        {
+            std::lock_guard<std::mutex> lock(d.ringMutex);
+            std::fprintf(stderr, "[spu2] %llu s produced; host waited for %llu frames, %llu frames dropped (game ahead)\n",
+                         static_cast<unsigned long long>(producedFrames / spu2::kSampleRate),
+                         static_cast<unsigned long long>(d.missing), static_cast<unsigned long long>(d.dropped));
+        }
     }
 
     void spu2StartOutput()
@@ -158,10 +219,8 @@ namespace ben10::audio
         }
         else
         {
-            // The chip still has to run (voices end, ENDX and NAX move), so a
-            // thread mixes in real time and drops the samples (or dumps them).
+            // The chip still runs on the IOP's clock; nothing plays it.
             std::fprintf(stderr, "[spu2] no host audio device: the SPU2 runs without output\n");
-            std::thread(&headlessLoop).detach();
         }
     }
 }

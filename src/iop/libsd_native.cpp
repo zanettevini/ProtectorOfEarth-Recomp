@@ -14,7 +14,10 @@
 //   handler below runs instead of LIBSD.IRX's code. LIBSD.IRX itself is
 //   still loaded (its start code is harmless); nothing calls into it.
 //   BEN10_NATIVE_LIBSD=0 turns this off (back to the silent IRX).
-//   BEN10_TRACE_LIBSD=1 logs the calls (the first ones of each kind).
+//   BEN10_TRACE_LIBSD=1 logs the calls (the first ones of each kind);
+//   BEN10_TRACE_LIBSD=all logs every call and every batch entry.
+//   Before each call the SPU2 catches up with the IOP's clock
+//   (spu2AdvanceTo, src/audio/spu2_device.h).
 //
 // The interface (Sony libsd 3.x as the game's LIBSD.IRX exports it; numbers
 // and argument layouts as PS2SDK's libsd.h / libsd-common.h declare them)
@@ -51,6 +54,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <vector>
 
 namespace ben10::libsd_native
@@ -63,7 +67,10 @@ namespace ben10::libsd_native
 
         constexpr uint32_t kIopRamMask = 0x001FFFFFu; // KSEG0/KSEG1 alias the 2 MB
 
+        // BEN10_TRACE_LIBSD=1: the first kTracePerOrdinal calls of each kind;
+        // =all: every call, and every entry of every batch.
         bool g_trace = false;
+        bool g_traceAll = false;
         std::array<std::atomic<uint32_t>, 32> g_traceCounts{};
         constexpr uint32_t kTracePerOrdinal = 40;
 
@@ -97,7 +104,7 @@ namespace ben10::libsd_native
         {
             if (!g_trace || ordinal >= g_traceCounts.size())
                 return;
-            if (g_traceCounts[ordinal].fetch_add(1, std::memory_order_relaxed) < kTracePerOrdinal)
+            if (g_traceCounts[ordinal].fetch_add(1, std::memory_order_relaxed) < kTracePerOrdinal || g_traceAll)
                 std::fprintf(stderr, "[libsd] %s(0x%X, 0x%X, 0x%X) -> 0x%X\n", name, a, b, c, result);
         }
 
@@ -239,6 +246,9 @@ namespace ben10::libsd_native
                 const uint32_t entry = raw[2] | (raw[3] << 8);
                 const uint32_t value = raw[4] | (raw[5] << 8) | (raw[6] << 16) | (static_cast<uint32_t>(raw[7]) << 24);
                 const bool allVoices = (entry & 0x3Eu) == 0x3Eu;
+                if (g_traceAll)
+                    std::fprintf(stderr, "[libsd]   batch func=0x%X entry=0x%04X value=0x%X voices=0x%X\n",
+                                 func, entry, value, voices);
                 uint32_t result = 0;
                 switch (func)
                 {
@@ -347,6 +357,9 @@ namespace ben10::libsd_native
 
         bool handle(uint32_t ordinal, NativeImportCall &call)
         {
+            // The chip first catches up with the IOP's clock, so this call
+            // sees (and changes) it at the right moment (spu2_device.h).
+            spu2AdvanceTo(call.cycles());
             const uint32_t a0 = call.argument(0), a1 = call.argument(1), a2 = call.argument(2), a3 = call.argument(3);
             uint32_t result = 0;
             switch (ordinal)
@@ -443,7 +456,11 @@ namespace ben10::libsd_native
                 std::fprintf(stderr, "[libsd] native libsd off (BEN10_NATIVE_LIBSD=0): LIBSD.IRX runs, no sound\n");
                 return;
             }
-            g_trace = std::getenv("BEN10_TRACE_LIBSD") != nullptr;
+            if (const char *t = std::getenv("BEN10_TRACE_LIBSD"))
+            {
+                g_trace = true;
+                g_traceAll = std::string_view(t) == "all";
+            }
             ps2x::iop::registerNativeImportLibrary("libsd", &handle);
             std::fprintf(stderr, "[libsd] native libsd on the port's SPU2 model\n");
         }

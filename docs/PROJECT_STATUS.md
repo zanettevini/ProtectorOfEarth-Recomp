@@ -93,7 +93,9 @@ game) and the [README](../README.md#-going-native) board.
   12 tests in `ben10_audio_tests`) played through raylib's audio stream;
   libsd answered natively for the interpreted ALASD and CDARB through an
   IOP import hook (patch 0076). On Linux the title, the menus and the first
-  level make sound (stereo); not yet heard on Windows; no reverb yet.
+  level make sound; no reverb yet. First listening on Windows: left only
+  and short effects missing or cut, fixed on Linux (patch 0077 for the IOP
+  interpreter's LWL/LWR, the SPU2 run on the IOP's clock; findings/23 s.7).
 
 ## Tests run
 

@@ -48,11 +48,17 @@ instant).
 
 One model for the game, behind one lock. `spu2StartOutput()` (called by
 `sceSdInit`) opens a 48 kHz stereo raylib audio stream (raylib's device is
-opened by PS2Recomp's runtime); the stream's callback mixes the model on
-raylib's audio thread, in 1024-frame buffers, so the chip runs in real
-time. Without a host audio device (the Linux test machine under `xvfb`) a
-thread mixes in real time anyway, so voices still end and stream positions
-move. `BEN10_AUDIO_DUMP=<file.wav>` writes everything mixed to a WAV file.
+opened by PS2Recomp's runtime). `BEN10_AUDIO_DUMP=<file.wav>` writes every
+sample the chip produces to a WAV file.
+
+The first version mixed the model in the stream's callback, on the host's
+clock; that was wrong (s.7). The chip now runs on the IOP's clock: before
+each libsd call the model mixes the samples due since the previous call
+(one every 768 IOP cycles), into a ring buffer (8,192 frames, ~170 ms) that
+the stream callback empties. If the game runs slower than real time the
+callback finds the ring empty and plays silence; if it runs ahead, the
+oldest frames are dropped. A `[spu2]` line every 30 s of chip time counts
+both.
 
 The SPU2 RAM the native CDARB fills (findings/17 s.7) is now the model's
 RAM (`src/audio/spu2_memory.cpp`).
@@ -106,7 +112,7 @@ level), `BEN10_AUDIO_DUMP` on, 726 s of output:
 | Time | Output |
 |---|---|
 | 0-28 s | silence (boot, logos) |
-| 28-35 s, 43-277 s | sound: stereo (left and right differ), peaks about 5,000, RMS 1,300-1,800 (the title and menu screens) |
+| 28-35 s, 43-277 s | sound, peaks about 5,000, RMS 1,300-1,800 (the title and menu screens); left channel only, see s.7 (an earlier version of this note said "stereo": it compared the two channels' difference, not their levels) |
 | 277-558 s | silence (after New Game, until the level; what plays there on a PS2 is to be checked) |
 | 558-726 s | sound (the first level) |
 
@@ -120,10 +126,47 @@ Not verified yet: that it sounds right. Nobody has listened to the dump on
 the test machine; the maintainer listens on Windows (s.7). The game still
 runs and reaches the first level with the native libsd.
 
-## 7. Open
+## 7. First listening on Windows, and two fixes
 
-- Listening on Windows: music, sound effects, voices; compare with the
-  game on a PS2 or PCSX2 (same scene).
+The maintainer played the build on Windows (2026-11-29) and reported:
+all sound on the left only; no menu sounds (the Omnitrix sounds); no
+Omnitrix sounds in the level; no sound of the arrow that shows the way;
+some enemies silent when destroyed; some sounds not playing at the same
+time as others.
+
+**Left only.** The dump of s.6 had the same: the right channel was 0. A
+full libsd trace (`BEN10_TRACE_LIBSD=all`, every batch entry) showed every
+voice's VOLR written as 0. ALASD copies a voice's two volumes (4 bytes at
++0x0A of the EE's SetVoice entry, findings/22 s.7) with an unaligned
+`lwl`/`lwr` pair (`.text+0x7A8`). On the R3000A the second instruction,
+in the first one's load delay slot, merges with the value still being
+loaded; PS2Recomp's IOP interpreter merged with the register's old
+contents, so the upper half (the right volume) was lost. Patch 0077 fixes
+the interpreter. After it, both channels carry sound (RMS left/right
+1,357/1,326 at 30 s, 1,595/1,606 at 60 s).
+
+**Missing and cut sounds.** The trace showed the menu sound effects keyed
+on and keyed off again almost at once (about 80 libsd calls later, within
+one or two of ALASD's 10 ms ticks). ALASD reads each playing voice's
+envelope (ENVX, `.text+0x27F8`) every tick into the status block the EE
+reads (findings/22 s.7); the EE frees a voice whose envelope reads 0. With
+the model mixed on the host's clock, the IOP could run its next tick
+before the audio thread had mixed a single sample after the key on: ENVX
+still 0, so the sound was "finished" and freed before it started. That
+fits every report except the left-only one (menu, Omnitrix, arrow and
+enemy sounds are short one-shot effects; "not at the same time" is a voice
+freed early). With the chip on the IOP's clock (s.3), the same menu sounds
+now read 0x7FFF while they play and are keyed off only after their
+envelope ends (93 and 135 envelope reads later in the run).
+
+Checked on Linux only (no audio device there: the dump); not heard on
+Windows yet. Between New Game and the level the output is still silent
+(IOP time 120-230 s of that run).
+
+## 8. Open
+
+- Listening on Windows again after s.7; compare with the game on a PS2
+  or PCSX2 (same scene).
 - The silence between New Game and the level (s.6).
 - Reverb (the game sets effect attributes on both cores), the PCM input,
   the SPU2 interrupt.
