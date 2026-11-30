@@ -96,6 +96,9 @@ game) and the [README](../README.md#-going-native) board.
   level make sound; no reverb yet. First listening on Windows: left only
   and short effects missing or cut, fixed on Linux (patch 0077 for the IOP
   interpreter's LWL/LWR, the SPU2 run on the IOP's clock; findings/23 s.7).
+- SPU2 reverb (findings/24): libsd's ten presets and effect areas as the
+  game's LIBSD.IRX sets them, the reverb in the model; 3 tests. Not yet
+  heard where the game uses it.
 
 ## Tests run
 

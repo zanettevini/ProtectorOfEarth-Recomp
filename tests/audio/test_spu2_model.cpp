@@ -24,8 +24,10 @@
 
 #include "audio/spu2/spu2_model.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -311,4 +313,97 @@ TEST(Spu2Mix, CoreZeroReachesTheOutputThroughCoreOne)
     m->setCoreParam(1, CoreParam::Mmix, 0x0FF0);
     out = run(*m, 2);
     EXPECT_EQ(out[2], 0);
+}
+
+// ---------------------------------------------------------------- reverb
+//
+// Expected behaviour from PCSX2's Reverb.cpp and psx-spx "SPU Reverb
+// Formula": the effect area is only written while ATTR bit 7 is set, an
+// empty area (start >= end) gives no output, and with only the same-side
+// reflection and one comb tap the reverb is a delay line on its own side.
+namespace
+{
+    // Core 1: one voice (voice 0) on the left only, sent to the wet mix only
+    // (VMIXL/VMIXR off), reverb output at full EVOL, master volume on.
+    std::unique_ptr<Model> reverbModel(bool effectsOn)
+    {
+        auto m = playingModel();
+        m->setVoiceParam(1, 0, VoiceParam::VolR, 0x0000);
+        m->setSwitch(1, Switch::VmixL, 0u);
+        m->setSwitch(1, Switch::VmixR, 0u);
+        m->setCoreParam(1, CoreParam::EvolL, 0x7FFF);
+        m->setCoreParam(1, CoreParam::EvolR, 0x7FFF);
+        // Effect area: 0x1F0000-0x1FFFFF (words 0xF8000-0xFFFFF).
+        m->setEffectStart(1, 0x1F0000);
+        m->setEffectEnd(1, 0x1FFFFF);
+        ReverbRegs r;
+        r.inCoefL = r.inCoefR = 0x7FFF;
+        r.iirVol = 0x7FFF;
+        // Each side writes its input at its own offset and reads it back
+        // 2 * 100 ticks later (the position moves one word every 2 ticks).
+        // The regions are far apart, so that within the test's 550 ticks
+        // (275 words of movement) no side reads what the other wrote.
+        r.sameLDst = 400;
+        r.comb1LSrc = 300;
+        r.sameRDst = 5000;
+        r.comb1RSrc = 4900;
+        r.comb1Vol = 0x7FFF;
+        r.apf1Size = r.apf2Size = 1;      // the all-pass stages as short delays
+        r.apf1LDst = 2000; r.apf2LDst = 2500;
+        r.apf1RDst = 8000; r.apf2RDst = 8500;
+        m->setReverb(1, r);
+        m->setCoreAttr(1, effectsOn ? 0x0080 : 0x0000);
+        auto b0 = block(0, 0, 0x07, 0x1); // a one-block loop of 0x1000
+        m->writeRam(0x10000, b0.data(), 16);
+        return m;
+    }
+
+    bool areaIsZero(const Model &m)
+    {
+        for (uint32_t a = 0x1F0000; a < 0x200000; ++a)
+            if (m.ram()[a] != 0)
+                return false;
+        return true;
+    }
+}
+
+TEST(Spu2Reverb, DelayedEchoOnItsOwnSide)
+{
+    auto m = reverbModel(true);
+    m->setSwitch(1, Switch::Kon, 1u);
+    auto out = run(*m, 150);
+    // Nothing dry, and the echo needs 200 ticks: still silent.
+    for (size_t i = 0; i < out.size(); ++i)
+        ASSERT_EQ(out[i], 0) << "sample " << i / 2;
+    out = run(*m, 400);
+    int32_t peakL = 0, peakR = 0;
+    for (size_t f = 0; f < 400; ++f)
+    {
+        peakL = std::max<int32_t>(peakL, std::abs(out[2 * f]));
+        peakR = std::max<int32_t>(peakR, std::abs(out[2 * f + 1]));
+    }
+    EXPECT_GT(peakL, 1000);
+    EXPECT_EQ(peakR, 0);
+    EXPECT_FALSE(areaIsZero(*m));
+}
+
+TEST(Spu2Reverb, EffectsOffNeverWriteTheArea)
+{
+    auto m = reverbModel(false);
+    m->setSwitch(1, Switch::Kon, 1u);
+    auto out = run(*m, 600);
+    EXPECT_TRUE(areaIsZero(*m));
+    for (int16_t s : out)
+        ASSERT_EQ(s, 0);
+}
+
+TEST(Spu2Reverb, EmptyAreaGivesNoOutput)
+{
+    auto m = reverbModel(true);
+    m->setEffectStart(1, 0x1FFFFE); // start word above the end word's base: start >= end
+    m->setEffectEnd(1, 0x000000);
+    m->setSwitch(1, Switch::Kon, 1u);
+    auto out = run(*m, 600);
+    for (int16_t s : out)
+        ASSERT_EQ(s, 0);
 }

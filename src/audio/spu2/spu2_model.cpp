@@ -10,9 +10,10 @@
 //      decoding the next ADPCM block when one is used up and following the
 //      block's loop flags.
 // Then the voices are summed into each core's dry and wet mixes (the VMIX
-// switches), core 0's output goes through its master volume into core 1's
-// external input (AVOL), and core 1's output through its master volume is
-// the chip's output. Reverb (the wet path) is not modelled yet.
+// switches), each core's wet mix goes through its reverb (reverbTick) and
+// comes back scaled by EVOL, core 0's output goes through its master volume
+// into core 1's external input (AVOL), and core 1's output through its
+// master volume is the chip's output.
 //
 // ADPCM block (16 bytes, psx-spx "SPU ADPCM Samples"):
 //   byte 0: bits 0-3 shift, bits 4-6 filter (0-4)
@@ -64,6 +65,21 @@ namespace ben10::audio::spu2
             if (rate.exponential && !rate.decrease && level > 0x6000)
                 inc >>= 2;
             return inc;
+        }
+
+        // Reverb resampling (PCSX2 ReverbResample.cpp): the reverb runs at
+        // half rate, left on even ticks and right on odd ones. Its input goes
+        // through a 39-tap half-band low-pass first; its output (one channel
+        // per tick, the other 0) through the same filter at twice the gain.
+        constexpr int kReverbTaps = 39;
+        constexpr int16_t kReverbDownCoefs[kReverbTaps] = {
+            -1, 0, 2, 0, -10, 0, 35, 0, -103, 0, 266, 0, -616, 0, 1332, 0, -2960, 0, 10246,
+            16384,
+            10246, 0, -2960, 0, 1332, 0, -616, 0, 266, 0, -103, 0, 35, 0, -10, 0, 2, 0, -1};
+
+        int32_t mul15(int64_t a, int64_t b)
+        {
+            return static_cast<int32_t>((a * b) >> 15);
         }
 
         int32_t levelStep(const Rate &rate, int32_t level)
@@ -230,6 +246,7 @@ namespace ben10::audio::spu2
 
     void Model::reset()
     {
+        m_tick = 0;
         for (int c = 0; c < kCores; ++c)
         {
             Core &core = m_cores[c];
@@ -237,6 +254,9 @@ namespace ben10::audio::spu2
             // After sceSdInit the cores read 0xFF0 / 0xFFC (PCSX2 spu2sys.cpp,
             // "PS2 confirmed").
             core.mmix = c ? 0x0FFC : 0x0FF0;
+            // Effect areas after reset (PCSX2 spu2sys.cpp V_Core::Init).
+            core.esaWords = c ? 0xFFFF8u : 0xEFFF8u;
+            core.eeaWords = c ? 0xFFFFFu : 0xEFFFFu;
             for (Voice &voice : core.voices)
                 voice = Voice{};
         }
@@ -256,6 +276,129 @@ namespace ben10::audio::spu2
             return false;
         std::memcpy(data, m_ram.data() + address, size);
         return true;
+    }
+
+    void Model::setEffectStart(int core, uint32_t address)
+    {
+        m_cores[core & 1].esaWords = (address >> 1) & 0xFFFFFu;
+    }
+
+    void Model::setEffectEnd(int core, uint32_t address)
+    {
+        // Only the top bits are a register (EEA holds address bits 17-20).
+        m_cores[core & 1].eeaWords = (((address >> 17) & 0x0Fu) << 16) | 0xFFFFu;
+    }
+
+    int16_t Model::readWord(uint32_t word) const
+    {
+        const uint32_t at = (word & 0xFFFFFu) * 2u;
+        return static_cast<int16_t>(m_ram[at] | (m_ram[at + 1u] << 8));
+    }
+
+    void Model::writeWord(uint32_t word, int32_t value)
+    {
+        const uint32_t at = (word & 0xFFFFFu) * 2u;
+        const uint16_t v = static_cast<uint16_t>(clamp16(value));
+        m_ram[at] = static_cast<uint8_t>(v);
+        m_ram[at + 1u] = static_cast<uint8_t>(v >> 8);
+    }
+
+    // One tick of a core's reverb (PCSX2 Reverb.cpp V_Core::DoReverb; psx-spx
+    // "SPU Reverb Formula" with the PS1 names in brackets). The effect area
+    // is a ring of (end - start + 1) words; every register is an offset into
+    // it from the current position, which moves one word every two ticks.
+    void Model::reverbTick(int index, int32_t inL, int32_t inR, int32_t &outL, int32_t &outR)
+    {
+        Core &c = m_cores[index];
+        outL = outR = 0;
+        if (c.esaWords >= c.eeaWords)
+            return;
+        // Effects off and no effect volume: nothing is written and the output
+        // is multiplied by 0, so skip the work (the resampling history then
+        // misses these ticks, which only matters for the first ~40 ticks
+        // after the reverb is turned on).
+        if ((c.attr & 0x80u) == 0u && c.evolL == 0 && c.evolR == 0)
+            return;
+
+        const uint32_t pos = c.reverbPos;
+        c.reverbDown[0][pos] = c.reverbDown[0][pos | 64u] = static_cast<int16_t>(clamp16(inL));
+        c.reverbDown[1][pos] = c.reverbDown[1][pos | 64u] = static_cast<int16_t>(clamp16(inR));
+
+        const bool right = (m_tick & 1u) != 0u;
+        const ReverbRegs &r = c.reverb;
+        const uint32_t start = c.esaWords & 0x3FFFFFu;
+        const uint64_t size = static_cast<uint64_t>(c.eeaWords | 0xFFFFu) - start + 1u;
+        auto at = [&](int64_t offset) -> uint32_t {
+            int64_t x = (static_cast<int64_t>(m_tick >> 1) + offset) % static_cast<int64_t>(size);
+            if (x < 0)
+                x += static_cast<int64_t>(size);
+            return static_cast<uint32_t>((static_cast<uint64_t>(x) + start) & 0xFFFFFu);
+        };
+        auto off = [](uint32_t v) { return static_cast<int64_t>(v); };
+
+        // Same-side reflection [mLSAME/dLSAME], different-side [mLDIFF/dRDIFF],
+        // combs [mLCOMB1-4], all-pass filters [mLAPF1/2, dAPF1/2].
+        const uint32_t sameSrc = at(off(right ? r.sameRSrc : r.sameLSrc));
+        const uint32_t sameDst = at(off(right ? r.sameRDst : r.sameLDst));
+        const uint32_t samePrv = at(off(right ? r.sameRDst : r.sameLDst) - 1);
+        const uint32_t diffSrc = at(off(right ? r.diffLSrc : r.diffRSrc));
+        const uint32_t diffDst = at(off(right ? r.diffRDst : r.diffLDst));
+        const uint32_t diffPrv = at(off(right ? r.diffRDst : r.diffLDst) - 1);
+        const uint32_t comb1 = at(off(right ? r.comb1RSrc : r.comb1LSrc));
+        const uint32_t comb2 = at(off(right ? r.comb2RSrc : r.comb2LSrc));
+        const uint32_t comb3 = at(off(right ? r.comb3RSrc : r.comb3LSrc));
+        const uint32_t comb4 = at(off(right ? r.comb4RSrc : r.comb4LSrc));
+        const uint32_t apf1Src = at(off(right ? r.apf1RDst : r.apf1LDst) - off(r.apf1Size));
+        const uint32_t apf1Dst = at(off(right ? r.apf1RDst : r.apf1LDst));
+        const uint32_t apf2Src = at(off(right ? r.apf2RDst : r.apf2LDst) - off(r.apf2Size));
+        const uint32_t apf2Dst = at(off(right ? r.apf2RDst : r.apf2LDst));
+
+        // The input: this channel, low-passed at the full rate.
+        int64_t acc = 0;
+        const uint32_t first = (pos - kReverbTaps) & 63u;
+        for (int i = 0; i < kReverbTaps; ++i)
+            acc += static_cast<int64_t>(c.reverbDown[right][first + i]) * kReverbDownCoefs[i];
+        const int32_t down = clamp16(static_cast<int32_t>(acc >> 15));
+        const int32_t in = mul15(right ? r.inCoefR : r.inCoefL, down);
+
+        const int32_t samePrev = readWord(samePrv);
+        const int32_t diffPrev = readWord(diffPrv);
+        const int32_t same = mul15(r.iirVol, in + mul15(r.wallVol, readWord(sameSrc)) - samePrev) + samePrev;
+        const int32_t diff = mul15(r.iirVol, in + mul15(r.wallVol, readWord(diffSrc)) - diffPrev) + diffPrev;
+        int32_t out = mul15(r.comb1Vol, readWord(comb1)) + mul15(r.comb2Vol, readWord(comb2)) +
+                      mul15(r.comb3Vol, readWord(comb3)) + mul15(r.comb4Vol, readWord(comb4));
+        const int32_t apf1In = readWord(apf1Src);
+        const int32_t apf1 = out - mul15(r.apf1Vol, apf1In);
+        out = apf1In + mul15(r.apf1Vol, apf1);
+        const int32_t apf2In = readWord(apf2Src);
+        const int32_t apf2 = out - mul15(r.apf2Vol, apf2In);
+        out = apf2In + mul15(r.apf2Vol, apf2);
+
+        // ATTR bit 7: effects on. Off, the area is only read.
+        if (c.attr & 0x80u)
+        {
+            writeWord(sameDst, same);
+            writeWord(diffDst, diff);
+            writeWord(apf1Dst, apf1);
+            writeWord(apf2Dst, apf2);
+        }
+        out = clamp16(out);
+
+        c.reverbUp[right][pos] = c.reverbUp[right][pos | 64u] = static_cast<int16_t>(out);
+        c.reverbUp[!right][pos] = c.reverbUp[!right][pos | 64u] = 0;
+        c.reverbPos = (pos + 1u) & 63u;
+
+        // Back to the full rate: the same filter at twice the gain.
+        const uint32_t upFirst = (c.reverbPos - kReverbTaps) & 63u;
+        int64_t l = 0, rr = 0;
+        for (int i = 0; i < kReverbTaps; ++i)
+        {
+            const int32_t coef = std::clamp<int32_t>(kReverbDownCoefs[i] * 2, -0x8000, 0x7FFF);
+            l += static_cast<int64_t>(c.reverbUp[0][upFirst + i]) * coef;
+            rr += static_cast<int64_t>(c.reverbUp[1][upFirst + i]) * coef;
+        }
+        outL = clamp16(static_cast<int32_t>(l >> 15));
+        outR = clamp16(static_cast<int32_t>(rr >> 15));
     }
 
     void Model::setVoiceParam(int core, int voice, VoiceParam param, uint16_t value)
@@ -582,16 +725,17 @@ namespace ben10::audio::spu2
             mixCore(1, dry[1][0], dry[1][1], wet[1][0], wet[1][1]);
 
             // Core 0. MMIX bits (PCSX2 spu2sys.cpp REG_P_MMIX): 0x800/0x400
-            // voices to dry L/R, 0x200/0x100 voices to wet; 0x80/0x40 and
-            // 0x20/0x10 the PCM input; 0x8/0x4 and 0x2/0x1 the external
-            // input (core 1 only). The PCM input and the wet path (reverb)
-            // are not modelled yet.
+            // voices to dry L/R, 0x200/0x100 voices to wet (the reverb);
+            // 0x80/0x40 and 0x20/0x10 the PCM input (not modelled yet);
+            // 0x8/0x4 and 0x2/0x1 the external input (core 1 only).
             core0.mvolL.tick();
             core0.mvolR.tick();
             tickNoise(core0);
             const uint16_t mmix0 = core0.mmix & 0x0FF0u;
-            int32_t out0L = (mmix0 & 0x800u) ? dry[0][0] : 0;
-            int32_t out0R = (mmix0 & 0x400u) ? dry[0][1] : 0;
+            int32_t rev0L = 0, rev0R = 0;
+            reverbTick(0, (mmix0 & 0x200u) ? wet[0][0] : 0, (mmix0 & 0x100u) ? wet[0][1] : 0, rev0L, rev0R);
+            int32_t out0L = ((mmix0 & 0x800u) ? dry[0][0] : 0) + applyVolume(rev0L, core0.evolL);
+            int32_t out0R = ((mmix0 & 0x400u) ? dry[0][1] : 0) + applyVolume(rev0R, core0.evolR);
             out0L = applyVolume(clamp16(out0L), core0.mvolL.value);
             out0R = applyVolume(clamp16(out0R), core0.mvolR.value);
 
@@ -603,13 +747,19 @@ namespace ben10::audio::spu2
             core1.mvolR.tick();
             tickNoise(core1);
             const uint16_t mmix1 = core1.mmix;
-            int32_t out1L = ((mmix1 & 0x800u) ? dry[1][0] : 0) + ((mmix1 & 0x8u) ? extL : 0);
-            int32_t out1R = ((mmix1 & 0x400u) ? dry[1][1] : 0) + ((mmix1 & 0x4u) ? extR : 0);
+            int32_t rev1L = 0, rev1R = 0;
+            reverbTick(1, ((mmix1 & 0x200u) ? wet[1][0] : 0) + ((mmix1 & 0x2u) ? extL : 0),
+                       ((mmix1 & 0x100u) ? wet[1][1] : 0) + ((mmix1 & 0x1u) ? extR : 0), rev1L, rev1R);
+            int32_t out1L = ((mmix1 & 0x800u) ? dry[1][0] : 0) + ((mmix1 & 0x8u) ? extL : 0) +
+                            applyVolume(rev1L, core1.evolL);
+            int32_t out1R = ((mmix1 & 0x400u) ? dry[1][1] : 0) + ((mmix1 & 0x4u) ? extR : 0) +
+                            applyVolume(rev1R, core1.evolR);
             out1L = applyVolume(clamp16(out1L), core1.mvolL.value);
             out1R = applyVolume(clamp16(out1R), core1.mvolR.value);
 
             out[2 * f + 0] = static_cast<int16_t>(clamp16(out1L));
             out[2 * f + 1] = static_cast<int16_t>(clamp16(out1R));
+            ++m_tick;
         }
     }
 }

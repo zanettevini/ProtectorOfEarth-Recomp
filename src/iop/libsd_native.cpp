@@ -30,7 +30,7 @@
 //   15/16    sceSdProcBatch / ProcBatchEx            8-byte entries {u16 func, u16 entry, u32 value}
 //   17/19    sceSdVoiceTrans / VoiceTransStatus      IOP RAM <-> SPU2 RAM
 //   18/20    sceSdBlockTrans / BlockTransStatus      the PCM input (not modelled yet)
-//   23-25    effect attributes, effect area clear    (reverb not modelled yet)
+//   23-25    effect attributes, effect area clear    (the reverb presets, findings/24)
 //   26/27    transfer / SPU2 interrupt handlers
 // Voice parameter registers 0-7 (VOLL..VOLXR); core parameters 8 (MMIX) and
 // 9-0x12 (MVOLL..MVOLXR, with bit 7 of the low byte set) map one to one to
@@ -76,9 +76,13 @@ namespace ben10::libsd_native
 
         struct CoreRegs
         {
-            uint32_t esa = 0, eea = 0, tsa = 0, irqa = 0;
+            uint32_t tsa = 0, irqa = 0;
             uint16_t spdifMode = 0;
-            std::array<uint8_t, 16> effectAttr{}; // sceSdEffectAttr as the game wrote it
+            // sceSdEffectAttr as libsd keeps it: {int core; int mode; short
+            // depth_L, depth_R; int delay; int feedback} (20 bytes).
+            uint32_t effectMode = 0;
+            int16_t depthL = 0, depthR = 0;
+            uint32_t delay = 0, feedback = 0;
         };
 
         struct State
@@ -157,8 +161,8 @@ namespace ben10::libsd_native
             CoreRegs &core = state().cores[coreOf(entry)];
             switch (reg)
             {
-            case 0x1Cu: core.esa = value; break;  // effect area start (reverb: not modelled)
-            case 0x1Du: core.eea = value; break;  // effect area end
+            case 0x1Cu: spu2Device()->setEffectStart(coreOf(entry), value); break; // effect area start
+            case 0x1Du: spu2Device()->setEffectEnd(coreOf(entry), value); break;   // effect area end
             case 0x1Eu: core.tsa = value; break;  // transfer start address (manual I/O)
             case 0x1Fu: core.irqa = value; break; // interrupt address (not modelled)
             case 0x20u:
@@ -177,8 +181,8 @@ namespace ben10::libsd_native
             const CoreRegs &core = state().cores[coreOf(entry)];
             switch (reg)
             {
-            case 0x1Cu: return core.esa;
-            case 0x1Du: return core.eea;
+            case 0x1Cu: return spu2Device()->effectStart(coreOf(entry));
+            case 0x1Du: return spu2Device()->effectEnd(coreOf(entry));
             case 0x1Eu: return core.tsa;
             case 0x1Fu: return core.irqa;
             case 0x20u:
@@ -226,6 +230,167 @@ namespace ben10::libsd_native
             case 0xAu: return state().cores[core].spdifMode;
             default: return 0u;
             }
+        }
+
+        // ------------------------------------------------- reverb presets
+        //
+        // The ten effect modes (SD_EFFECT_MODE_OFF .. PIPE). The game's
+        // LIBSD.IRX keeps them in its data as 17 words per mode: a register
+        // mask (0 = all, the value of every entry) and 16 words = 32 halfwords
+        // of register values; the 16 words are identical to PS2SDK's
+        // iop/sound/libsd/src/effect.c EffectParams (checked word by word).
+        // Halfword order (psx-spx PS1 names): dAPF1, dAPF2, vIIR, vCOMB1-4,
+        // vWALL, vAPF1, vAPF2, mLSAME, mRSAME, mLCOMB1, mRCOMB1, mLCOMB2,
+        // mRCOMB2, dLSAME, dRSAME, mLDIFF, mRDIFF, mLCOMB3, mRCOMB3, mLCOMB4,
+        // mRCOMB4, dLDIFF, dRDIFF, mLAPF1, mRAPF1, mLAPF2, mRAPF2, vLIN, vRIN.
+        constexpr uint32_t kEffectPresets[10][16] = {
+            {0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00010001, 0x00000000, 0x00000000,
+             0x00000000, 0x00010001, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000},
+            {0x005B007D, 0x54B86D80, 0x0000BED0, 0xBA800000, 0x53005800, 0x033304D6, 0x022703F0, 0x01EF0374,
+             0x01B70336, 0x01B60335, 0x01B50334, 0x01B50334, 0x01B50334, 0x013601B4, 0x005C00B8, 0x80008000},
+            {0x00250033, 0x4FA870F0, 0x4410BCE0, 0x9C00C0F0, 0x4EC05280, 0x031B03E4, 0x02AF03A4, 0x02660372,
+             0x025D031C, 0x018E025C, 0x0135022F, 0x00B701D2, 0x00B5018F, 0x008000B4, 0x0026004C, 0x80008000},
+            {0x007F00B1, 0x4FA870F0, 0x4510BCE0, 0xB4C0BEF0, 0x4EC05280, 0x076B0904, 0x065F0824, 0x061607A2,
+             0x05ED076C, 0x042E05EC, 0x0305050F, 0x02B70462, 0x0265042F, 0x01B20264, 0x00800100, 0x80008000},
+            {0x00A900E3, 0x4FA86F60, 0x4510BCE0, 0xA680BEF0, 0x52C05680, 0x0B580DFB, 0x0A3C0D09, 0x09730BD9,
+             0x08DA0B59, 0x05E908D9, 0x04B007EC, 0x03D206EF, 0x031D05EA, 0x0238031C, 0x00AA0154, 0x80008000},
+            {0x013901A5, 0x50006000, 0xB8004C00, 0xC000BC00, 0x5C006000, 0x11BB15BA, 0x10BD14C2, 0x0DC111BC,
+             0x0DC311C0, 0x09C10DC0, 0x07C10BC4, 0x06CD0A00, 0x05C109C2, 0x041A05C0, 0x013A0274, 0x80008000},
+            {0x0231033D, 0x50007E00, 0xB000B400, 0xB0004C00, 0x54006000, 0x1A311ED6, 0x183B1D14, 0x16B21BC2,
+             0x15EF1A32, 0x105515EE, 0x0F2D1334, 0x0C5D11F6, 0x0AE11056, 0x07A20AE0, 0x02320464, 0x80008000},
+            {0x00030003, 0x7FFF7FFF, 0x00000000, 0x81000000, 0x00000000, 0x0FFD1FFD, 0x00091009, 0x00000000,
+             0x00091009, 0x1FFF1FFF, 0x1FFE1FFE, 0x1FFE1FFE, 0x1FFE1FFE, 0x10041008, 0x00040008, 0x80008000},
+            {0x00030003, 0x7FFF7FFF, 0x00000000, 0x00000000, 0x00000000, 0x0FFD1FFD, 0x00091009, 0x00000000,
+             0x00091009, 0x1FFF1FFF, 0x1FFE1FFE, 0x1FFE1FFE, 0x1FFE1FFE, 0x10041008, 0x00040008, 0x80008000},
+            {0x00130017, 0x4FA870F0, 0x4510BCE0, 0x8500BEF0, 0x54C05F80, 0x02AF0371, 0x01DF02E5, 0x01D702B0,
+             0x026A0358, 0x011E01D6, 0x00B1012D, 0x0059011F, 0x00E301A0, 0x00400058, 0x00140028, 0x80008000},
+        };
+        // Each mode's work area in units of 8 bytes (LIBSD.IRX's table just
+        // before the presets; PS2SDK's EffectSizes << 1).
+        constexpr uint32_t kEffectAreaUnits[10] = {0x2, 0x4D8, 0x3E8, 0x908, 0xDFC, 0x15BC, 0x1ED8, 0x3008, 0x3008, 0x780};
+
+        // The work area of a mode: it ends at the core's EEA (LIBSD.IRX
+        // .text+0x97C and +0xD08: start = EEA - (units * 8 - 1)).
+        uint32_t effectAreaStart(int core, uint32_t mode)
+        {
+            return spu2Device()->effectEnd(core) - (kEffectAreaUnits[mode] * 8u - 1u);
+        }
+
+        int32_t clearEffectWorkArea(int core, uint32_t mode)
+        {
+            if (mode > 9u)
+                return -100;
+            if (mode == 0u)
+                return 0; // "off" has no area to clear
+            const uint32_t start = effectAreaStart(core, mode);
+            const std::vector<uint8_t> zeros(kEffectAreaUnits[mode] * 8u, 0);
+            (void)spu2Device()->writeRam(start, zeros.data(), zeros.size());
+            return 0;
+        }
+
+        // sceSdSetEffectAttr as LIBSD.IRX .text+0xC2C does it: pick the
+        // preset, adjust echo/delay by the attributes, set EVOL from the
+        // depths, write the registers and the area start, optionally clear
+        // the area (mode bit 0x100), with effects off while it changes.
+        int32_t setEffectAttr(NativeImportCall &call, int core, uint32_t attrAddress)
+        {
+            uint8_t raw[20] = {};
+            (void)call.readMemory(attrAddress & kIopRamMask, raw, sizeof(raw));
+            auto word = [&](int at) { return raw[at] | (raw[at + 1] << 8) | (raw[at + 2] << 16) | (static_cast<uint32_t>(raw[at + 3]) << 24); };
+            auto half = [&](int at) { return static_cast<int16_t>(raw[at] | (raw[at + 1] << 8)); };
+            const uint32_t modeField = word(4);
+            const bool clear = (modeField & 0x100u) != 0u;
+            const uint32_t mode = modeField & 0xFFu;
+            if (mode > 9u)
+                return -100;
+
+            CoreRegs &regs = state().cores[core];
+            const uint32_t lastMode = regs.effectMode;
+            regs.effectMode = mode;
+            regs.depthL = half(8);
+            regs.depthR = half(10);
+            regs.delay = mode == 7u || mode == 8u ? word(12) : 0u;
+            regs.feedback = mode == 7u || mode == 8u ? word(16) : 0u;
+
+            uint16_t d[32];
+            for (int i = 0; i < 16; ++i)
+            {
+                d[2 * i] = static_cast<uint16_t>(kEffectPresets[mode][i]);
+                d[2 * i + 1] = static_cast<uint16_t>(kEffectPresets[mode][i] >> 16);
+            }
+            if (mode == 7u || mode == 8u)
+            {
+                // Echo and delay: the attribute's delay moves the reflection
+                // addresses, its feedback becomes vWALL (both modes, as
+                // LIBSD.IRX .text+0xF30 and PS2SDK do).
+                const uint16_t delay = static_cast<uint16_t>((word(12) + 1u) << 5);
+                d[10] = static_cast<uint16_t>((delay << 1) - d[0]);
+                d[11] = static_cast<uint16_t>(delay - d[1]);
+                d[16] = static_cast<uint16_t>(d[17] + delay);
+                d[12] = static_cast<uint16_t>(d[13] + delay);
+                d[27] = static_cast<uint16_t>(d[29] + delay);
+                d[26] = static_cast<uint16_t>(d[28] + delay);
+                const uint32_t fb = word(16);
+                d[7] = static_cast<uint16_t>(((fb << 7) + fb) << 1);
+            }
+
+            // (One spu2Device() lock per statement: the lock is not recursive.)
+            const uint16_t attr = spu2Device()->coreAttr(core);
+            const bool wasOn = (attr & 0x80u) != 0u;
+            if (wasOn)
+                spu2Device()->setCoreAttr(core, static_cast<uint16_t>(attr & ~0x80u));
+            if (wasOn && clear)
+                (void)clearEffectWorkArea(core, lastMode);
+
+            {
+                auto device = spu2Device();
+                device->setCoreParam(core, sp::CoreParam::EvolL, static_cast<uint16_t>(regs.depthL));
+                device->setCoreParam(core, sp::CoreParam::EvolR, static_cast<uint16_t>(regs.depthR));
+                // Address registers: preset value v is v * 4 words (libsd
+                // writes v >> 14 and v << 2 to the register pair).
+                auto words = [&](int i) { return static_cast<uint32_t>(d[i]) << 2; };
+                sp::ReverbRegs r;
+                r.apf1Size = words(0);
+                r.apf2Size = words(1);
+                r.iirVol = static_cast<int16_t>(d[2]);
+                r.comb1Vol = static_cast<int16_t>(d[3]);
+                r.comb2Vol = static_cast<int16_t>(d[4]);
+                r.comb3Vol = static_cast<int16_t>(d[5]);
+                r.comb4Vol = static_cast<int16_t>(d[6]);
+                r.wallVol = static_cast<int16_t>(d[7]);
+                r.apf1Vol = static_cast<int16_t>(d[8]);
+                r.apf2Vol = static_cast<int16_t>(d[9]);
+                r.sameLDst = words(10);
+                r.sameRDst = words(11);
+                r.comb1LSrc = words(12);
+                r.comb1RSrc = words(13);
+                r.comb2LSrc = words(14);
+                r.comb2RSrc = words(15);
+                r.sameLSrc = words(16);
+                r.sameRSrc = words(17);
+                r.diffLDst = words(18);
+                r.diffRDst = words(19);
+                r.comb3LSrc = words(20);
+                r.comb3RSrc = words(21);
+                r.comb4LSrc = words(22);
+                r.comb4RSrc = words(23);
+                r.diffLSrc = words(24);
+                r.diffRSrc = words(25);
+                r.apf1LDst = words(26);
+                r.apf1RDst = words(27);
+                r.apf2LDst = words(28);
+                r.apf2RDst = words(29);
+                r.inCoefL = static_cast<int16_t>(d[30]);
+                r.inCoefR = static_cast<int16_t>(d[31]);
+                device->setReverb(core, r);
+            }
+            const uint32_t areaStart = effectAreaStart(core, mode);
+            spu2Device()->setEffectStart(core, areaStart);
+            if (clear)
+                (void)clearEffectWorkArea(core, mode);
+            if (wasOn)
+                spu2Device()->setCoreAttr(core, attr);
+            return 0;
         }
 
         // ------------------------------------------------- batches
@@ -414,21 +579,32 @@ namespace ben10::libsd_native
                 result = state().irqCallback;
                 state().irqCallback = a0;
                 break;
-            case 23u: // sceSdSetEffectAttr(core, attr*): kept for the reverb to come
+            case 23u: // sceSdSetEffectAttr(core, attr*)
             {
-                auto &attr = state().cores[a0 & 1u].effectAttr;
-                (void)call.readMemory(a1 & kIopRamMask, attr.data(), attr.size());
-                trace(ordinal, "sceSdSetEffectAttr", a0, a1, 0, 0);
+                result = static_cast<uint32_t>(setEffectAttr(call, static_cast<int>(a0 & 1u), a1));
+                const CoreRegs &r = state().cores[a0 & 1u];
+                if (g_trace)
+                    std::fprintf(stderr, "[libsd] sceSdSetEffectAttr(core %u): mode %u depth %d/%d delay %u feedback %u -> %d\n",
+                                 a0 & 1u, r.effectMode, r.depthL, r.depthR, r.delay, r.feedback,
+                                 static_cast<int32_t>(result));
                 break;
             }
             case 24u: // sceSdGetEffectAttr(core, attr*)
             {
-                const auto &attr = state().cores[a0 & 1u].effectAttr;
-                (void)call.writeMemory(a1 & kIopRamMask, attr.data(), attr.size());
+                const CoreRegs &r = state().cores[a0 & 1u];
+                uint8_t raw[20] = {};
+                auto put32 = [&](int at, uint32_t v) { for (int i = 0; i < 4; ++i) raw[at + i] = static_cast<uint8_t>(v >> (8 * i)); };
+                put32(0, a0 & 1u);
+                put32(4, r.effectMode);
+                put32(8, static_cast<uint16_t>(r.depthL) | (static_cast<uint32_t>(static_cast<uint16_t>(r.depthR)) << 16));
+                put32(12, r.delay);
+                put32(16, r.feedback);
+                (void)call.writeMemory(a1 & kIopRamMask, raw, sizeof(raw));
                 break;
             }
-            case 25u: // sceSdClearEffectWorkArea(core, channel, mode): no effect area yet
-                trace(ordinal, "sceSdClearEffectWorkArea", a0, a1, a2, 0);
+            case 25u: // sceSdClearEffectWorkArea(core, channel, mode)
+                result = static_cast<uint32_t>(clearEffectWorkArea(static_cast<int>(a0 & 1u), a2 & 0xFFu));
+                trace(ordinal, "sceSdClearEffectWorkArea", a0, a1, a2, result);
                 break;
             case 26u: // sceSdSetTransIntrHandler(channel, func, arg) -> previous
                 result = state().transHandler[a0 & 1u];

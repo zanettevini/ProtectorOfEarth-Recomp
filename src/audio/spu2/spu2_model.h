@@ -21,8 +21,9 @@
 // Behaviour follows the documented hardware (psx-spx "Sound Processing
 // Unit", which the SPU2's cores extend) and PCSX2's SPU2 (pcsx2/SPU2:
 // Mixer.cpp, ADSR.cpp, spu2sys.cpp), used as references, not copied
-// (CREDITS.md). Not modelled yet: reverb (the effect area), the cores'
-// PCM input (sceSdBlockTrans), the SPU2 interrupt (IRQA), the capture
+// (CREDITS.md). The reverb follows PCSX2's Reverb.cpp/ReverbResample.cpp
+// and psx-spx "SPU Reverb Formula" (findings/24). Not modelled yet: the
+// cores' PCM input (sceSdBlockTrans), the SPU2 interrupt (IRQA), the capture
 // buffers at the start of RAM. findings/23 lists the differences.
 //
 // Threads: the model has no lock of its own. The owner (src/audio/
@@ -145,6 +146,22 @@ namespace ben10::audio::spu2
         int32_t out = 0; // this tick's output after the envelope (PMON, VOLX)
     };
 
+    // A core's reverb registers. Addresses and sizes are in 16-bit words of
+    // sound RAM, relative to the effect area (libsd writes preset value v
+    // as v * 4 words, i.e. v * 8 bytes). Names follow PCSX2's V_Reverb; the
+    // PS1 names (psx-spx) are in spu2_model.cpp.
+    struct ReverbRegs
+    {
+        uint32_t apf1Size = 0, apf2Size = 0;
+        int16_t iirVol = 0, comb1Vol = 0, comb2Vol = 0, comb3Vol = 0, comb4Vol = 0;
+        int16_t wallVol = 0, apf1Vol = 0, apf2Vol = 0;
+        uint32_t sameLDst = 0, sameRDst = 0, comb1LSrc = 0, comb1RSrc = 0, comb2LSrc = 0, comb2RSrc = 0;
+        uint32_t sameLSrc = 0, sameRSrc = 0, diffLDst = 0, diffRDst = 0, comb3LSrc = 0, comb3RSrc = 0;
+        uint32_t comb4LSrc = 0, comb4RSrc = 0, diffLSrc = 0, diffRSrc = 0;
+        uint32_t apf1LDst = 0, apf1RDst = 0, apf2LDst = 0, apf2RDst = 0;
+        int16_t inCoefL = 0, inCoefR = 0;
+    };
+
     struct Core
     {
         std::array<Voice, kVoicesPerCore> voices{};
@@ -156,6 +173,15 @@ namespace ben10::audio::spu2
         int32_t evolL = 0, evolR = 0;
         int32_t avolL = 0x7FFF, avolR = 0x7FFF;
         int32_t bvolL = 0x7FFF, bvolR = 0x7FFF;
+        // Reverb: the effect area (word addresses; the end register only
+        // holds bits 16-19, the low 16 bits read as 0xFFFF), the registers,
+        // and the half-rate resampling buffers (64 entries, mirrored at +64).
+        uint32_t esaWords = 0;
+        uint32_t eeaWords = 0;
+        ReverbRegs reverb{};
+        std::array<std::array<int16_t, 128>, 2> reverbDown{};
+        std::array<std::array<int16_t, 128>, 2> reverbUp{};
+        uint32_t reverbPos = 0;
         uint32_t noiseCount = 0;
         uint16_t noiseOut = 0;
     };
@@ -181,6 +207,17 @@ namespace ben10::audio::spu2
         void setCoreParam(int core, CoreParam param, uint16_t value);
         uint16_t coreParam(int core, CoreParam param) const;
         void setCoreAttr(int core, uint16_t value) { m_cores[core & 1].attr = value; }
+
+        // Reverb. ATTR bit 7 enables writing the effect area; the effect
+        // output (EVOL) is mixed in either way, as the hardware does.
+        void setReverb(int core, const ReverbRegs &regs) { m_cores[core & 1].reverb = regs; }
+        const ReverbRegs &reverb(int core) const { return m_cores[core & 1].reverb; }
+        // Byte addresses, as libsd passes them (ESA: start; EEA: the end,
+        // of which only bits 17-20 count).
+        void setEffectStart(int core, uint32_t address);
+        void setEffectEnd(int core, uint32_t address);
+        uint32_t effectStart(int core) const { return m_cores[core & 1].esaWords << 1; }
+        uint32_t effectEnd(int core) const { return (m_cores[core & 1].eeaWords << 1) | 1u; }
         uint16_t coreAttr(int core) const { return m_cores[core & 1].attr; }
 
         // Produces frames of interleaved stereo 16-bit samples (L, R).
@@ -195,9 +232,13 @@ namespace ben10::audio::spu2
         void advance(Core &core, int index);
         void tickNoise(Core &core);
         void mixCore(int index, int32_t &dryL, int32_t &dryR, int32_t &wetL, int32_t &wetR);
+        void reverbTick(int index, int32_t inL, int32_t inR, int32_t &outL, int32_t &outR);
+        int16_t readWord(uint32_t word) const;
+        void writeWord(uint32_t word, int32_t value);
 
         std::array<uint8_t, kRamSize> m_ram{};
         std::array<Core, kCores> m_cores{};
+        uint64_t m_tick = 0; // output samples since reset (the reverb alternates L/R on it)
     };
 
     // The 4-point interpolation weights, 256 phases x 4 taps (gaussian), as

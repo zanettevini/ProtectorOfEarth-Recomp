@@ -39,8 +39,8 @@ References: psx-spx "Sound Processing Unit" (the SPU2's cores extend the
 PS1 SPU) and PCSX2's `pcsx2/SPU2` (Mixer.cpp, ADSR.cpp, spu2sys.cpp),
 read, not copied (CREDITS.md).
 
-Not modelled yet: reverb (the wet mix is computed and dropped), the cores'
-PCM input (`sceSdBlockTrans`), the SPU2 interrupt (IRQA), the capture
+Not modelled at first: reverb (added later, [24](24-spu2-reverb.md)), the
+cores' PCM input (`sceSdBlockTrans`), the SPU2 interrupt (IRQA), the capture
 buffers the hardware writes at the start of RAM, DMA timing (transfers are
 instant).
 
@@ -168,6 +168,9 @@ now". Between New Game and the level the output is still silent
 
 - A side-by-side comparison with the game on a PS2 or PCSX2 (same scene).
 - The silence between New Game and the level (s.6).
-- Reverb (the game sets effect attributes on both cores), the PCM input,
-  the SPU2 interrupt.
+- The PCM input, the SPU2 interrupt (reverb: [24](24-spu2-reverb.md)).
+- The silent stretch between New Game and the level (s.6): in the Linux run
+  it is the loading screen with a gameplay tip, waiting for a button; the
+  maintainer says a cutscene plays there; whether it has sound in the port
+  is to be checked.
 - ALASD itself as a native service (D18 step 3), compared with this step.

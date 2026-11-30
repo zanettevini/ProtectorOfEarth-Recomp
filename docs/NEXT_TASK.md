@@ -9,11 +9,11 @@
    (dumped with `BEN10_AUDIO_DUMP=<file.wav>`). First listening on Windows:
    left only, short effects missing or cut; both fixed on Linux (patch 0077,
    the SPU2 on the IOP's clock; findings/23 s.7); the maintainer reports
-   the sound good on Windows.
-   Then: reverb (the game sets effect attributes on both cores), the
-   silence between New Game and the level (findings/23 s.6), and step 3:
-   ALASD as a native service (findings/22 s.8), compared with step 2's
-   libsd calls (`BEN10_TRACE_LIBSD=1`).
+   the sound good on Windows. Reverb added (findings/24). **Now:** the
+   maintainer listens where the game uses reverb (and the cutscene after
+   New Game); then D18 step 3 (ALASD native), agreed for after the reverb.
+   Step 3: ALASD as a native service (findings/22 s.8), compared with
+   step 2's libsd calls (`BEN10_TRACE_LIBSD=1`).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).
 
