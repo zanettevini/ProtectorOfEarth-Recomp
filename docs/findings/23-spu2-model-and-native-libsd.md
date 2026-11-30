@@ -159,14 +159,14 @@ freed early). With the chip on the IOP's clock (s.3), the same menu sounds
 now read 0x7FFF while they play and are keyed off only after their
 envelope ends (93 and 135 envelope reads later in the run).
 
-Checked on Linux only (no audio device there: the dump); not heard on
-Windows yet. Between New Game and the level the output is still silent
+Checked on Linux first (no audio device there: the dump), then by the
+maintainer on Windows (clang-cl build, 2026-11-29): "the sound is good
+now". Between New Game and the level the output is still silent
 (IOP time 120-230 s of that run).
 
 ## 8. Open
 
-- Listening on Windows again after s.7; compare with the game on a PS2
-  or PCSX2 (same scene).
+- A side-by-side comparison with the game on a PS2 or PCSX2 (same scene).
 - The silence between New Game and the level (s.6).
 - Reverb (the game sets effect attributes on both cores), the PCM input,
   the SPU2 interrupt.
