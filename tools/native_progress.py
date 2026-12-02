@@ -92,7 +92,7 @@ PIECES = [
     ("Sound",
      "each audio frame straight to the PC's output",
      [("SPU2 sound RAM (src/audio/spu2_memory.cpp)", "native"),
-      ("mixing, reverb and output: the port's SPU2 model, src/audio/spu2 (findings/23-24; PCM input still missing)", "native")]),
+      ("mixing, reverb, PCM input and output: the port's SPU2 model, src/audio/spu2 (findings/23-25)", "native")]),
     ("Controllers",
      "SDL3: keyboard, mouse and any controller",
      [("controller reads", "emulated")]),

@@ -714,6 +714,43 @@ namespace ben10::audio::spu2
         wetR = clamp16(wetR);
     }
 
+    size_t Model::pushInput(int index, const int16_t *left, const int16_t *right, size_t frames)
+    {
+        Core &core = m_cores[index & 1];
+        size_t accepted = 0;
+        while (accepted < frames && core.inputCount < kInputCapacity)
+        {
+            const uint32_t at = (core.inputRead + core.inputCount) % kInputCapacity;
+            core.input[2 * at + 0] = left[accepted];
+            core.input[2 * at + 1] = right[accepted];
+            ++core.inputCount;
+            ++accepted;
+        }
+        return accepted;
+    }
+
+    void Model::clearInput(int index)
+    {
+        Core &core = m_cores[index & 1];
+        core.inputRead = 0;
+        core.inputCount = 0;
+    }
+
+    void Model::popInput(Core &core, int32_t &left, int32_t &right)
+    {
+        // An empty queue plays silence (a transfer that has not started, or
+        // that ran dry).
+        if (core.inputCount == 0u)
+        {
+            left = right = 0;
+            return;
+        }
+        left = core.input[2 * core.inputRead + 0];
+        right = core.input[2 * core.inputRead + 1];
+        core.inputRead = (core.inputRead + 1u) % kInputCapacity;
+        --core.inputCount;
+    }
+
     void Model::mix(int16_t *out, size_t frames)
     {
         Core &core0 = m_cores[0];
@@ -724,18 +761,30 @@ namespace ben10::audio::spu2
             mixCore(0, dry[0][0], dry[0][1], wet[0][0], wet[0][1]);
             mixCore(1, dry[1][0], dry[1][1], wet[1][0], wet[1][1]);
 
+            // The PCM input of each core, through its BVOL.
+            int32_t in[2][2];
+            popInput(core0, in[0][0], in[0][1]);
+            popInput(core1, in[1][0], in[1][1]);
+            in[0][0] = applyVolume(in[0][0], core0.bvolL);
+            in[0][1] = applyVolume(in[0][1], core0.bvolR);
+            in[1][0] = applyVolume(in[1][0], core1.bvolL);
+            in[1][1] = applyVolume(in[1][1], core1.bvolR);
+
             // Core 0. MMIX bits (PCSX2 spu2sys.cpp REG_P_MMIX): 0x800/0x400
             // voices to dry L/R, 0x200/0x100 voices to wet (the reverb);
-            // 0x80/0x40 and 0x20/0x10 the PCM input (not modelled yet);
+            // 0x80/0x40 the PCM input to dry L/R, 0x20/0x10 to wet L/R;
             // 0x8/0x4 and 0x2/0x1 the external input (core 1 only).
             core0.mvolL.tick();
             core0.mvolR.tick();
             tickNoise(core0);
             const uint16_t mmix0 = core0.mmix & 0x0FF0u;
             int32_t rev0L = 0, rev0R = 0;
-            reverbTick(0, (mmix0 & 0x200u) ? wet[0][0] : 0, (mmix0 & 0x100u) ? wet[0][1] : 0, rev0L, rev0R);
-            int32_t out0L = ((mmix0 & 0x800u) ? dry[0][0] : 0) + applyVolume(rev0L, core0.evolL);
-            int32_t out0R = ((mmix0 & 0x400u) ? dry[0][1] : 0) + applyVolume(rev0R, core0.evolR);
+            reverbTick(0, ((mmix0 & 0x200u) ? wet[0][0] : 0) + ((mmix0 & 0x20u) ? in[0][0] : 0),
+                       ((mmix0 & 0x100u) ? wet[0][1] : 0) + ((mmix0 & 0x10u) ? in[0][1] : 0), rev0L, rev0R);
+            int32_t out0L = ((mmix0 & 0x800u) ? dry[0][0] : 0) + ((mmix0 & 0x80u) ? in[0][0] : 0) +
+                            applyVolume(rev0L, core0.evolL);
+            int32_t out0R = ((mmix0 & 0x400u) ? dry[0][1] : 0) + ((mmix0 & 0x40u) ? in[0][1] : 0) +
+                            applyVolume(rev0R, core0.evolR);
             out0L = applyVolume(clamp16(out0L), core0.mvolL.value);
             out0R = applyVolume(clamp16(out0R), core0.mvolR.value);
 
@@ -748,12 +797,13 @@ namespace ben10::audio::spu2
             tickNoise(core1);
             const uint16_t mmix1 = core1.mmix;
             int32_t rev1L = 0, rev1R = 0;
-            reverbTick(1, ((mmix1 & 0x200u) ? wet[1][0] : 0) + ((mmix1 & 0x2u) ? extL : 0),
-                       ((mmix1 & 0x100u) ? wet[1][1] : 0) + ((mmix1 & 0x1u) ? extR : 0), rev1L, rev1R);
-            int32_t out1L = ((mmix1 & 0x800u) ? dry[1][0] : 0) + ((mmix1 & 0x8u) ? extL : 0) +
-                            applyVolume(rev1L, core1.evolL);
-            int32_t out1R = ((mmix1 & 0x400u) ? dry[1][1] : 0) + ((mmix1 & 0x4u) ? extR : 0) +
-                            applyVolume(rev1R, core1.evolR);
+            reverbTick(1, ((mmix1 & 0x200u) ? wet[1][0] : 0) + ((mmix1 & 0x20u) ? in[1][0] : 0) + ((mmix1 & 0x2u) ? extL : 0),
+                       ((mmix1 & 0x100u) ? wet[1][1] : 0) + ((mmix1 & 0x10u) ? in[1][1] : 0) + ((mmix1 & 0x1u) ? extR : 0),
+                       rev1L, rev1R);
+            int32_t out1L = ((mmix1 & 0x800u) ? dry[1][0] : 0) + ((mmix1 & 0x80u) ? in[1][0] : 0) +
+                            ((mmix1 & 0x8u) ? extL : 0) + applyVolume(rev1L, core1.evolL);
+            int32_t out1R = ((mmix1 & 0x400u) ? dry[1][1] : 0) + ((mmix1 & 0x40u) ? in[1][1] : 0) +
+                            ((mmix1 & 0x4u) ? extR : 0) + applyVolume(rev1R, core1.evolR);
             out1L = applyVolume(clamp16(out1L), core1.mvolL.value);
             out1R = applyVolume(clamp16(out1R), core1.mvolR.value);
 

@@ -22,9 +22,11 @@
 // Unit", which the SPU2's cores extend) and PCSX2's SPU2 (pcsx2/SPU2:
 // Mixer.cpp, ADSR.cpp, spu2sys.cpp), used as references, not copied
 // (CREDITS.md). The reverb follows PCSX2's Reverb.cpp/ReverbResample.cpp
-// and psx-spx "SPU Reverb Formula" (findings/24). Not modelled yet: the
-// cores' PCM input (sceSdBlockTrans), the SPU2 interrupt (IRQA), the capture
-// buffers at the start of RAM. findings/23 lists the differences.
+// and psx-spx "SPU Reverb Formula" (findings/24). The cores' PCM input
+// (sceSdBlockTrans, findings/25) is a queue of stereo frames the owner
+// fills; the hardware keeps it in sound RAM (0x2000-0x27FF), which nothing
+// in the game reads back. Not modelled yet: the SPU2 interrupt (IRQA), the
+// capture buffers at the start of RAM. findings/23 lists the differences.
 //
 // Threads: the model has no lock of its own. The owner (src/audio/
 // spu2_device.cpp) holds one lock around every call.
@@ -38,6 +40,7 @@ namespace ben10::audio::spu2
 {
     constexpr uint32_t kRamSize = 2u * 1024u * 1024u; // 2 MB of sound RAM
     constexpr uint32_t kSampleRate = 48000u;          // one tick per output sample
+    constexpr uint32_t kInputCapacity = 4096u;        // PCM input frames a core can hold
     constexpr int kCores = 2;
     constexpr int kVoicesPerCore = 24;
     constexpr uint32_t kVoiceMask = 0x00FFFFFFu;      // one bit per voice in the switches
@@ -184,6 +187,10 @@ namespace ben10::audio::spu2
         uint32_t reverbPos = 0;
         uint32_t noiseCount = 0;
         uint16_t noiseOut = 0;
+        // PCM input (sceSdBlockTrans): a ring of stereo frames (L, R), one
+        // played per tick through BVOL and the MMIX input gates.
+        std::array<int16_t, 2 * kInputCapacity> input{};
+        uint32_t inputRead = 0, inputCount = 0;
     };
 
     class Model
@@ -220,6 +227,11 @@ namespace ben10::audio::spu2
         uint32_t effectEnd(int core) const { return (m_cores[core & 1].eeaWords << 1) | 1u; }
         uint16_t coreAttr(int core) const { return m_cores[core & 1].attr; }
 
+        // PCM input. Returns the frames accepted (the rest did not fit).
+        size_t pushInput(int core, const int16_t *left, const int16_t *right, size_t frames);
+        size_t inputQueued(int core) const { return m_cores[core & 1].inputCount; }
+        void clearInput(int core);
+
         // Produces frames of interleaved stereo 16-bit samples (L, R).
         void mix(int16_t *out, size_t frames);
 
@@ -231,6 +243,7 @@ namespace ben10::audio::spu2
         bool nextSample(Core &core, int index, int16_t &sample);
         void advance(Core &core, int index);
         void tickNoise(Core &core);
+        void popInput(Core &core, int32_t &left, int32_t &right);
         void mixCore(int index, int32_t &dryL, int32_t &dryR, int32_t &wetL, int32_t &wetR);
         void reverbTick(int index, int32_t inL, int32_t inR, int32_t &outL, int32_t &outR);
         int16_t readWord(uint32_t word) const;

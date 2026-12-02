@@ -97,20 +97,28 @@ game) and the [README](../README.md#-going-native) board.
   and short effects missing or cut, fixed on Linux (patch 0077 for the IOP
   interpreter's LWL/LWR, the SPU2 run on the IOP's clock; findings/23 s.7).
 - SPU2 reverb (findings/24): libsd's ten presets and effect areas as the
-  game's LIBSD.IRX sets them, the reverb in the model; 3 tests. Not yet
-  heard where the game uses it.
+  game's LIBSD.IRX sets them, the reverb in the model; 3 tests. The
+  maintainer reports it working on Windows (2026-12-02).
+- Bink movies (findings/25, KNOWN_ISSUES B21): they were skipped. Six
+  causes in the IOP and SIF layer fixed (patches 0078-0083: IOP heap,
+  `sceSifLoadModuleBuffer` from IOP RAM, `start(argc, argv)`, EE-to-IOP
+  SIF commands, `_wmemset` sizes, timed native callbacks), `isceSifSendCmd`
+  bound, and the cores' PCM input added to libsd and the SPU2 model
+  (2 tests). On Linux the logos now play to their end, at 3-4 fps (black
+  and silent there: every frame is dropped); full speed untested.
 
 ## Tests run
 
 | What | Where | Result |
 |---|---|---|
 | `ctest` (109 cases: 102 instruction + 2 memory layout active, 5 disabled on purpose, findings/14 s.8) | Linux, GCC 13 | **104/104 pass** |
-| PS2Recomp's own `ps2x_tests` with patches 0001-0075 (built separately, Release) | Linux, GCC 13 | **454/454 pass** (run from `ps2xTest/` or the submodule root) |
+| PS2Recomp's own `ps2x_tests` with patches 0001-0083 (built separately) | Linux, GCC 13 | **454/454 pass** (run from `ps2xTest/` or the submodule root; patch 0078 moves one test's heap bound, findings/25) |
+| `ben10_audio_tests` (the SPU2 model: ADPCM, envelope, voices, mix, reverb, PCM input) | Linux, GCC 13 | **17/17 pass** (findings/23-25) |
 | The same, before patches 0002-0005 | Linux | 24 passed, 8 failed (findings/14 s.5) |
 | Full `ben10_poe` build, after each binding batch | Linux, GCC 13, `-O0` | compiles and links |
 | Boot runs under Xvfb, sampled with gdb | Linux | moves past each bound blocker (findings/15) |
 | `tools/ghidra_analyze.sh` | Linux | reproduces the same function list (20,234 identical entries) |
-| Patches applied by CMake | Linux | 0001-0075 apply in order on a clean checkout of the pinned commit and give exactly the patched tree (`git apply` on a worktree); CMake resets the submodule and reapplies them all when the patch set changes (stamp file) |
+| Patches applied by CMake | Linux | 0001-0083 apply in order on a clean checkout of the pinned commit and give exactly the patched tree (`git apply` on a worktree); CMake resets the submodule and reapplies them all when the patch set changes (stamp file) |
 | VU1 replay (`ben10_vu1_replay --sum`), 40 workloads from the first level | Linux | identical checksums before and after patch 0013 (findings/20 s.3) |
 | VU replay after patches 0045-0046 (flag ring, flag results left out in blocks), 40 VU1 and 60 VU0 workloads | Linux | identical checksums interpreted, translated and translated without blocks; every flag read (cycle and value) the same interpreted and translated (findings/20 s.28) |
 | GS replay (`ben10_gs_replay`), 15 s of the first level (695,840 backend calls) and random recordings (`ben10_gs_synth`) | Linux | 2, 3, 4, 6, 10 and 16 row bands give the same GS memory as PS2Recomp's GSCpuBackend on the level and on the random recordings, in repeated runs; before the fixes of findings/20 s.21, s.24 and s.44 they did not, and differed run to run |

@@ -29,12 +29,23 @@
 //   11/12    sceSdSetCoreAttr(entry, value) / Get    entry = core | attribute (2,4,6,8,0xA)
 //   15/16    sceSdProcBatch / ProcBatchEx            8-byte entries {u16 func, u16 entry, u32 value}
 //   17/19    sceSdVoiceTrans / VoiceTransStatus      IOP RAM <-> SPU2 RAM
-//   18/20    sceSdBlockTrans / BlockTransStatus      the PCM input (not modelled yet)
+//   18/20    sceSdBlockTrans / BlockTransStatus      IOP RAM -> a core's PCM input
 //   23-25    effect attributes, effect area clear    (the reverb presets, findings/24)
 //   26/27    transfer / SPU2 interrupt handlers
 // Voice parameter registers 0-7 (VOLL..VOLXR); core parameters 8 (MMIX) and
 // 9-0x12 (MVOLL..MVOLXR, with bit 7 of the low byte set) map one to one to
 // spu2::VoiceParam and spu2::CoreParam.
+//
+// sceSdBlockTrans(core, mode, buffer, size) in loop write mode (mode 0x10,
+// the one the game uses, findings/25 s.5): the buffer is two halves played
+// one after the other, forever. Each half is 0x800 bytes for 0x1000-byte
+// buffers, in the SPU2's input layout: blocks of 0x200 bytes of left
+// samples then 0x200 bytes of right samples (256 frames a block). When a
+// half starts, its frames go into the core's input queue in the model and
+// the transfer interrupt handler runs (the module refills the other half);
+// sceSdBlockTransStatus returns the half in progress in bit 24, as libsd
+// does. The half boundaries are timed native callbacks (patch 0082) at the
+// SPU2's rate: one frame every 768 IOP cycles.
 //
 // ProcBatchEx: an entry whose voice field is 0x3E (all bits) is applied to
 // every voice of the mask in the fourth argument, with the voice put in bits
@@ -85,9 +96,26 @@ namespace ben10::libsd_native
             uint32_t delay = 0, feedback = 0;
         };
 
+        // A looping sceSdBlockTrans in progress on one core.
+        struct BlockTrans
+        {
+            bool active = false;
+            uint32_t buffer = 0;     // IOP address of the whole buffer
+            uint32_t size = 0;       // bytes (both halves)
+            uint32_t half = 0;       // the half being played (bit 24 of the status)
+            uint32_t generation = 0; // matches g_blockGeneration[core] while current
+        };
+
+        // Bumped on every start, stop and cold init, so the timed callbacks
+        // of an older transfer find themselves stale and stop.
+        std::array<uint32_t, 2> g_blockGeneration{};
+
+        constexpr uint64_t kIopCyclesPerFrame = 768u; // 36.864 MHz / 48 kHz
+
         struct State
         {
             std::array<CoreRegs, 2> cores{};
+            std::array<BlockTrans, 2> block{};
             std::array<uint32_t, 2> transHandler{}, transArg{};
             uint32_t spu2Handler = 0, spu2Arg = 0;
             std::array<uint32_t, 2> transCallback{};
@@ -508,6 +536,102 @@ namespace ben10::libsd_native
             return static_cast<int32_t>(size);
         }
 
+        // One half of a block transfer: reads it from IOP RAM (left/right
+        // blocks of 0x200 bytes) into the core's input queue. Returns the
+        // frames it holds.
+        uint32_t queueBlockHalf(NativeImportCall &call, int core)
+        {
+            const BlockTrans &b = state().block[core];
+            const uint32_t halfBytes = b.size / 2u;
+            std::vector<uint8_t> raw(halfBytes);
+            if (halfBytes == 0u || !call.readMemory((b.buffer + b.half * halfBytes) & kIopRamMask, raw.data(), halfBytes))
+                return 0u;
+            constexpr uint32_t kBlockBytes = 0x200u;   // one channel's block
+            constexpr uint32_t kBlockFrames = kBlockBytes / 2u;
+            std::vector<int16_t> left, right;
+            for (uint32_t at = 0; at + 2u * kBlockBytes <= halfBytes; at += 2u * kBlockBytes)
+            {
+                for (uint32_t i = 0; i < kBlockFrames; ++i)
+                {
+                    left.push_back(static_cast<int16_t>(raw[at + 2u * i] | (raw[at + 2u * i + 1u] << 8)));
+                    right.push_back(static_cast<int16_t>(raw[at + kBlockBytes + 2u * i] |
+                                                         (raw[at + kBlockBytes + 2u * i + 1u] << 8)));
+                }
+            }
+            (void)spu2Device()->pushInput(core, left.data(), right.data(), left.size());
+            return static_cast<uint32_t>(left.size());
+        }
+
+        // A half boundary: the next half starts (its frames are queued), the
+        // module's handler runs, and the following boundary is scheduled.
+        void blockBoundary(NativeImportCall &call, int core, uint32_t generation)
+        {
+            if (generation != g_blockGeneration[core] || !state().block[core].active)
+                return; // stopped or restarted since
+            spu2AdvanceTo(call.cycles()); // the previous half has played out
+            BlockTrans &b = state().block[core];
+            b.half ^= 1u;
+            const uint32_t frames = queueBlockHalf(call, core);
+            const State &s = state();
+            if (s.transHandler[core])
+                call.scheduleGuestCall(s.transHandler[core], static_cast<uint32_t>(core), s.transArg[core], 0u);
+            else if (s.transCallback[core])
+                call.scheduleGuestCall(s.transCallback[core], 0u, 0u, 0u);
+            const uint64_t delay = std::max<uint64_t>(frames, 1u) * kIopCyclesPerFrame;
+            call.scheduleNativeCall([core, generation](NativeImportCall &next) { blockBoundary(next, core, generation); },
+                                    delay);
+        }
+
+        int32_t blockTrans(NativeImportCall &call, int core, uint32_t mode, uint32_t buffer, uint32_t size)
+        {
+            BlockTrans &b = state().block[core];
+            switch (mode & 3u)
+            {
+            case 2u: // SD_TRANS_STOP: returns where the transfer was
+            {
+                const uint32_t position = b.active ? b.buffer + b.half * (b.size / 2u) : 0u;
+                b = BlockTrans{};
+                ++g_blockGeneration[core];
+                spu2Device()->clearInput(core);
+                return static_cast<int32_t>(position & 0xFFFFFFu);
+            }
+            case 0u: // SD_TRANS_WRITE: IOP RAM -> the core's PCM input
+                break;
+            default: // reading the cores' output back is not used by the game
+                std::fprintf(stderr, "[libsd] sceSdBlockTrans mode 0x%X not supported\n", mode);
+                return -1;
+            }
+            if ((mode & 0x10u) == 0u)
+            {
+                // One-shot mode: not used by the game; play it once anyway.
+                std::fprintf(stderr, "[libsd] sceSdBlockTrans one-shot mode played as a single half\n");
+            }
+            ++g_blockGeneration[core];
+            spu2Device()->clearInput(core);
+            b.active = true;
+            b.buffer = buffer;
+            b.size = (mode & 0x10u) ? size : size * 2u; // one-shot: the whole buffer is "half 0"
+            b.half = 0u;
+            b.generation = g_blockGeneration[core];
+            const uint32_t frames = queueBlockHalf(call, core);
+            if ((mode & 0x10u) != 0u)
+            {
+                const uint32_t generation = b.generation;
+                call.scheduleNativeCall([core, generation](NativeImportCall &next) { blockBoundary(next, core, generation); },
+                                        std::max<uint64_t>(frames, 1u) * kIopCyclesPerFrame);
+            }
+            return 0;
+        }
+
+        uint32_t blockTransStatus(int core)
+        {
+            const BlockTrans &b = state().block[core];
+            if (!b.active)
+                return 0u;
+            // Bit 24: the half in progress; low 24 bits: where its DMA is.
+            return (b.half << 24) | ((b.buffer + b.half * (b.size / 2u)) & 0xFFFFFFu);
+        }
+
         uint16_t note2Pitch(uint32_t centerNote, uint32_t centerFine, uint32_t note, int32_t fine)
         {
             // 0x1000 = the sample's own rate at centerNote; 12 notes an
@@ -539,6 +663,8 @@ namespace ben10::libsd_native
                 {
                     spu2Device()->reset();
                     state() = State{};
+                    ++g_blockGeneration[0]; // block transfers stop
+                    ++g_blockGeneration[1];
                 }
                 spu2StartOutput();
                 trace(ordinal, "sceSdInit", a0, 0, 0, 0);
@@ -565,12 +691,15 @@ namespace ben10::libsd_native
                 result = static_cast<uint32_t>(voiceTrans(call, a0, a1, a2, a3, call.argument(4)));
                 trace(ordinal, "sceSdVoiceTrans", a0, a3, call.argument(4), result);
                 break;
-            case 18u: // sceSdBlockTrans: the cores' PCM input is not modelled yet
-                trace(ordinal, "sceSdBlockTrans(not modelled)", a0, a1, a3, 0);
-                result = 0u;
+            case 18u: // sceSdBlockTrans(core, mode, buffer, size)
+                result = static_cast<uint32_t>(blockTrans(call, static_cast<int>(a0 & 1u), a1, a2, a3));
+                trace(ordinal, "sceSdBlockTrans", a0, a1, a3, result);
                 break;
             case 19u: result = 1u; break; // sceSdVoiceTransStatus: always finished
-            case 20u: result = 0u; break; // sceSdBlockTransStatus: nothing playing
+            case 20u: // sceSdBlockTransStatus(core, flag)
+                result = blockTransStatus(static_cast<int>(a0 & 1u));
+                trace(ordinal, "sceSdBlockTransStatus", a0, a1, 0, result);
+                break;
             case 21u: // sceSdSetTransCallback(core, cb) -> previous
                 result = state().transCallback[a0 & 1u];
                 state().transCallback[a0 & 1u] = a1;

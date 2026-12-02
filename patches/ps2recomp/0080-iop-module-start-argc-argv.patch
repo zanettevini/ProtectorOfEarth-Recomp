@@ -1,0 +1,79 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] IOP: start IRX modules with argc/argv as loadcore does
+
+What broke:
+  loadcore calls an IRX's entry as start(argc, argv): argv[0] is the
+  module's path, argv[1..] the NUL-separated argument strings, then a NULL
+  pointer, so argc is at least 1. ps2xIOP passed (argument byte count,
+  pointer to the raw argument bytes), i.e. (0, NULL) for a module loaded
+  without arguments.
+
+How it was found:
+  Protector of Earth Recomp, findings/25: the Bink movie player loads its
+  IOP sound module with two arguments (the SIF command number, "1", and a
+  cold-init flag, "0": 4 bytes). The module's start checks argc == 3 and
+  otherwise returns 1 (do not stay resident); it got argc = 4 and quit,
+  and the EE then waited for it forever.
+
+The fix:
+  loadImage builds argv in IOP memory (pointer array, then the strings) and
+  calls start(argc, argv). The block is not freed afterwards, since a module
+  may keep the pointers.
+
+How it was checked:
+  The game's eight modules start as before; the Bink module starts and
+  stays resident; ps2xTest 454/454.
+
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -687,19 +687,43 @@
+             module.entry = loaded.entry;
+             module.gp = loaded.gp;
+ 
+-            uint32_t args = 0u;
++            // The entry is start(argc, argv), as loadcore calls it: argv[0]
++            // is the module's path, then one string per NUL-separated
++            // argument, then a NULL pointer.
++            std::vector<std::string> argv{module.path};
+             if (arguments && argumentSize)
+             {
+-                args = allocate(argumentSize + 1u, 16u);
+-                if (args)
++                const char *text = static_cast<const char *>(arguments);
++                size_t at = 0u;
++                while (at < argumentSize)
+                 {
+-                    writeRam(args, arguments, argumentSize);
+-                    write8(args + argumentSize, 0u);
++                    size_t end = at;
++                    while (end < argumentSize && text[end] != '\0')
++                        ++end;
++                    argv.emplace_back(text + at, end - at);
++                    at = end + 1u;
+                 }
+             }
+-            const uint32_t startResult = callFunction(module.entry, argumentSize, args, 0u, 0u, module.gp);
++            const uint32_t pointerBytes = static_cast<uint32_t>((argv.size() + 1u) * 4u);
++            uint32_t stringBytes = 0u;
++            for (const auto &arg : argv)
++                stringBytes += static_cast<uint32_t>(arg.size()) + 1u;
++            const uint32_t args = allocate(pointerBytes + stringBytes, 16u);
+             if (args)
+-                freeAllocation(args);
++            {
++                uint32_t stringAt = args + pointerBytes;
++                for (size_t i = 0; i < argv.size(); ++i)
++                {
++                    write32(args + static_cast<uint32_t>(i) * 4u, stringAt);
++                    writeRam(stringAt, argv[i].data(), argv[i].size());
++                    write8(stringAt + static_cast<uint32_t>(argv[i].size()), 0u);
++                    stringAt += static_cast<uint32_t>(argv[i].size()) + 1u;
++                }
++                write32(args + static_cast<uint32_t>(argv.size()) * 4u, 0u);
++            }
++            const uint32_t argc = args ? static_cast<uint32_t>(argv.size()) : 0u;
++            // The block stays allocated: a module may keep argv pointers.
++            const uint32_t startResult = callFunction(module.entry, argc, args, 0u, 0u, module.gp);
+             module.resident = startResult == 0u || startResult == 2u;
+             result.moduleId = module.id;
+             result.startResult = static_cast<int32_t>(startResult);

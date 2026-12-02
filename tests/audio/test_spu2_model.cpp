@@ -407,3 +407,57 @@ TEST(Spu2Reverb, EmptyAreaGivesNoOutput)
     for (int16_t s : out)
         ASSERT_EQ(s, 0);
 }
+
+// ---------------------------------------------------------------- PCM input
+//
+// The cores' PCM input (sceSdBlockTrans, findings/25): one queued stereo
+// frame per tick, scaled by BVOL, sent to the dry mix by MMIX bits 0x80
+// (left) and 0x40 (right) (PCSX2 spu2sys.cpp REG_P_MMIX), then by the
+// master volume. Expected values: 1000 * 0x7FFF >> 15 = 999 (BVOL), then
+// 999 * 0x7FFE >> 15 = 998 (MVOL 0x3FFF is the fixed volume 0x7FFE).
+TEST(Spu2Input, QueuedFramesPlayThroughBvolAndTheMmixGates)
+{
+    auto m = std::make_unique<Model>();
+    m->setCoreParam(1, CoreParam::MvolL, 0x3FFF);
+    m->setCoreParam(1, CoreParam::MvolR, 0x3FFF);
+    m->setCoreParam(1, CoreParam::BvolL, 0x7FFF);
+    m->setCoreParam(1, CoreParam::BvolR, 0x7FFF);
+    m->setCoreParam(1, CoreParam::Mmix, 0x0080); // input to dry left only
+
+    const int16_t left[3] = {1000, 1000, 1000};
+    const int16_t right[3] = {2000, 2000, 2000};
+    ASSERT_EQ(m->pushInput(1, left, right, 3), 3u);
+    EXPECT_EQ(m->inputQueued(1), 3u);
+
+    auto out = run(*m, 1);
+    EXPECT_EQ(out[0], 998);
+    EXPECT_EQ(out[1], 0); // the right gate is closed
+    EXPECT_EQ(m->inputQueued(1), 2u);
+
+    m->setCoreParam(1, CoreParam::Mmix, 0x00C0); // both sides
+    out = run(*m, 1);
+    EXPECT_EQ(out[0], 998);
+    EXPECT_EQ(out[1], 1998); // 2000 * 0x7FFF >> 15 = 1999, * 0x7FFE >> 15 = 1998
+
+    // BVOL 0 silences the input; the frame is still used up.
+    m->setCoreParam(1, CoreParam::BvolL, 0);
+    m->setCoreParam(1, CoreParam::BvolR, 0);
+    out = run(*m, 1);
+    EXPECT_EQ(out[0], 0);
+    EXPECT_EQ(m->inputQueued(1), 0u);
+
+    // An empty queue plays silence.
+    m->setCoreParam(1, CoreParam::BvolL, 0x7FFF);
+    out = run(*m, 2);
+    EXPECT_EQ(out[0], 0);
+    EXPECT_EQ(out[2], 0);
+}
+
+TEST(Spu2Input, QueueHoldsAtMostItsCapacity)
+{
+    auto m = std::make_unique<Model>();
+    std::vector<int16_t> zeros(kInputCapacity + 10, 0);
+    EXPECT_EQ(m->pushInput(0, zeros.data(), zeros.data(), zeros.size()), kInputCapacity);
+    m->clearInput(0);
+    EXPECT_EQ(m->inputQueued(0), 0u);
+}

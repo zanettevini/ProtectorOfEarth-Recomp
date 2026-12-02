@@ -1,0 +1,120 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] IOP: one memory arena for modules and allocations
+
+What broke:
+  ps2xIOP placed relocatable IRX modules from 0x10000 up to a fixed
+  0x120000 and served AllocSysMemory / sceSifAllocIopHeap only from
+  0x120000-0x1F0000 (832 KB), always above the highest block ever
+  allocated (freed blocks were never used again), and answered
+  QueryMaxFreeMemSize with the space above that point. A game's modules
+  use a few hundred KB, so most of the module area stayed unused while the
+  heap ran out.
+
+How it was found:
+  Protector of Earth Recomp, findings/25: the game skipped all its Bink
+  movies. The movie player's init asks sceSifAllocIopHeap for 0x2000 bytes
+  and gives up when it gets 0. At that point the heap held 17 blocks up to
+  0x1EFB00 (a 0x80040 block and the sound driver's 0x48000 among them),
+  while 0x5A000-0x120000 was unused.
+
+The fix:
+  - IopMemory::HeapBase is 0x10000: one arena, as the IOP's sysmem has.
+  - Relocatable modules take their memory from IopMemory::allocate (the
+    loader no longer places them at a separate cursor).
+  - allocate is first fit from the bottom of the arena, so freed blocks are
+    used again; maxFreeMemory returns the largest free block.
+
+  - ps2xTest's "IOP heap DMA uses private backing" test checked that the
+    heap address is at or above 0x120000, the old separate region; it now
+    checks the arena's bounds (0x10000-0x200000). Its point, that the IOP
+    block does not alias EE RAM, is unchanged and still checked.
+
+How it was checked:
+  The game's modules load in the same order from 0x10000, now with their
+  own allocations between them (as sysmem places them); the movie
+  player's 0x2000-byte request succeeds; ps2xTest 454/454 with patches
+  0001-0083 (453/454 before the test's bound was moved).
+
+--- a/ps2xIOP/src/emulator/core/iop_memory.h
++++ b/ps2xIOP/src/emulator/core/iop_memory.h
+@@ -22,7 +22,10 @@
+         static constexpr uint32_t Spu2End = 0x1FA00000u;
+         static constexpr uint32_t SifBase = 0x1D000000u;
+         static constexpr uint32_t SifEnd = 0x1D001000u;
+-        static constexpr uint32_t HeapBase = 0x00120000u;
++        // One arena for modules and allocations, as the IOP's sysmem has:
++        // relocatable modules are placed with allocate() too, so the space
++        // modules do not use is free for AllocSysMemory/sceSifAllocIopHeap.
++        static constexpr uint32_t HeapBase = 0x00010000u;
+         static constexpr uint32_t HeapLimit = 0x001F0000u;
+ 
+         struct Allocation
+--- a/ps2xIOP/src/emulator/core/iop_memory.cpp
++++ b/ps2xIOP/src/emulator/core/iop_memory.cpp
+@@ -298,7 +298,9 @@
+             return address;
+         }
+ 
+-        uint32_t candidate = alignUp(m_heapCursor, alignment);
++        // First fit from the bottom, like sysmem's default: freed blocks are
++        // used again.
++        uint32_t candidate = alignUp(HeapBase, alignment);
+         for (;;)
+         {
+             bool overlap = false;
+@@ -338,7 +340,24 @@
+ 
+     uint32_t IopMemory::maxFreeMemory() const
+     {
+-        return m_heapCursor < HeapLimit ? HeapLimit - m_heapCursor : 0u;
++        // The largest free block (sysmem's QueryMaxFreeMemSize).
++        std::vector<Allocation> blocks(m_allocations.begin(), m_allocations.end());
++        std::sort(blocks.begin(), blocks.end(),
++                  [](const Allocation &a, const Allocation &b)
++                  { return a.address < b.address; });
++        uint32_t largest = 0u;
++        uint32_t cursor = HeapBase;
++        for (const auto &block : blocks)
++        {
++            if (block.address >= HeapLimit)
++                break;
++            if (block.address > cursor)
++                largest = std::max(largest, block.address - cursor);
++            cursor = std::max(cursor, block.address + block.size);
++        }
++        if (cursor < HeapLimit)
++            largest = std::max(largest, HeapLimit - cursor);
++        return largest;
+     }
+ 
+     std::optional<IopMemory::Allocation> IopMemory::allocationContaining(uint32_t address) const
+--- a/ps2xIOP/src/emulator/services/iop_module_loader.cpp
++++ b/ps2xIOP/src/emulator/services/iop_module_loader.cpp
+@@ -431,8 +431,11 @@
+         int64_t delta = 0;
+         if (relocate)
+         {
+-            base = alignUp(moduleCursor, 0x100u);
+-            if (base + span >= IopMemory::HeapBase)
++            // The module's memory comes from the same arena as sysmem's
++            // allocations (moduleCursor is no longer used to place it).
++            (void)moduleCursor;
++            base = memory.allocate(span, 0x100u);
++            if (base == 0u)
+             {
+                 result.error = IopImageLoadError::ArenaExhausted;
+                 return result;
+--- a/ps2xTest/src/ps2_sif_dma_tests.cpp
++++ b/ps2xTest/src/ps2_sif_dma_tests.cpp
+@@ -200,7 +200,10 @@
+             setRegU32(env.ctx, 4, kIopBlockSize);
+             ps2_stubs::sceSifAllocIopHeap(env.rdram.data(), &env.ctx, &env.runtime);
+             const uint32_t iopAddress = ::getRegU32(&env.ctx, 2);
+-            t.IsTrue(iopAddress >= 0x00120000u && iopAddress < 0x00200000u,
++            // The IOP's one memory arena starts at 0x10000, above the
++            // kernel (IopMemory::HeapBase); the heap is no longer a separate
++            // region from 0x120000.
++            t.IsTrue(iopAddress >= 0x00010000u && iopAddress < 0x00200000u,
+                      "sceSifAllocIopHeap should return an address in physical IOP RAM");
+             std::memset(env.rdram.data() + iopAddress, 0x5Au, payload.size());
+ 

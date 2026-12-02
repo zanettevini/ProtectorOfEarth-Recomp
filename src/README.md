@@ -11,11 +11,13 @@ Today:
 | File | What |
 |---|---|
 | `src/iop/cdarb_native.cpp` | the EE's disc reads through CDARB, done natively from `GAME.WAD` (findings/17 s.7) |
-| `src/audio/spu2/` | the port's SPU2 model, library `ben10_spu2` (findings/23): voices, ADPCM, envelope, interpolation, mixing; tested by `tests/audio` |
+| `src/audio/spu2/` | the port's SPU2 model, library `ben10_spu2` (findings/23): voices, ADPCM, envelope, interpolation, mixing, reverb (findings/24), the cores' PCM input (findings/25); tested by `tests/audio` |
 | `src/audio/spu2_device.h`, `spu2_device.cpp` | the game's one SPU2 behind a lock, played through a 48 kHz raylib stream; `BEN10_AUDIO_DUMP=<file.wav>` writes the output to a file |
 | `src/audio/spu2_memory.cpp` | the SPU2's 2 MB sound RAM (the model's), filled by the native CDARB |
-| `src/iop/libsd_native.cpp` | Sony's libsd as native functions on the SPU2 model, answering the interpreted ALASD and CDARB (patch 0076; `BEN10_NATIVE_LIBSD=0`, `BEN10_TRACE_LIBSD=1`) |
+| `src/iop/libsd_native.cpp` | Sony's libsd as native functions on the SPU2 model, answering the interpreted ALASD, CDARB and the Bink sound module (patches 0076, 0082; `BEN10_NATIVE_LIBSD=0`, `BEN10_TRACE_LIBSD=1`) |
 | `src/diagnostics/alasd_trace.cpp` | with `BEN10_TRACE_ALASD` set, logs the EE's commands to ALASD (findings/22) |
+| `src/diagnostics/game_debug_print.cpp` | with `BEN10_GAME_PRINT` set, replaces the game's empty debug print function (`FUN_00205600`) with a native printf, so the game's own messages appear as `[game] ...` (findings/25); off by default |
+| `src/diagnostics/call_trace.cpp` | with `BEN10_TRACE_CALLS=0xADDR,...` (up to 8 game functions), logs each call's arguments, return address and `$v0` as `[call] ...` (`$v0` can mislead for functions that block and resume); off by default |
 | `src/gs/gs_async_backend.cpp`, `gs_async_backend.h`, `gs_async_install.cpp` | runs PS2Recomp's CPU rasteriser off the game thread, in order, behind a bounded queue, optionally in N row bands (`BEN10_GS_THREADS=N`); readers of GS memory wait for it (findings/20 s.4, s.7); a `[gs-async]` line every 10 s says where its time goes (s.21); the dispatcher polls an empty queue before sleeping (`BEN10_GS_IDLE_SPIN_US`, s.42); `BEN10_GS_SYNC=1` turns it off |
 | `src/gs/gs_record.h`, `gs_record.cpp` | with `BEN10_GS_RECORD=<file>`, records GS memory and every GS backend call for `tools/gs_replay` (findings/20 s.21); off by default |
 | `src/overrides/draw_wait.cpp` | the game's frame wait loop (`FUN_0012e580`) natively, with a 1024-cycle time step per turn instead of 32 (findings/20 s.8); `BEN10_DRAW_WAIT_STEP` |

@@ -83,7 +83,10 @@ and nothing comes out; an empty area (start >= end) gives no output.
 The game's own presets are not tested against a reference output: no
 PCSX2 recording of the same scene yet.
 
-## 6. Open
+## 6. Heard in the game
 
-- Hear it in the places that use it (the maintainer, on Windows).
+The maintainer played on Windows (2026-12-02): the reverb works.
+
+## 7. Open
+
 - A comparison with PCSX2's output for one preset.

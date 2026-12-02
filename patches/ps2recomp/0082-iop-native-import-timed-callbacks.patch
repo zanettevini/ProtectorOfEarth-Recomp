@@ -1,0 +1,174 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] IOP: timed native callbacks for native import libraries
+
+What was missing:
+  Patch 0076 lets a program answer an IOP library's imports natively and
+  schedule a *guest* function a little later. A native library that models
+  a DMA (libsd's sceSdBlockTrans in loop mode, which streams a buffer from
+  IOP RAM into the SPU2 half by half) also needs its own code to run at
+  each half boundary, with IOP RAM access, when no guest call is in
+  progress.
+
+How it was found:
+  Protector of Earth Recomp, findings/25: the Bink movie player's IOP sound
+  module plays the movie's audio through sceSdBlockTrans(core, loop write,
+  buffer, 0x1000). The port's native libsd must read each 0x800-byte half
+  from IOP RAM when the SPU2 starts it and then call the module's transfer
+  interrupt handler.
+
+The change:
+  NativeImportCall gains scheduleNativeCall(callback, delayCycles). The
+  callback is queued with the guest callbacks and runs at its IOP cycle
+  with a NativeImportCall of its own: memory access, cycles(), and both
+  schedule functions (guest calls get the $gp of the call that scheduled
+  it). The per-call view moves from a local class to Impl::NativeCall so
+  both paths share it. No behaviour changes for programs that do not call
+  the new function.
+
+How it was checked:
+  The port's native libsd streams the Bink audio with it; ps2xTest passes.
+
+--- a/ps2xIOP/include/ps2x/iop/iop_native_imports.h
++++ b/ps2xIOP/include/ps2x/iop/iop_native_imports.h
+@@ -29,6 +29,11 @@
+         virtual bool writeMemory(uint32_t address, const void *source, size_t size) = 0;
+         // Calls function(a0, a1) with the caller's $gp after delayCycles IOP cycles.
+         virtual void scheduleGuestCall(uint32_t function, uint32_t a0, uint32_t a1, uint64_t delayCycles) = 0;
++        // Runs `callback` after delayCycles IOP cycles, outside any guest
++        // call: what a DMA completion does on hardware. Inside it, argument()
++        // reads 0, setResult does nothing, and scheduleGuestCall uses the
++        // $gp of the call that scheduled it.
++        virtual void scheduleNativeCall(std::function<void(NativeImportCall &)> callback, uint64_t delayCycles) = 0;
+         [[nodiscard]] virtual uint64_t cycles() const = 0;
+     };
+ 
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -117,6 +117,56 @@
+             uint32_t gp = 0u;
+             uint32_t argument = 0u;
+             uint32_t argument2 = 0u; // $a1 (native import callbacks)
++            // A native import library's timed callback (scheduleNativeCall);
++            // runs instead of a guest function when set.
++            std::function<void(NativeImportCall &)> native;
++        };
++
++        // The view a native import library gets of one call (or of a timed
++        // callback, with a scratch CPU state holding only the $gp).
++        class NativeCall final : public NativeImportCall
++        {
++        public:
++            NativeCall(Impl &impl, CpuState &cpu) : m_impl(impl), m_cpu(cpu) {}
++            uint32_t argument(int index) const override
++            {
++                if (index < 4)
++                    return m_cpu.gpr[4 + index];
++                uint32_t value = 0u;
++                (void)m_impl.memory.readRam(m_cpu.gpr[29] + 0x10u + 4u * static_cast<uint32_t>(index - 4),
++                                            &value, sizeof(value));
++                return value;
++            }
++            void setResult(uint32_t value) override { m_cpu.gpr[2] = value; }
++            bool readMemory(uint32_t address, void *destination, size_t size) const override
++            {
++                return m_impl.memory.readRam(address, destination, size);
++            }
++            bool writeMemory(uint32_t address, const void *source, size_t size) override
++            {
++                return m_impl.memory.writeRam(address, source, size);
++            }
++            void scheduleGuestCall(uint32_t function, uint32_t a0, uint32_t a1, uint64_t delayCycles) override
++            {
++                ScheduledGuestCallback callback;
++                callback.function = function;
++                callback.gp = m_cpu.gpr[28];
++                callback.argument = a0;
++                callback.argument2 = a1;
++                m_impl.pendingGuestCallbacks.emplace(m_impl.totalCycles + delayCycles, std::move(callback));
++            }
++            void scheduleNativeCall(std::function<void(NativeImportCall &)> native, uint64_t delayCycles) override
++            {
++                ScheduledGuestCallback callback;
++                callback.gp = m_cpu.gpr[28];
++                callback.native = std::move(native);
++                m_impl.pendingGuestCallbacks.emplace(m_impl.totalCycles + delayCycles, std::move(callback));
++            }
++            uint64_t cycles() const override { return m_impl.totalCycles; }
++
++        private:
++            Impl &m_impl;
++            CpuState &m_cpu;
+         };
+ 
+         explicit Impl(IopHost &hostRef)
+@@ -371,44 +421,7 @@
+             if (const NativeImportHandler native = findNativeImportLibrary(call.library))
+             {
+                 // The program answers this library natively (iop_native_imports.h).
+-                class Call final : public NativeImportCall
+-                {
+-                public:
+-                    Call(Impl &impl, CpuState &cpu) : m_impl(impl), m_cpu(cpu) {}
+-                    uint32_t argument(int index) const override
+-                    {
+-                        if (index < 4)
+-                            return m_cpu.gpr[4 + index];
+-                        uint32_t value = 0u;
+-                        (void)m_impl.memory.readRam(m_cpu.gpr[29] + 0x10u + 4u * static_cast<uint32_t>(index - 4),
+-                                                    &value, sizeof(value));
+-                        return value;
+-                    }
+-                    void setResult(uint32_t value) override { m_cpu.gpr[2] = value; }
+-                    bool readMemory(uint32_t address, void *destination, size_t size) const override
+-                    {
+-                        return m_impl.memory.readRam(address, destination, size);
+-                    }
+-                    bool writeMemory(uint32_t address, const void *source, size_t size) override
+-                    {
+-                        return m_impl.memory.writeRam(address, source, size);
+-                    }
+-                    void scheduleGuestCall(uint32_t function, uint32_t a0, uint32_t a1, uint64_t delayCycles) override
+-                    {
+-                        ScheduledGuestCallback callback;
+-                        callback.function = function;
+-                        callback.gp = m_cpu.gpr[28];
+-                        callback.argument = a0;
+-                        callback.argument2 = a1;
+-                        m_impl.pendingGuestCallbacks.emplace(m_impl.totalCycles + delayCycles, callback);
+-                    }
+-                    uint64_t cycles() const override { return m_impl.totalCycles; }
+-
+-                private:
+-                    Impl &m_impl;
+-                    CpuState &m_cpu;
+-                };
+-                Call nativeCall(*this, cpu);
++                NativeCall nativeCall(*this, cpu);
+                 if (native(call.ordinal, nativeCall))
+                     return ImportDisposition::Handled;
+             }
+@@ -593,7 +606,7 @@
+             {
+                 if (it->first > totalCycles)
+                     break;
+-                callbacks.push_back(it->second);
++                callbacks.push_back(std::move(it->second));
+                 it = pendingGuestCallbacks.erase(it);
+             }
+             if (callbacks.empty())
+@@ -604,7 +617,14 @@
+             {
+                 for (const ScheduledGuestCallback &callback : callbacks)
+                 {
+-                    if (callback.function != 0u)
++                    if (callback.native)
++                    {
++                        CpuState scratch{};
++                        scratch.gpr[28] = callback.gp;
++                        NativeCall call(*this, scratch);
++                        callback.native(call);
++                    }
++                    else if (callback.function != 0u)
+                     {
+                         (void)callFunction(callback.function,
+                                            callback.argument,

@@ -124,9 +124,16 @@ stubs = [
   "sceSifAddCmdHandler@0x001C77F0",
   # Builds and sends a SIF command (calls the common sender 0x001C78B8, which
   # uses sceSifSetDma); it is how sceSifInitRpc sends the init command.
-  # The interrupt version (0x001C7A30) stays as game code: the runtime has no
-  # "isceSifSendCmd" handler.
   "sceSifSendCmd@0x001C79F0",
+  # isceSifSendCmd, the interrupt-handler version: 60 bytes (Ghidra
+  # 0x001C7A30-0x001C7A6C), the same argument shuffle as 0x001C79F0 but it
+  # calls the common sender with $a1 = 1 (send with isceSifSetDma). The Bink
+  # movie player's read-completion handler (around 0x001B21C4) sends the
+  # next disc-read request with it; as game code its DMA never reached the
+  # IOP module and the movie stopped after two reads (findings/25 s.4).
+  # The runtime's sceSifSendCmd does not block, so it serves both; there is
+  # no separate "isceSifSendCmd" handler.
+  "sceSifSendCmd@0x001C7A30",
 
   # --- libcdvd (disc reads) ------------------------------------------------
   # Why: the IOP's CD server (SID 0x80000592...) lives in the console ROM,

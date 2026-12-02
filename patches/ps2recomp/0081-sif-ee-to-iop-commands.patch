@@ -1,0 +1,422 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] SIF: deliver EE sceSifSendCmd packets to IOP command handlers
+
+What broke:
+  1. The runtime's EE sceSifSendCmd read its 5th and 6th arguments (extra
+     data destination and size) from the stack. The EE ABI passes them in
+     $t0/$t1 (registers 8 and 9); the game's own library moves $8/$9 into
+     the common sender. So the extra data (a file name, for example) was
+     copied from garbage addresses, or not at all.
+  2. The packet never reached the IOP. ps2xIOP answered the IOP's
+     sceSifAddCmdHandler / sceSifRemoveCmdHandler with 0 and kept nothing,
+     so an IOP module waiting for commands from the EE never got one. The
+     other direction (IOP isceSifSendCmd to an EE handler) already worked.
+
+How it was found:
+  Protector of Earth Recomp, findings/25: the Bink movie player's IOP
+  sound module registers a handler for command 1 and waits for the EE to
+  send "open file", "start audio" and similar commands. The EE sent them
+  (the runtime log showed cid=0x1) but the module's thread waited forever,
+  and the EE in turn waited for the module's audio requests.
+
+The fix:
+  - EE sceSifSendCmd: reads destExtra/extraSize from $t0/$t1, copies the
+    extra data into IOP memory, writes the header into the caller's packet
+    as the library does (+0 size | extra size << 8, +4 extra destination,
+    +8 command number) and passes the packet to the IOP. The Stubs version
+    forwards to the same code.
+  - ps2xIOP: sceSifAddCmdHandler / sceSifRemoveCmdHandler keep a table of
+    (handler, data, $gp) per command number; handlers of an unloaded module
+    go with it. IopSubsystem::sendSifCommand copies the packet into a
+    16-slot receive ring in IOP RAM and queues handler(packet, data) at the
+    current IOP cycle, like the SIF command interrupt.
+  - PS2Runtime::sendIopSifCommand connects the two.
+
+How it was checked:
+  The Bink module receives the EE's commands; the game's other modules
+  register no command handlers and behave as before. ps2xTest passes.
+
+--- a/ps2xIOP/include/ps2x/iop/iop_subsystem.h
++++ b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+@@ -33,6 +33,10 @@
+         [[nodiscard]] bool canBindRpc(uint32_t sid) const noexcept;
+         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
+         void onSifTransfer(const SifTransfer &transfer);
++        // A SIF command the EE sent with sceSifSendCmd (header included):
++        // passed to the handler an IOP module registered for `commandId`
++        // with sceSifAddCmdHandler. False when no module handles it.
++        [[nodiscard]] bool sendSifCommand(uint32_t commandId, const void *packet, size_t packetSize);
+ 
+         // Physical IOP RAM access shared by the emulator, SIF DMA, and HLE services. Addresses are IOP addresses.
+         [[nodiscard]] uint32_t allocateMemory(uint32_t size, uint32_t alignment = 16u);
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -864,6 +864,23 @@
+         m_impl->rpc.onSifTransfer(transfer);
+     }
+ 
++    bool IopEmulator::receiveEeCommand(uint32_t commandId, const void *packet, size_t packetSize)
++    {
++        uint32_t packetAddress = 0u;
++        const auto handler = m_impl->rpc.receiveEeCommand(commandId, packet, packetSize, packetAddress);
++        if (!handler)
++            return false;
++        // The IOP's SIF command interrupt calls handler(packet, data) as soon
++        // as the DMA lands: run it at the current IOP cycle.
++        Impl::ScheduledGuestCallback callback;
++        callback.function = handler->function;
++        callback.gp = handler->gp;
++        callback.argument = packetAddress;
++        callback.argument2 = handler->data;
++        m_impl->pendingGuestCallbacks.emplace(m_impl->totalCycles, callback);
++        return true;
++    }
++
+     uint32_t IopEmulator::allocateMemory(uint32_t size, uint32_t alignment)
+     {
+         return m_impl->memory.allocate(size, alignment);
+--- a/ps2xIOP/src/emulator/iop_emulator.h
++++ b/ps2xIOP/src/emulator/iop_emulator.h
+@@ -29,6 +29,8 @@
+         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
+         [[nodiscard]] bool hasRpcServer(uint32_t sid) const noexcept;
+         void onSifTransfer(const SifTransfer &transfer);
++        // An EE sceSifSendCmd packet: queued for the IOP module's handler.
++        [[nodiscard]] bool receiveEeCommand(uint32_t commandId, const void *packet, size_t packetSize);
+ 
+         [[nodiscard]] uint32_t allocateMemory(uint32_t size, uint32_t alignment = 16u);
+         [[nodiscard]] bool freeMemory(uint32_t address);
+--- a/ps2xIOP/src/emulator/services/iop_rpc.cpp
++++ b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+@@ -21,6 +21,10 @@
+     void IopRpcBridge::reset()
+     {
+         m_servers.clear();
++        m_cmdHandlers.clear();
++        // IOP memory is reset with the bridge: the receive area is gone too.
++        m_cmdReceiveArea = 0u;
++        m_cmdReceiveNext = 0u;
+         m_nextDmaId = 1u;
+         m_sifInitialized = false;
+     }
+@@ -139,14 +143,32 @@
+         };
+         switch (ordinal)
+         {
++        case 10: // sceSifAddCmdHandler(cid, handler, data)
++        {
++            // Kept per command number (system numbers have bit 31 set; user
++            // numbers index the table the module gave sceSifSetCmdBuffer).
++            // The EE's sceSifSendCmd delivers to it (receiveEeCommand).
++            CmdHandler handler;
++            handler.function = cpu.gpr[5];
++            handler.data = cpu.gpr[6];
++            handler.gp = cpu.gpr[28];
++            if (handler.function != 0u)
++                m_cmdHandlers[cpu.gpr[4]] = handler;
++            else
++                m_cmdHandlers.erase(cpu.gpr[4]);
++            setV0(0);
++            return true;
++        }
++        case 11: // sceSifRemoveCmdHandler(cid)
++            m_cmdHandlers.erase(cpu.gpr[4]);
++            setV0(0);
++            return true;
+         case 4: // InitCmd
+         case 5:
+         case 6:
+         case 7:
+-        case 8:
++        case 8: // sceSifSetCmdBuffer: handlers are kept in m_cmdHandlers
+         case 9:
+-        case 10:
+-        case 11:
+         case 14: // InitRpc
+         case 15:
+         case 16:
+@@ -339,6 +361,45 @@
+             else
+                 ++server;
+         }
++        // A module's command handlers go with it.
++        for (auto handler = m_cmdHandlers.begin(); handler != m_cmdHandlers.end();)
++        {
++            const uint32_t function = IopMemory::physicalAddress(handler->second.function);
++            if (function >= base && function < base + size)
++                handler = m_cmdHandlers.erase(handler);
++            else
++                ++handler;
++        }
++    }
++
++    std::optional<IopRpcBridge::CmdHandler> IopRpcBridge::receiveEeCommand(uint32_t commandId,
++                                                                          const void *packet,
++                                                                          size_t packetSize,
++                                                                          uint32_t &packetAddress)
++    {
++        // The SIF command packet limits (header included), as in sifcmd.
++        constexpr uint32_t kHeaderSize = 16u;
++        constexpr uint32_t kSlotSize = 128u;
++        constexpr uint32_t kSlotCount = 16u;
++        packetAddress = 0u;
++        const auto found = m_cmdHandlers.find(commandId);
++        if (found == m_cmdHandlers.end() || !packet || packetSize < kHeaderSize || packetSize > kSlotSize)
++            return std::nullopt;
++
++        if (m_cmdReceiveArea == 0u)
++        {
++            m_cmdReceiveArea = m_memory.allocate(kSlotSize * kSlotCount, 64u);
++            if (m_cmdReceiveArea == 0u)
++                return std::nullopt;
++        }
++        // Handlers run before the next slot is reused 16 packets later; the
++        // ones seen copy what they need out of the packet straight away.
++        const uint32_t slot = m_cmdReceiveArea + kSlotSize * m_cmdReceiveNext;
++        m_cmdReceiveNext = (m_cmdReceiveNext + 1u) % kSlotCount;
++        if (!m_memory.writeRam(slot, packet, packetSize))
++            return std::nullopt;
++        packetAddress = slot;
++        return found->second;
+     }
+ 
+     bool IopRpcBridge::hasServer(uint32_t sid) const noexcept
+--- a/ps2xIOP/src/emulator/services/iop_rpc.h
++++ b/ps2xIOP/src/emulator/services/iop_rpc.h
+@@ -4,6 +4,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <optional>
+ #include <unordered_map>
+ 
+ namespace ps2x::iop
+@@ -53,6 +54,23 @@
+         void removeServersInRange(uint32_t base, uint32_t size);
+ 
+         [[nodiscard]] bool hasServer(uint32_t sid) const noexcept;
++
++        // A SIF command handler an IOP module registered with
++        // sceSifAddCmdHandler: the EE's sceSifSendCmd packets for that command
++        // number are passed to it, as the IOP's SIF command interrupt does.
++        struct CmdHandler
++        {
++            uint32_t function = 0;
++            uint32_t data = 0; // the handler's second argument
++            uint32_t gp = 0;   // the registering module's $gp
++        };
++        // Copies an EE packet into the IOP's command receive area and returns
++        // the handler to call with it (packet address in `packetAddress`).
++        // Empty when no module handles `commandId`.
++        [[nodiscard]] std::optional<CmdHandler> receiveEeCommand(uint32_t commandId,
++                                                                 const void *packet,
++                                                                 size_t packetSize,
++                                                                 uint32_t &packetAddress);
+         [[nodiscard]] size_t serverCount() const noexcept { return m_servers.size(); }
+ 
+     private:
+@@ -72,6 +90,11 @@
+         IopMemory &m_memory;
+         IopKernel &m_kernel;
+         std::unordered_map<uint32_t, RpcServer> m_servers;
++        std::unordered_map<uint32_t, CmdHandler> m_cmdHandlers;
++        // Ring of packet slots in IOP RAM for EE-to-IOP commands, allocated on
++        // first use (the real sifcmd module keeps its own receive buffer).
++        uint32_t m_cmdReceiveArea = 0u;
++        uint32_t m_cmdReceiveNext = 0u;
+         uint32_t m_nextDmaId = 1u;
+         bool m_sifInitialized = false;
+     };
+--- a/ps2xIOP/src/iop_subsystem.cpp
++++ b/ps2xIOP/src/iop_subsystem.cpp
+@@ -219,6 +219,11 @@
+         m_impl->emulator.onSifTransfer(transfer);
+     }
+ 
++    bool IopSubsystem::sendSifCommand(uint32_t commandId, const void *packet, size_t packetSize)
++    {
++        return m_impl->emulator.receiveEeCommand(commandId, packet, packetSize);
++    }
++
+     uint32_t IopSubsystem::allocateMemory(uint32_t size, uint32_t alignment)
+     {
+         return m_impl->emulator.allocateMemory(size, alignment);
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -299,6 +299,9 @@
+     bool freeIopMemory(uint32_t address);
+     bool readIopMemory(uint32_t address, void *destination, size_t size) const;
+     bool writeIopMemory(uint32_t address, const void *source, size_t size);
++    // Delivers an EE sceSifSendCmd packet to the IOP module that registered
++    // a handler for `commandId`; false when none did.
++    bool sendIopSifCommand(uint8_t *rdram, uint32_t commandId, const void *packet, size_t packetSize);
+     bool zeroIopMemory(uint32_t address, size_t size);
+     bool isIopMemoryRange(uint32_t address, size_t size) const;
+     // Where the IOP's virtual disc puts a file (empty if it does not know
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+@@ -27,31 +27,9 @@
+ 
+     void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        const uint32_t srcAddr = getRegU32(ctx, 7); // $a3
+-        const uint32_t dstAddr = readStackU32(rdram, ctx, 16);
+-        const uint32_t size = readStackU32(rdram, ctx, 20);
+-        if (size != 0u && srcAddr != 0u && dstAddr != 0u)
+-        {
+-            std::vector<uint8_t> payload(size);
+-            bool valid = runtime != nullptr;
+-            for (uint32_t i = 0; i < size; ++i)
+-            {
+-                const uint8_t *src = getConstMemPtr(rdram, srcAddr + i);
+-                if (!src)
+-                {
+-                    valid = false;
+-                    break;
+-                }
+-                payload[i] = *src;
+-            }
+-            if (!valid || !runtime->writeIopMemory(dstAddr, payload.data(), payload.size()))
+-            {
+-                setReturnS32(ctx, 0);
+-                return;
+-            }
+-        }
+-
+-        setReturnS32(ctx, 1);
++        // One implementation for both names: the syscall-side version reads
++        // the EE ABI's $t0/$t1 arguments and delivers to IOP handlers.
++        ps2_syscalls::sceSifSendCmd(rdram, ctx, runtime);
+     }
+ 
+     namespace
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+@@ -1,4 +1,7 @@
+ #include "Common.h"
++
++#include <cstring>
++#include <vector>
+ #include "RPC.h"
+ #include "../../ps2_iop_transport.h"
+ 
+@@ -970,21 +973,75 @@
+ 
+     void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        uint32_t cid = getRegU32(ctx, 4);
+-        uint32_t packetAddr = getRegU32(ctx, 5);
+-        uint32_t packetSize = getRegU32(ctx, 6);
+-        uint32_t srcExtra = getRegU32(ctx, 7);
++        // sceSifSendCmd(cid, packet, packetSize, srcExtra, destExtra, extraSize).
++        // The EE ABI passes arguments 5 and 6 in $t0/$t1 (registers 8 and 9),
++        // not on the stack: the game's own library (0x001C79F0 in the Ben 10
++        // ELF) moves $8/$9 into the common sender.
++        const uint32_t cid = getRegU32(ctx, 4);
++        const uint32_t packetAddr = getRegU32(ctx, 5);
++        const uint32_t packetSize = getRegU32(ctx, 6);
++        const uint32_t srcExtra = getRegU32(ctx, 7);
++        const uint32_t destExtra = getRegU32(ctx, 8);
++        const int32_t extraSize = static_cast<int32_t>(getRegU32(ctx, 9));
+ 
+-        uint32_t sp = getRegU32(ctx, 29);
+-        uint32_t destExtra = 0;
+-        uint32_t sizeExtra = 0;
+-        readStackU32(rdram, sp, 0x10, destExtra);
+-        readStackU32(rdram, sp, 0x14, sizeExtra);
++        // The library refuses packets outside 16..112 bytes (header included).
++        if (packetSize < 16u || packetSize > 112u)
++        {
++            setReturnS32(ctx, 0);
++            return;
++        }
+ 
+-        if (sizeExtra > 0 && srcExtra && destExtra)
++        // The extra data goes by DMA to destExtra, an IOP address.
++        if (extraSize > 0 && srcExtra != 0u && destExtra != 0u && runtime)
+         {
+-            rpcCopyToRdram(rdram, destExtra, srcExtra, sizeExtra);
++            std::vector<uint8_t> payload(static_cast<size_t>(extraSize));
++            for (int32_t i = 0; i < extraSize; ++i)
++            {
++                const uint8_t *src = getConstMemPtr(rdram, srcExtra + static_cast<uint32_t>(i));
++                if (!src)
++                {
++                    setReturnS32(ctx, 0);
++                    return;
++                }
++                payload[static_cast<size_t>(i)] = *src;
++            }
++            if (!runtime->writeIopMemory(destExtra, payload.data(), payload.size()))
++            {
++                setReturnS32(ctx, 0);
++                return;
++            }
++        }
++
++        // The header, as the library writes it into the caller's packet:
++        // +0 = packet size | extra size << 8, +4 = extra destination (0 when
++        // there is no extra data), +8 = command number; +12 is the caller's.
++        uint8_t packet[112];
++        for (uint32_t i = 0; i < packetSize; ++i)
++        {
++            const uint8_t *src = getConstMemPtr(rdram, packetAddr + i);
++            if (!src)
++            {
++                setReturnS32(ctx, 0);
++                return;
++            }
++            packet[i] = *src;
+         }
++        const bool hasExtra = extraSize > 0;
++        const uint32_t sizeWord = (packetSize & 0xFFu) | (hasExtra ? static_cast<uint32_t>(extraSize) << 8 : 0u);
++        const uint32_t destWord = hasExtra ? destExtra : 0u;
++        std::memcpy(packet + 0, &sizeWord, 4);
++        std::memcpy(packet + 4, &destWord, 4);
++        std::memcpy(packet + 8, &cid, 4);
++        for (uint32_t i = 0; i < 12u; ++i)
++        {
++            if (uint8_t *dst = getMemPtr(rdram, packetAddr + i))
++                *dst = packet[i];
++        }
++
++        // Deliver to the IOP module's handler (sceSifAddCmdHandler on the
++        // IOP). Commands no module handles, such as the system ones the
++        // runtime answers itself, still complete like a DMA with no reader.
++        const bool delivered = runtime && runtime->sendIopSifCommand(rdram, cid, packet, packetSize);
+ 
+         static int logCount = 0;
+         if (logCount < 5)
+@@ -992,11 +1049,13 @@
+             RUNTIME_LOG("[sceSifSendCmd] cid=0x" << std::hex << cid
+                                                  << " packet=0x" << packetAddr
+                                                  << " psize=0x" << packetSize
+-                                                 << " extra=0x" << destExtra << std::dec << std::endl);
++                                                 << " extra=0x" << destExtra
++                                                 << " extraSize=0x" << extraSize << std::dec
++                                                 << (delivered ? " -> IOP handler" : "") << std::endl);
+             ++logCount;
+         }
+ 
+-        // Return non-zero on success.
++        // Non-zero is the DMA id of a queued transfer.
+         setReturnS32(ctx, 1);
+     }
+ 
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -647,6 +647,14 @@
+     return m_iopSubsystem && m_iopSubsystem->writeMemory(address, source, size);
+ }
+ 
++bool PS2Runtime::sendIopSifCommand(uint8_t *rdram, uint32_t commandId, const void *packet, size_t packetSize)
++{
++    if (!m_iopSubsystem)
++        return false;
++    auto scope = m_iopHost->enterCall(nullptr, rdram);
++    return m_iopSubsystem->sendSifCommand(commandId, packet, packetSize);
++}
++
+ bool PS2Runtime::zeroIopMemory(uint32_t address, size_t size)
+ {
+     return m_iopSubsystem && m_iopSubsystem->zeroMemory(address, size);

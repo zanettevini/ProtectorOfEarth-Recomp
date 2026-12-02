@@ -1,0 +1,106 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] IOP: sceSifLoadModuleBuffer reads the module from IOP RAM
+
+What broke:
+  sceSifLoadModuleBuffer takes the IOP address of an IRX image that the EE
+  has already sent to IOP RAM with sceSifSetDma (PS2SDK: "IOP address of
+  module buffer"). ps2xIOP read the image from EE memory at that address,
+  found no ELF there and returned -1.
+
+How it was found:
+  Protector of Earth Recomp, findings/25: the Bink movie player sends its
+  own IOP sound module (0x1C08 bytes) to an IOP heap block with
+  sceSifSetDma, then loads it with sceSifLoadModuleBuffer(0x127340, ...);
+  the call returned -1 and the game skipped every movie.
+
+The fix:
+  IopModuleLoader::readElfFromIop reads the image from IOP RAM (the shared
+  ELF reader now takes a read function); loadModuleBuffer tries IOP RAM
+  first and EE memory second, for callers that pass an EE buffer.
+
+How it was checked:
+  The movie player's module loads and starts; ps2xTest 454/454.
+
+--- a/ps2xIOP/src/emulator/services/iop_module_loader.cpp
++++ b/ps2xIOP/src/emulator/services/iop_module_loader.cpp
+@@ -322,8 +322,23 @@
+ 
+     bool IopModuleLoader::readElfFromGuest(IopHost &host, uint32_t guestAddress, std::vector<uint8_t> &bytes)
+     {
++        return readElf([&](uint32_t address, void *destination, size_t size)
++                       { return host.readGuest(address, destination, size); },
++                       guestAddress, bytes);
++    }
++
++    bool IopModuleLoader::readElfFromIop(const IopMemory &memory, uint32_t iopAddress, std::vector<uint8_t> &bytes)
++    {
++        return readElf([&](uint32_t address, void *destination, size_t size)
++                       { return memory.readRam(address, destination, size); },
++                       iopAddress & (IopMemory::RamSize - 1u), bytes);
++    }
++
++    bool IopModuleLoader::readElf(const std::function<bool(uint32_t, void *, size_t)> &read, uint32_t guestAddress,
++                                  std::vector<uint8_t> &bytes)
++    {
+         Elf32Ehdr header{};
+-        if (!host.readGuest(guestAddress, &header, sizeof(header)) || !validElfHeader(header))
++        if (!read(guestAddress, &header, sizeof(header)) || !validElfHeader(header))
+             return false;
+ 
+         uint64_t required = sizeof(header);
+@@ -334,7 +349,7 @@
+             return false; // Should we log an error here? TODO check later
+ 
+         bytes.resize(static_cast<size_t>(required));
+-        if (!host.readGuest(guestAddress, bytes.data(), bytes.size()))
++        if (!read(guestAddress, bytes.data(), bytes.size()))
+             return false;
+ 
+         if (header.shnum != 0u && header.shentsize >= sizeof(Elf32Shdr))
+@@ -364,7 +379,7 @@
+             return false;
+ 
+         bytes.resize(static_cast<size_t>(required));
+-        return host.readGuest(guestAddress, bytes.data(), bytes.size());
++        return read(guestAddress, bytes.data(), bytes.size());
+     }
+ 
+     IopImageLoadResult IopModuleLoader::load(std::span<const uint8_t> image, IopMemory &memory, uint32_t moduleCursor)
+--- a/ps2xIOP/src/emulator/services/iop_module_loader.h
++++ b/ps2xIOP/src/emulator/services/iop_module_loader.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <functional>
+ #include <span>
+ #include <string_view>
+ #include <vector>
+@@ -43,6 +44,11 @@
+     public:
+         [[nodiscard]] static bool readWholeHostFile(IopHost &host, std::string_view guestPath, std::vector<uint8_t> &bytes);
+         [[nodiscard]] static bool readElfFromGuest(IopHost &host, uint32_t guestAddress, std::vector<uint8_t> &bytes);
++        // sceSifLoadModuleBuffer's buffer is in IOP RAM (the EE sends the
++        // image there with sceSifSetDma first).
++        [[nodiscard]] static bool readElfFromIop(const IopMemory &memory, uint32_t iopAddress, std::vector<uint8_t> &bytes);
++        [[nodiscard]] static bool readElf(const std::function<bool(uint32_t, void *, size_t)> &read, uint32_t address,
++                                          std::vector<uint8_t> &bytes);
+         [[nodiscard]] static IopImageLoadResult load(std::span<const uint8_t> image, IopMemory &memory, uint32_t moduleCursor);
+     };
+ }
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -727,8 +727,12 @@
+ 
+         ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
+         {
++            // The buffer is an IOP address (PS2SDK: "IOP address of module
++            // buffer"; the EE DMAs the image there first). Fall back to EE
++            // memory for callers that pass an EE buffer.
+             std::vector<uint8_t> image;
+-            if (!IopModuleLoader::readElfFromGuest(host, guestAddress, image))
++            if (!IopModuleLoader::readElfFromIop(memory, guestAddress, image) &&
++                !IopModuleLoader::readElfFromGuest(host, guestAddress, image))
+                 return {true, -1, -1};
+             std::ostringstream tag;
+             tag << "buffer@0x" << std::hex << guestAddress;
