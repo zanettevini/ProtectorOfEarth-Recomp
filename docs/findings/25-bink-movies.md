@@ -16,6 +16,10 @@ went straight on. The maintainer saw the same on Windows (2026-12-01).
 - `BEN10_TRACE_CALLS=0xADDR,...` (src/diagnostics/call_trace.cpp) logs the
   arguments and return value of up to 8 game functions; it was used on the
   player's init, the IOP module loader and `Play`.
+- Stack samples of the running game with gdb (`thread apply all bt`,
+  25 samples during a movie) showed where the game thread spent its time
+  (cause 9). Screenshots: raylib's F12 key, sent with xdotool to the port
+  running on Xvfb.
 - The causes came one after the other: each fix let the player go one step
   further and fail at the next. They are listed in s.4 in that order.
 
@@ -94,6 +98,25 @@ went straight on. The maintainer saw the same on Windows (2026-12-01).
    player's open function (`0x001A9120` loop) waited for that read
    forever. `ben10_poe.toml` now binds `0x001C7A30` to the runtime's
    `sceSifSendCmd` too (it does not block, so it serves both).
+8. **The player's clock stood still.** Its millisecond timer
+   (`0x001B3790`) is COP0 Count / 294,912 (Count runs at the EE clock;
+   it adds 0x38E4 ms when Count wraps). The recompiler translated
+   `MFC0 Count` as a read of a context field nothing ever advanced.
+   Patch 0084: Count reads the EE scheduler's cycle counter.
+9. **Waiting for the next frame took far too long in PS2 time.** The
+   player's frame loop (`FUN_00117960`, from `0x001179D0`) asks the Bink
+   wait function (`FUN_001aa828`, name TBD; 1 = the next frame is not due
+   yet) up to 50,000 times without yielding. Each turn is a few hundred
+   EE cycles on the PS2 but the generated code charges only the
+   scheduler's 8 cycles per call, so the PS2 clock (the timer, VBlank, the
+   IOP and its sound) crawled while the host spun: on Linux 21 of 25 stack
+   samples of the game thread were in this loop, and the movies ran at a
+   few frames per second with choppy sound (the maintainer saw the same on
+   Windows: black picture, audio at a very low rate). The port's override
+   `src/overrides/bink_wait.cpp` charges 73,728 EE cycles (0.25 ms) for
+   each "not yet" (`BEN10_BINK_WAIT_STEP`), the way `draw_wait.cpp` does
+   for the frame-DMA wait (findings/20 s.8). The scheduler still holds
+   each VBlank until its real-time deadline.
 
 ## 5. The cores' PCM input (sceSdBlockTrans)
 
@@ -120,29 +143,33 @@ went straight on. The maintainer saw the same on Windows (2026-12-01).
 
 ## 6. Result
 
-Linux debug build, 2 cores, `BEN10_GAME_PRINT=1`, 2026-12-02:
+Linux debug build, 2 cores, `BEN10_GAME_PRINT=1`:
 
-- Before: `CBinkPlayer::playing full screen movie` and nothing else; the
-  game went on without the movie (before the fixes of s.4) or, part way
-  through them, stayed on a black screen in the movie.
-- After: the player prints `Play(ESRB.BIK)`, `Playing...`, `Stopping...`,
-  `Stopped`, then the same for `Legal.BIK` and `CN.BIK`: the logos run to
-  their end one after the other. The module's audio transfer runs (one
-  refill request from the IOP every 10.7 ms of SPU2 time, answered by the
-  EE), the EE's read requests continue to the end of each file.
-- The picture stays black and the audio halves the EE sends are all zero
-  in this build: the movies run at 3-4 frames per second here (the
-  player prints `Dropped Frame` for nearly every frame). Whether the
-  picture and the sound come out at full speed is not known yet.
+- Before (2026-12-01): `CBinkPlayer::playing full screen movie` and the
+  game went on without the movie.
+- With causes 1-7 fixed (2026-12-02): the logos ran to their end, but at
+  3-4 frames per second, black (the player printed `Dropped Frame` for
+  nearly every frame) and silent.
+- With 8 and 9 fixed (2026-12-03): `Play`, `Playing...`, `Stopped` for
+  `ESRB.BIK`, `Legal.BIK`, `CN.BIK`, `D3.BIK` and `HVSIntro.BIK`, no
+  `Dropped Frame`. Screenshots of the port show the ESRB screen, the legal
+  text and the Cartoon Network logo animation. The sound output
+  (`BEN10_AUDIO_DUMP`) has the logos' sound from the Cartoon Network logo
+  on; in 28 s of it, 84 of 2,800 10-ms windows are silent, in two
+  stretches (0.3 s and 0.5 s) at the joins between movies.
 - Disc data: all 69 Bink files in `GAME.WAD` are 640x448 with one audio
   track (header fields at +0x14/+0x18 and +0x28).
-- Tests: `ben10_audio_tests` 17/17 (two new `Spu2Input` tests).
+- Tests: `ben10_audio_tests` 17/17 (two new `Spu2Input` tests); ps2xTest
+  455/455 (a new code generator test for Count).
 
 ## 7. Open
 
-- Picture and sound at full speed (the maintainer, on Windows). If the
-  picture stays black there too: how the player puts its frames on the
-  screen (name TBD) is not studied yet.
+- The story cutscenes and the Windows build (the maintainer).
+- How the player puts its frames on the screen (textured sprites, seen
+  in stack samples) is not studied.
+- Other busy-wait loops in the game may undercount PS2 time the same way
+  (cause 9); a general fix would charge each generated block its real
+  cycle cost.
 - The module's alarm (IOP to EE opcode 4, period set by EE opcode 3) was
   not seen in the Linux runs; what the EE does with it is not known.
 - Opcodes 0 and 2 of the module and the EE handler's opcodes are named

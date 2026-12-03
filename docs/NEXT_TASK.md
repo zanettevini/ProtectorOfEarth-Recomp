@@ -11,12 +11,13 @@
    the SPU2 on the IOP's clock; findings/23 s.7); the maintainer reports
    the sound good on Windows. Reverb added (findings/24); the maintainer
    reports it working (2026-12-02). The Bink movies were skipped
-   (KNOWN_ISSUES B21, findings/25): fixed through patches 0078-0083, an
-   `isceSifSendCmd` binding in `ben10_poe.toml` and the cores' PCM input
-   (`sceSdBlockTrans`) in libsd and the SPU2 model; the logos now run to
-   their end on Linux, but at 3-4 fps there, black and silent. **Now:**
-   the maintainer runs codegen and the clang-cl build, then watches the
-   logos and the cutscene after New Game (picture and sound); then D18
+   (KNOWN_ISSUES B21, findings/25): fixed through patches 0078-0084, an
+   `isceSifSendCmd` binding in `ben10_poe.toml`, the cores' PCM input
+   (`sceSdBlockTrans`) in libsd and the SPU2 model, and the frame wait
+   override `src/overrides/bink_wait.cpp`; on Linux the logos now play
+   with picture and sound. **Now:** the maintainer runs codegen and the
+   clang-cl build, then watches the logos and the cutscene after New
+   Game; then D18
    step 3 (ALASD native), agreed for after the reverb.
    Step 3: ALASD as a native service (findings/22 s.8), compared with
    step 2's libsd calls (`BEN10_TRACE_LIBSD=1`).

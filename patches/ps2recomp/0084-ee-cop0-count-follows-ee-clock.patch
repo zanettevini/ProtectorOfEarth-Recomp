@@ -1,0 +1,144 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] EE: COP0 Count follows the EE cycle counter
+
+What broke:
+  MFC0 $9 (Count) was translated as a read of ctx->cop0_count, a field
+  nothing ever advanced. On the PS2, Count increments once per EE cycle
+  (294.912 MHz); games use it as a fine timer. A timer built on it stood
+  still.
+
+How it was found:
+  Protector of Earth Recomp, findings/25 s.6: the Bink movie player's
+  millisecond timer (game function 0x001B3790) is Count / 294912. With
+  Count frozen the player's frame clock did not advance and the movies
+  crawled.
+
+The fix:
+  - The recompiler emits runtime->readCop0Count(ctx) for MFC0 Count and
+    runtime->writeCop0Count(ctx, value) for MTC0 Count.
+  - PS2Runtime keeps Count as the low 32 bits of the EE scheduler's cycle
+    counter (the clock the EE timers, VBlank and the IOP already follow)
+    plus an offset MTC0 sets. ctx->cop0_count is kept current for the
+    debug panel.
+  - EeScheduler::eeCycle() exposes the counter.
+  - A code generator test checks both translations.
+
+How it was checked:
+  ps2xTest passes (new test included); the regenerated game function
+  0x001B3790 reads the runtime's clock and the movie timer advances.
+
+--- a/ps2xRecomp/src/lib/cop0_translator.cpp
++++ b/ps2xRecomp/src/lib/cop0_translator.cpp
+@@ -44,7 +44,9 @@
+             case COP0_REG_BADVADDR:
+                 return fmt::format("SET_GPR_S32(ctx, {}, (int32_t)ctx->cop0_badvaddr);", rt);
+             case COP0_REG_COUNT:
+-                return fmt::format("SET_GPR_S32(ctx, {}, (int32_t)ctx->cop0_count);", rt);
++                // Count runs at the EE clock: read it from the scheduler's
++                // cycle counter (nothing else ever advanced ctx->cop0_count).
++                return fmt::format("SET_GPR_S32(ctx, {}, (int32_t)runtime->readCop0Count(ctx));", rt);
+             case COP0_REG_ENTRYHI:
+                 return fmt::format("SET_GPR_S32(ctx, {}, (int32_t)ctx->cop0_entryhi);", rt);
+             case COP0_REG_COMPARE:
+@@ -94,7 +96,7 @@
+             case COP0_REG_BADVADDR:
+                 return "// MTC0 to BADVADDR register ignored (read-only)";
+             case COP0_REG_COUNT:
+-                return fmt::format("ctx->cop0_count = GPR_U32(ctx, {});", rt);
++                return fmt::format("runtime->writeCop0Count(ctx, GPR_U32(ctx, {}));", rt);
+             case COP0_REG_ENTRYHI:
+                 return fmt::format("ctx->cop0_entryhi = GPR_U32(ctx, {}) & 0xC00000FF;", rt);
+             case COP0_REG_COMPARE:
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -403,6 +403,10 @@
+     const EeScheduler &eeScheduler() const;
+     void postEeEvent(EeEvent event);
+     bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
++    // COP0 Count (MFC0/MTC0 $9): increments once per EE cycle (294.912 MHz),
++    // so it follows the scheduler's EE cycle counter; MTC0 sets an offset.
++    uint32_t readCop0Count(R5900Context *ctx) noexcept;
++    void writeCop0Count(R5900Context *ctx, uint32_t value) noexcept;
+     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
+ 
+     struct EeExitHandlerRegistration
+@@ -510,6 +514,7 @@
+     VU1Interpreter m_vu1{VU1Interpreter::Unit::VU1};
+     R5900Context m_cpuContext;
+     std::unique_ptr<EeScheduler> m_eeScheduler;
++    uint32_t m_cop0CountOffset = 0u; // Count - low 32 bits of the EE cycle counter
+     mutable std::mutex m_eeKernelStateMutex;
+     std::unordered_map<int, std::vector<EeExitHandlerRegistration>> m_eeExitHandlers;
+     std::unordered_map<uint32_t, uint32_t> m_eeSyscallOverrides;
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -279,6 +279,8 @@
+     void requestStop();
+     void postEvent(EeEvent event);
+     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
++    // EE cycles counted since reset (the clock timers, VBlank and the IOP follow).
++    [[nodiscard]] uint64_t eeCycle() const noexcept { return m_eeCycle; }
+     void accountCycles(uint32_t cycles) noexcept;
+     [[nodiscard]] bool isExecutingGuest() const noexcept;
+ 
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2259,6 +2259,24 @@
+     return m_eeScheduler->checkpointDue(cycles);
+ }
+ 
++uint32_t PS2Runtime::readCop0Count(R5900Context *ctx) noexcept
++{
++    if (!m_eeScheduler)
++        return ctx ? ctx->cop0_count : 0u;
++    const uint32_t count = static_cast<uint32_t>(m_eeScheduler->eeCycle()) + m_cop0CountOffset;
++    if (ctx)
++        ctx->cop0_count = count; // kept current for the debug panel
++    return count;
++}
++
++void PS2Runtime::writeCop0Count(R5900Context *ctx, uint32_t value) noexcept
++{
++    if (m_eeScheduler)
++        m_cop0CountOffset = value - static_cast<uint32_t>(m_eeScheduler->eeCycle());
++    if (ctx)
++        ctx->cop0_count = value;
++}
++
+ [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
+ {
+     const uint64_t currentTick = m_eeScheduler->currentVSyncTick();
+--- a/ps2xTest/src/code_generator_tests.cpp
++++ b/ps2xTest/src/code_generator_tests.cpp
+@@ -992,6 +992,31 @@
+             t.IsTrue(mtc0Code.find("Unhandled COP0") == std::string::npos, "MTC0 should not hit unhandled COP0 path");
+         });
+ 
++        tc.Run("COP0 Count reads and writes go through the runtime's EE clock", [](TestCase &t) {
++            // Count increments once per EE cycle; ctx->cop0_count was never
++            // advanced, so a game timer built on it stood still.
++            CodeGenerator gen({}, {});
++
++            Instruction mfc0{};
++            mfc0.opcode = OPCODE_COP0;
++            mfc0.rs = COP0_MF;
++            mfc0.rt = 16;
++            mfc0.rd = COP0_REG_COUNT;
++            const std::string readCode = gen.translateInstruction(mfc0);
++            t.IsTrue(readCode.find("SET_GPR_S32(ctx, 16") != std::string::npos, "MFC0 Count should write to rt");
++            t.IsTrue(readCode.find("runtime->readCop0Count(ctx)") != std::string::npos,
++                     "MFC0 Count should read the runtime's clock but got: " + readCode);
++
++            Instruction mtc0{};
++            mtc0.opcode = OPCODE_COP0;
++            mtc0.rs = COP0_MT;
++            mtc0.rt = 9;
++            mtc0.rd = COP0_REG_COUNT;
++            const std::string writeCode = gen.translateInstruction(mtc0);
++            t.IsTrue(writeCode.find("runtime->writeCop0Count(ctx, GPR_U32(ctx, 9))") != std::string::npos,
++                     "MTC0 Count should set the runtime's clock but got: " + writeCode);
++        });
++
+         tc.Run("FCR access uses CFC1/CTC1", [](TestCase &t) {
+             CodeGenerator gen({}, {});
+ 
