@@ -279,6 +279,57 @@ add_custom_target(ben10_codegen
     VERBATIM)
 
 # ---------------------------------------------------------------------------
+# paraLLEl-GS: the GS on the GPU through Vulkan (decision D4, findings/27)
+# ---------------------------------------------------------------------------
+# Off by default: the CPU GS stays the one the game uses and the reference
+# for image comparisons until the GPU one matches it. With the option on,
+# configure downloads paraLLEl-GS (LGPL-3.0+, Arntzen Software AS) and the
+# parts of Granite (its Vulkan layer, MIT) a standalone build needs, each
+# pinned to a commit, into the build folder (never into the repository),
+# and src/gs/pgs_mirror.cpp feeds it the game's GIF data beside the CPU GS.
+# The shaders come precompiled with paraLLEl-GS (gs/shaders/slangmosh.hpp):
+# no shader compiler is needed. A Vulkan 1.3 driver is needed at run time.
+option(BEN10_PARALLEL_GS "Build paraLLEl-GS (Vulkan GS) beside the CPU GS (D4, findings/27)" OFF)
+if(BEN10_PARALLEL_GS)
+    include(FetchContent)
+    # paraLLEl-GS itself, without its submodules: only two of Granite's 18
+    # submodules are needed, fetched below into the paths it expects.
+    FetchContent_Declare(parallel_gs
+        GIT_REPOSITORY https://github.com/Arntzen-Software/parallel-gs.git
+        GIT_TAG        cc6184af7e0c03da603045ca371ffa5dae9b0655
+        GIT_SUBMODULES ""
+        SOURCE_SUBDIR  no-cmake-here) # populate only; added by hand below
+    FetchContent_MakeAvailable(parallel_gs)
+    # Granite at the commit paraLLEl-GS records for its submodule.
+    FetchContent_Declare(pgs_granite
+        GIT_REPOSITORY https://github.com/Themaister/Granite.git
+        GIT_TAG        16e7395f6a4858c1783dbf6f521f90b9d5f82ac5
+        GIT_SUBMODULES ""
+        SOURCE_DIR     "${parallel_gs_SOURCE_DIR}/Granite"
+        SOURCE_SUBDIR  no-cmake-here)
+    FetchContent_MakeAvailable(pgs_granite)
+    # Granite's Vulkan loader and headers, at the commits Granite records.
+    FetchContent_Declare(pgs_volk
+        GIT_REPOSITORY https://github.com/zeux/volk.git
+        GIT_TAG        47cddf7ed97b94118a08aacb548a411188e016cc
+        SOURCE_DIR     "${parallel_gs_SOURCE_DIR}/Granite/third_party/volk"
+        SOURCE_SUBDIR  no-cmake-here)
+    FetchContent_Declare(pgs_vulkan_headers
+        GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+        GIT_TAG        11d6898377797e07dbd543aaaa367e4465074597
+        SOURCE_DIR     "${parallel_gs_SOURCE_DIR}/Granite/third_party/khronos/vulkan-headers"
+        SOURCE_SUBDIR  no-cmake-here)
+    FetchContent_MakeAvailable(pgs_volk pgs_vulkan_headers)
+
+    # A library build: no window system, no runtime shader compiler.
+    set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
+    # paraLLEl-GS picks the static C runtime when none is set; the game uses
+    # the DLL one (CMake's default), and the two cannot be linked together.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    add_subdirectory("${parallel_gs_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/parallel-gs" EXCLUDE_FROM_ALL)
+endif()
+
+# ---------------------------------------------------------------------------
 # The game
 # ---------------------------------------------------------------------------
 file(GLOB BEN10_GENERATED_SOURCES CONFIGURE_DEPENDS
@@ -301,6 +352,9 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
     if(NOT TARGET ben10_vu1_native)
         list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/vu/vu1_native_install\\.cpp$")
     endif()
+    # The paraLLEl-GS side (src/gs/pgs_*) is the ben10_pgs object library
+    # below, built only with BEN10_PARALLEL_GS.
+    list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/gs/pgs_[^/]*\\.cpp$")
 
     add_executable(ben10_poe
         ${BEN10_GENERATED_SOURCES}
@@ -313,6 +367,26 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
     target_link_libraries(ben10_poe PRIVATE ben10_vu_core ben10_spu2 ps2_runtime)
     if(TARGET ben10_vu1_native)
         target_link_libraries(ben10_poe PRIVATE ben10_vu1_native)
+    endif()
+    if(BEN10_PARALLEL_GS)
+        # The paraLLEl-GS side is a static library of its own, linking
+        # paraLLEl-GS privately, so that Granite's include folders and
+        # definitions reach only its two files and not the 21,000 generated
+        # ones (whose flags, and so whose objects, stay the same with the
+        # option on or off). The mirror file only registers a game override,
+        # which nothing calls: the linker is told to keep it through one
+        # symbol it defines (ben10_pgs_mirror_anchor).
+        add_library(ben10_pgs STATIC
+            "${CMAKE_SOURCE_DIR}/src/gs/pgs_device.cpp"
+            "${CMAKE_SOURCE_DIR}/src/gs/pgs_mirror.cpp")
+        target_include_directories(ben10_pgs PRIVATE "${CMAKE_SOURCE_DIR}/src")
+        target_link_libraries(ben10_pgs PRIVATE parallel-gs ps2_runtime)
+        target_link_libraries(ben10_poe PRIVATE ben10_pgs)
+        if(MSVC)
+            target_link_options(ben10_poe PRIVATE "/INCLUDE:ben10_pgs_mirror_anchor")
+        else()
+            target_link_options(ben10_poe PRIVATE "-Wl,--undefined=ben10_pgs_mirror_anchor")
+        endif()
     endif()
 
     # Like ps2EntryRunner: merges ~32 generated files per compilation unit and

@@ -49,6 +49,13 @@ Each decision: what, why, alternatives, and status
   early run on an AMD RDNA GPU on Windows (KNOWN_ISSUES R2). It comes in
   behind an option, with the current CPU GS as the default and the
   reference for image comparisons until it matches.
+- **Steps**: 1. built behind `BEN10_PARALLEL_GS` and run beside the CPU GS
+  as a mirror that compares their pictures (`BEN10_GS_GPU=mirror`); 2. the
+  window shows paraLLEl-GS's picture; 3. paraLLEl-GS answers everything
+  the CPU GS does (reads of GS memory, local-to-host transfers, GS events)
+  and the CPU GS is off. Step 1 done on Linux (2026-12-03,
+  [findings/27](findings/27-parallel-gs-mirror.md)): licence LGPL-3.0+
+  confirmed, pinned at commit `cc6184af`.
 - **Why**: Vulkan, LGPL-3.0, already integrated in a Windows port.
 - **Risk**: AMD drivers. See [KNOWN_ISSUES](KNOWN_ISSUES.md).
 - See [findings/05](findings/05-vulkan-renderer.md).

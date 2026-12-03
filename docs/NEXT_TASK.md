@@ -26,7 +26,15 @@
    0085 resets the submodule), then checks the logos, skipping them, the
    cutscene after New Game, and the sound in the menus and the first level
    (`BEN10_NATIVE_ALASD=0` gives the interpreted driver for comparison).
-   **Then:** D4 (the GS in Vulkan through paraLLEl-GS), accepted.
+   D4 step 1 done on Linux ([findings/27](findings/27-parallel-gs-mirror.md)):
+   paraLLEl-GS builds behind `BEN10_PARALLEL_GS` and runs beside the CPU
+   GS (`BEN10_GS_GPU=mirror`), comparing their pictures; on lavapipe the
+   boot screens and the movie match except for dithering and text edges
+   (KNOWN_ISSUES B22). **Now (same Windows build):** configure with
+   `-DBEN10_PARALLEL_GS=ON`, run the mirror on the AMD GPU (KNOWN_ISSUES
+   R2) through the menus and the first level, and send the `[gs-gpu]`
+   lines and the pictures. **Then:** dithering and text edges against
+   PCSX2's picture; D4 step 2 (the window shows paraLLEl-GS's picture).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).
 

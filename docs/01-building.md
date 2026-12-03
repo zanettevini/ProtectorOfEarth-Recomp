@@ -175,6 +175,19 @@ The game reaches its first level, but runs at about 5-6 frames per second
 (KNOWN_ISSUES B13). Set `BEN10_FPS_LOG=1` to print the frame rate about once
 a second (findings/19 s.2).
 
+### The GPU GS (optional, D4)
+
+Configure with `-DBEN10_PARALLEL_GS=ON` (for example
+`cmake --preset windows-clang -DBEN10_PARALLEL_GS=ON`) to build
+paraLLEl-GS, the GS on the GPU through Vulkan, beside the CPU GS. Configure
+then downloads paraLLEl-GS and its Vulkan layer (internet needed once); the
+game's generated code is not rebuilt for it. A Vulkan 1.3 driver is needed.
+Run with `BEN10_GS_GPU=mirror`: the game still shows the CPU GS's picture,
+and every 5 seconds the log compares the two (`[gs-gpu] check ...`);
+`BEN10_GS_GPU_DUMP=<folder>` also saves the pictures, and
+`BEN10_GS_GPU_CHECK_EVERY=<VBlanks>` changes the interval
+(findings/27).
+
 ## 7. Tests
 
 No game needed.

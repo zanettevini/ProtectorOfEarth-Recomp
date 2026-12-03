@@ -116,6 +116,14 @@ game) and the [README](../README.md#-going-native) board.
   first level, its 1,299 state-changing libsd calls are the same as the
   interpreted module's, in order; the music streams read the disc
   natively. Windows untested.
+- paraLLEl-GS, the GS on the GPU (D4 step 1, findings/27): built behind
+  the CMake option `BEN10_PARALLEL_GS` (off by default; fetched at a
+  pinned commit) and run beside the CPU GS with `BEN10_GS_GPU=mirror`,
+  which feeds it the same GIF packets, scans out at each VBlank and
+  compares both GS memories. On Linux (lavapipe, no GPU) its scanouts show
+  the boot screens and the intro movie; the CPU and GPU buffers differ
+  only in dithering and at text edges (KNOWN_ISSUES B22). Windows and AMD
+  (R2) untested.
 
 ## Tests run
 
@@ -123,6 +131,7 @@ game) and the [README](../README.md#-going-native) board.
 |---|---|---|
 | `ctest` (109 cases: 102 instruction + 2 memory layout active, 5 disabled on purpose, findings/14 s.8) | Linux, GCC 13 | **104/104 pass** |
 | `ctest --preset linux-tests` with patch 0085 (all suites, 126 cases, 5 disabled on purpose) | Linux, GCC 13 | **121/121 pass** (2026-12-03) |
+| paraLLEl-GS mirror against the CPU GS (boot screens, intro movie; two runs) | Linux, lavapipe | same numbers in both runs; 0 packets cut inside a GIFtag; displayed buffer mean difference 0.02-8.3 per channel (findings/27 s.5) |
 | Native ALASD against the interpreted module, the same scripted run (boot, menus, first level) | Linux, Xvfb | the 1,299 state-changing libsd calls identical in order; stream transfers in the same per-stream shares (findings/26 s.7) |
 | PS2Recomp's own `ps2x_tests` with patches 0001-0085 (built separately) | Linux, GCC 13 | **455/455 pass** (run from `ps2xTest/` or the submodule root; patch 0078 moves one test's heap bound, findings/25) |
 | `ben10_audio_tests` (the SPU2 model: ADPCM, envelope, voices, mix, reverb, PCM input) | Linux, GCC 13 | **17/17 pass** (findings/23-25) |

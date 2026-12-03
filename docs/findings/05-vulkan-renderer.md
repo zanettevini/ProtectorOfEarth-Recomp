@@ -35,6 +35,6 @@ PC improvements (resolution, widescreen) come later, behind options.
 
 ## 5. Open
 
-- Confirm the licence in paraLLEl-GS's official repository (the source
-  consulted was a mirror and BT2's credits).
-- Read the integration interface (how BT2 feeds GIF packets to it).
+- ~~Confirm the licence in paraLLEl-GS's official repository~~: LGPL-3.0
+  or later ([27](27-parallel-gs-mirror.md) s.2).
+- ~~Read the integration interface~~: [27](27-parallel-gs-mirror.md) s.2-4.

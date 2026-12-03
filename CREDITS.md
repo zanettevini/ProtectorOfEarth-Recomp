@@ -22,6 +22,8 @@ this project's.
 |---|---|---|
 | [PS2Recomp](https://github.com/ran-j/PS2Recomp) (ran-j and contributors) | the recompiler and runtime (submodule `thirdparty/PS2Recomp`); `tools/ghidra_scripts/ExportPS2Functions.java` is a copy of its script, with one pass added (docs/findings/18 s.6); the port's VU model `src/vu/core/` was imported from its VU interpreter as patched by `patches/ps2recomp/0001-0074` (`tools/vu_core_import`, docs/findings/21 s.35) | GPL-3.0 |
 | [GoogleTest](https://github.com/google/googletest) | automated tests (fetched by CMake) | BSD-3-Clause |
+| [paraLLEl-GS](https://github.com/Arntzen-Software/parallel-gs) (Hans-Kristian Arntzen, Runar Heyer; Arntzen Software AS) | the GS on the GPU through Vulkan compute shaders, only with the CMake option `BEN10_PARALLEL_GS` (fetched by CMake at a pinned commit, not in the repository; docs/findings/27) | LGPL-3.0-or-later |
+| [Granite](https://github.com/Themaister/Granite) (Hans-Kristian Arntzen), with [volk](https://github.com/zeux/volk) and the [Vulkan headers](https://github.com/KhronosGroup/Vulkan-Headers) | paraLLEl-GS's Vulkan layer (same option, fetched the same way) | MIT; MIT; Apache-2.0 |
 | PS2Recomp's dependencies (ELFIO, toml11, fmt, libdwarf, rabbitizer, raylib...) | fetched by PS2Recomp's CMake | each project's own |
 
 ## References (read, not copied)
@@ -33,6 +35,6 @@ this project's.
 | Near (byuu), with credit to nocash and Ryphecha | the closed-form fit of the SPU interpolation table that `src/audio/spu2/spu2_gauss.cpp` evaluates (as documented in PCSX2's `interpolate_table.h`) |
 | [PS2SDK](https://github.com/ps2dev/ps2sdk) | the open-source libcdvd/libsif, used to recognise the Sony library functions in the stripped executable (docs/findings/15) |
 | [Mind over Recomp](https://github.com/Maxilure/MindOver-Recomp) (Maxilure) | the repository organisation, the AGENTS.md rules and the `native_progress.py` board idea (GPL-3.0) |
-| [Gitaroo Man Native](https://github.com/erinxocon/gitaroo-man-native), [BT2 Recomp](https://github.com/oric212/BT2-Recomp), [BT3-Recomp](https://github.com/z3xox/BT3-Recomp) | other PS2 ports built with PS2Recomp (docs/findings/02) |
+| [Gitaroo Man Native](https://github.com/erinxocon/gitaroo-man-native), [BT2 Recomp](https://github.com/oric212/BT2-Recomp), [BT3-Recomp](https://github.com/z3xox/BT3-Recomp) | other PS2 ports built with PS2Recomp (docs/findings/02); BT2 Recomp's paraLLEl-GS integration was read to learn how to feed it (docs/findings/27) |
 | [Ghidra](https://github.com/NationalSecurityAgency/ghidra) and [ghidra-emotionengine-reloaded](https://github.com/chaoticgd/ghidra-emotionengine-reloaded) | executable analysis (Apache-2.0) |
 | [The Cutting Room Floor](https://tcrf.net/) | the game's debug options (docs/findings/03) |
