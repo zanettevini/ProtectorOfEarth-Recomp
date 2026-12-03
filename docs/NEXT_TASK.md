@@ -15,12 +15,18 @@
    `isceSifSendCmd` binding in `ben10_poe.toml`, the cores' PCM input
    (`sceSdBlockTrans`) in libsd and the SPU2 model, and the frame wait
    override `src/overrides/bink_wait.cpp`; on Linux the logos now play
-   with picture and sound. **Now:** the maintainer runs codegen and the
-   clang-cl build, then watches the logos and the cutscene after New
-   Game; then D18
-   step 3 (ALASD native), agreed for after the reverb.
-   Step 3: ALASD as a native service (findings/22 s.8), compared with
-   step 2's libsd calls (`BEN10_TRACE_LIBSD=1`).
+   with picture and sound. After the last movie the game stopped in the
+   module loader's bind: fixed by `src/overrides/iop_module_unload.cpp`
+   (findings/25 s.8). D18 step 3 done on Linux
+   ([findings/26](findings/26-alasd-native.md)): ALASD is the port's own
+   code (`src/iop/alasd_native.cpp`, patch 0085); from boot to the first
+   level its 1,299 state-changing libsd calls match the interpreted
+   module's call by call, and the music streams read the disc natively.
+   **Now:** the maintainer runs codegen and a full clang-cl build (patch
+   0085 resets the submodule), then checks the logos, skipping them, the
+   cutscene after New Game, and the sound in the menus and the first level
+   (`BEN10_NATIVE_ALASD=0` gives the interpreted driver for comparison).
+   **Then:** D4 (the GS in Vulkan through paraLLEl-GS), accepted.
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).
 

@@ -67,11 +67,11 @@ The game's code is already translated to C++. What is still emulated is the **PS
 | Main menu | ✅ | memory card found (libmc bound), save created, title screen and main menu (findings/18) |
 | Playable level | 🔧 | the first two levels played to the end on Windows (findings/20 s.43); the first level runs at the game's own 30 fps, fights included, with clang-cl (29-31, one short dip to 27; findings/19 s.12) |
 
-**PS2 pieces replaced by the port's own code: 13 of 27 (48%)** `▰▰▰▰▰▱▱▱▱▱`
+**PS2 pieces replaced by the port's own code: 15 of 27 (56%)** `▰▰▰▰▰▰▱▱▱▱`
 
 | PS2 piece | Replaced | Becomes |
 |---|---|---|
-| IOP modules | `▰▰▱▱▱▱▱▱▱▱` 2 / 9 | port services answering each request (RPC) of the game, without running the IRX |
+| IOP modules | `▰▰▰▰▱▱▱▱▱▱` 4 / 9 | port services answering each request (RPC) of the game, without running the IRX |
 | VU microprograms | `▰▰▰▰▰▰▰▰▰▰` 9 / 9 | C++ translated at build time from the .DVP.ovlytab table (findings/11), run on the port's own VU model, src/vu/core (findings/21 s.35) |
 | Graphics (GS) | `▱▱▱▱▱▱▱▱▱▱` 0 / 4 | the port's Vulkan renderer |
 | Sound | `▰▰▰▰▰▰▰▰▰▰` 2 / 2 | each audio frame straight to the PC's output |

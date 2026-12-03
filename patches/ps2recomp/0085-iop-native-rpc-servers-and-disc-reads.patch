@@ -1,0 +1,298 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] IOP: native RPC servers, and disc reads for native code
+
+What was missing:
+  Patch 0076 lets a program answer an IOP *library's* imports natively.
+  A program that rewrites a whole IOP *module* natively (an RPC server the
+  EE calls with sceSifCallRpc, which reads the disc itself) had no way to
+  take the module's SID or to read the disc the IOP sees.
+
+How it was found:
+  Protector of Earth Recomp, decision D18 step 3: the game's sound driver
+  ALASD (RPC SID 0x01212121) becomes the port's own code. It serves the
+  EE's RPC calls and streams music from the disc (through CDARB on the
+  PS2).
+
+The change:
+  - registerNativeRpcServer(sid, handler): IopEmulator::handleRpc gives
+    the call to the native handler (EE send bytes in, reply bytes out to
+    the EE's receive buffer, zero-padded) before any guest server of the
+    same SID; hasRpcServer reports the SID as served. The handler gets a
+    NativeImportCall context (IOP memory, cycles, timed callbacks).
+  - NativeImportCall::readDisc(lsn, sectors, destination): reads disc
+    sectors into host memory through cdvdman's reader (disc image or the
+    virtual disc); IopCdvd::readDisc exposes it, and the sector reading
+    moves into a helper shared with sceCdRead.
+  - NativeImportCall::allocateMemory / freeMemory / maxFreeMemory: IOP RAM
+    from the same allocator sysmem uses, for native modules that keep
+    buffers the EE writes into by SIF DMA.
+  No behaviour changes for programs that register nothing.
+
+How it was checked:
+  The port's native ALASD serves the game's sound calls through it;
+  ps2xTest passes.
+
+--- a/ps2xIOP/include/ps2x/iop/iop_native_imports.h
++++ b/ps2xIOP/include/ps2x/iop/iop_native_imports.h
+@@ -9,11 +9,17 @@
+ // accesses IOP RAM, sets the return value and may schedule a call of a guest
+ // function (a callback the module registered) a little later, as hardware
+ // interrupt handlers would run.
++//
++// Native RPC servers: a program can also serve an IOP module's RPC server
++// (a SID the EE calls with sceSifCallRpc) itself. The handler gets the
++// EE's send buffer and fills the reply; the module's own server, if it is
++// loaded and registers the same SID, is no longer called.
+ 
+ #include <cstddef>
+ #include <cstdint>
+ #include <functional>
+ #include <string_view>
++#include <vector>
+ 
+ namespace ps2x::iop
+ {
+@@ -35,6 +41,29 @@
+         // $gp of the call that scheduled it.
+         virtual void scheduleNativeCall(std::function<void(NativeImportCall &)> callback, uint64_t delayCycles) = 0;
+         [[nodiscard]] virtual uint64_t cycles() const = 0;
++        // Reads whole 2048-byte sectors from the disc the IOP reads
++        // (cdvdman's view: the disc image, or the virtual disc built from the
++        // game's files) into host memory.
++        [[nodiscard]] virtual bool readDisc(uint32_t lsn, uint32_t sectors, void *destination)
++        {
++            (void)lsn;
++            (void)sectors;
++            (void)destination;
++            return false;
++        }
++        // IOP RAM from the IOP's allocator (as sysmem's AllocSysMemory /
++        // FreeSysMemory / QueryMaxFreeMemSize serve modules): 0 on failure.
++        [[nodiscard]] virtual uint32_t allocateMemory(uint32_t size)
++        {
++            (void)size;
++            return 0u;
++        }
++        virtual bool freeMemory(uint32_t address)
++        {
++            (void)address;
++            return false;
++        }
++        [[nodiscard]] virtual uint32_t maxFreeMemory() const { return 0u; }
+     };
+ 
+     // Returns true when it handled the ordinal; false lets the call go to the
+@@ -45,4 +74,16 @@
+     // (case-insensitive). Call it before the modules that import the library
+     // run; the registry is process-wide.
+     void registerNativeImportLibrary(std::string_view library, NativeImportHandler handler);
++
++    // Serves one RPC call: `function` is the EE's function number, `send` the
++    // bytes it sent; `reply` (resized by the handler) goes back to the EE's
++    // receive buffer, zero-padded to its size. The context's argument() reads
++    // 0; its scheduleGuestCall uses $gp 0. Return false to refuse the call
++    // (the EE then sees no server answer).
++    using NativeRpcHandler =
++        std::function<bool(NativeImportCall &context, uint32_t function, const std::vector<uint8_t> &send,
++                            std::vector<uint8_t> &reply)>;
++
++    // Registers (or replaces) the native server of one SID; process-wide.
++    void registerNativeRpcServer(uint32_t sid, NativeRpcHandler handler);
+ }
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.h
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.h
+@@ -39,6 +39,8 @@
+         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu);
+         [[nodiscard]] std::optional<CompletionCallback> takeCompletionCallback() noexcept;
+         [[nodiscard]] std::optional<CdFileLocation> findFile(std::string_view guestPath);
++        // Reads sectors into host memory (no IOP RAM involved).
++        [[nodiscard]] bool readDisc(uint32_t lsn, uint32_t sectors, void *destination);
+ 
+     private:
+         class Impl;
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+@@ -668,6 +668,46 @@
+             return host.readHostFile(node->handle, offset, destination, wanted, bytesRead) && bytesRead == wanted;
+         }
+ 
++    public:
++        // Reads sectors from the disc image, or the virtual disc, into host
++        // memory (byteCount bytes at bytes). Public for IopCdvd::readDisc.
++        bool readToHost(uint32_t lsn, uint32_t sectors, uint8_t *bytes, size_t byteCount)
++        {
++            bool read = false;
++            const std::string imagePath = host.hostPath(HostPathKind::CdImage);
++            if (!imagePath.empty())
++            {
++                if (imageHandle == 0u)
++                    imageHandle = host.openHostFile(imagePath);
++                if (imageHandle != 0u)
++                {
++                    size_t bytesRead = 0u;
++                    read = host.readHostFile(imageHandle,
++                                             static_cast<uint64_t>(lsn) * kSectorSize,
++                                             bytes,
++                                             byteCount,
++                                             bytesRead) &&
++                           bytesRead == byteCount;
++                }
++            }
++
++            if (!read && buildVirtualIso())
++            {
++                read = true;
++                for (uint32_t sector = 0u; sector < sectors; ++sector)
++                {
++                    if (!readVirtualSector(lsn + sector, bytes + static_cast<size_t>(sector) * kSectorSize))
++                    {
++                        read = false;
++                        break;
++                    }
++                }
++            }
++
++            return read;
++        }
++
++    private:
+         bool readSectors(uint32_t lsn, uint32_t sectors, uint32_t destination)
+         {
+             if (sectors == 0u)
+@@ -770,4 +810,14 @@
+     {
+         return m_impl->findFile(guestPath);
+     }
++
++    bool IopCdvd::readDisc(uint32_t lsn, uint32_t sectors, void *destination)
++    {
++        if (sectors == 0u)
++            return true;
++        if (!destination)
++            return false;
++        return m_impl->readToHost(lsn, sectors, static_cast<uint8_t *>(destination),
++                                  static_cast<size_t>(sectors) * kSectorSize);
++    }
+ }
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -76,6 +76,29 @@
+             return registry;
+         }
+ 
++        // Native RPC servers (iop_native_imports.h): SID -> handler.
++        struct NativeRpcRegistry
++        {
++            std::mutex mutex;
++            std::vector<std::pair<uint32_t, NativeRpcHandler>> servers;
++        };
++
++        NativeRpcRegistry &nativeRpcRegistry()
++        {
++            static NativeRpcRegistry registry;
++            return registry;
++        }
++
++        NativeRpcHandler findNativeRpcServer(uint32_t sid)
++        {
++            NativeRpcRegistry &registry = nativeRpcRegistry();
++            std::lock_guard<std::mutex> lock(registry.mutex);
++            for (const auto &entry : registry.servers)
++                if (entry.first == sid)
++                    return entry.second;
++            return {};
++        }
++
+         NativeImportHandler findNativeImportLibrary(std::string_view library)
+         {
+             NativeImportRegistry &registry = nativeImportRegistry();
+@@ -163,12 +186,50 @@
+                 m_impl.pendingGuestCallbacks.emplace(m_impl.totalCycles + delayCycles, std::move(callback));
+             }
+             uint64_t cycles() const override { return m_impl.totalCycles; }
++            bool readDisc(uint32_t lsn, uint32_t sectors, void *destination) override
++            {
++                return m_impl.cdvd.readDisc(lsn, sectors, destination);
++            }
++            uint32_t allocateMemory(uint32_t size) override { return m_impl.memory.allocate(size, 16u); }
++            bool freeMemory(uint32_t address) override { return m_impl.memory.freeAllocation(address); }
++            uint32_t maxFreeMemory() const override { return m_impl.memory.maxFreeMemory(); }
+ 
+         private:
+             Impl &m_impl;
+             CpuState &m_cpu;
+         };
+ 
++        // An RPC call served by a native server: the EE's send bytes in, the
++        // reply out to the EE's receive buffer (zero-padded), as the guest
++        // path in IopRpcBridge::handleRpc does.
++        RpcResult handleNativeRpc(const RpcRequest &request, const NativeRpcHandler &handler)
++        {
++            RpcResult result{};
++            std::vector<uint8_t> send(request.send.size);
++            if (!send.empty() && !host.readGuest(request.send.address, send.data(), send.size()))
++                send.assign(send.size(), 0u);
++            std::vector<uint8_t> reply;
++            CpuState scratch{};
++            NativeCall context(*this, scratch);
++            if (!handler(context, request.function, send, reply))
++                return result;
++            if (request.receive.address != 0u && request.receive.size != 0u)
++            {
++                const size_t copy = std::min<size_t>(reply.size(), request.receive.size);
++                if (copy)
++                    (void)host.writeGuest(request.receive.address, reply.data(), copy);
++                if (copy < request.receive.size)
++                    (void)host.zeroGuest(request.receive.address + static_cast<uint32_t>(copy),
++                                         request.receive.size - static_cast<uint32_t>(copy));
++            }
++            result.handled = true;
++            result.resultAddress = request.receive.address;
++            result.serverDispatchPolicy = ServerDispatchPolicy::Suppress;
++            result.signalNowaitCompletion = true;
++            result.signalCompletion = true;
++            return result;
++        }
++
+         explicit Impl(IopHost &hostRef)
+             : host(hostRef),
+               sysmem(host, memory),
+@@ -871,11 +932,16 @@
+ 
+     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
+     {
++        // A native server for the SID wins over a guest module's server.
++        if (const NativeRpcHandler native = detail::findNativeRpcServer(request.sid))
++            return m_impl->handleNativeRpc(request, native);
+         return m_impl->rpc.handleRpc(request, *m_impl);
+     }
+ 
+     bool IopEmulator::hasRpcServer(uint32_t sid) const noexcept
+     {
++        if (detail::findNativeRpcServer(sid))
++            return true;
+         return m_impl->rpc.hasServer(sid);
+     }
+ 
+@@ -974,6 +1040,21 @@
+ 
+ namespace ps2x::iop
+ {
++    void registerNativeRpcServer(uint32_t sid, NativeRpcHandler handler)
++    {
++        detail::NativeRpcRegistry &registry = detail::nativeRpcRegistry();
++        std::lock_guard<std::mutex> lock(registry.mutex);
++        for (auto &entry : registry.servers)
++        {
++            if (entry.first == sid)
++            {
++                entry.second = std::move(handler);
++                return;
++            }
++        }
++        registry.servers.emplace_back(sid, std::move(handler));
++    }
++
+     void registerNativeImportLibrary(std::string_view library, NativeImportHandler handler)
+     {
+         detail::NativeImportRegistry &registry = detail::nativeImportRegistry();

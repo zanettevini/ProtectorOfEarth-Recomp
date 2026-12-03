@@ -57,6 +57,7 @@
 #include "ps2x/iop/iop_native_imports.h"
 
 #include "audio/spu2_device.h"
+#include "iop/libsd_api.h"
 
 #include <algorithm>
 #include <array>
@@ -82,6 +83,7 @@ namespace ben10::libsd_native
         // =all: every call, and every entry of every batch.
         bool g_trace = false;
         bool g_traceAll = false;
+        bool g_enabled = false; // set by apply() unless BEN10_NATIVE_LIBSD=0
         std::array<std::atomic<uint32_t>, 32> g_traceCounts{};
         constexpr uint32_t kTracePerOrdinal = 40;
 
@@ -320,10 +322,8 @@ namespace ben10::libsd_native
         // preset, adjust echo/delay by the attributes, set EVOL from the
         // depths, write the registers and the area start, optionally clear
         // the area (mode bit 0x100), with effects off while it changes.
-        int32_t setEffectAttr(NativeImportCall &call, int core, uint32_t attrAddress)
+        int32_t setEffectAttrRaw(int core, const uint8_t (&raw)[20])
         {
-            uint8_t raw[20] = {};
-            (void)call.readMemory(attrAddress & kIopRamMask, raw, sizeof(raw));
             auto word = [&](int at) { return raw[at] | (raw[at + 1] << 8) | (raw[at + 2] << 16) | (static_cast<uint32_t>(raw[at + 3]) << 24); };
             auto half = [&](int at) { return static_cast<int16_t>(raw[at] | (raw[at + 1] << 8)); };
             const uint32_t modeField = word(4);
@@ -421,9 +421,18 @@ namespace ben10::libsd_native
             return 0;
         }
 
+        int32_t setEffectAttr(NativeImportCall &call, int core, uint32_t attrAddress)
+        {
+            uint8_t raw[20] = {};
+            (void)call.readMemory(attrAddress & kIopRamMask, raw, sizeof(raw));
+            return setEffectAttrRaw(core, raw);
+        }
+
         // ------------------------------------------------- batches
 
-        int32_t procBatch(NativeImportCall &call, uint32_t batch, uint32_t rets, uint32_t count, uint32_t voices)
+        // readEntry(i, raw) fills the 8 bytes of entry i (false stops).
+        template <typename ReadEntry>
+        int32_t procBatchWith(NativeImportCall &call, ReadEntry readEntry, uint32_t rets, uint32_t count, uint32_t voices)
         {
             int32_t done = 0;
             auto writeRet = [&](uint32_t value) {
@@ -433,7 +442,7 @@ namespace ben10::libsd_native
             for (uint32_t i = 0; i < count; ++i)
             {
                 uint8_t raw[8] = {};
-                if (!call.readMemory((batch & kIopRamMask) + 8u * i, raw, sizeof(raw)))
+                if (!readEntry(i, raw))
                     break;
                 const uint32_t func = raw[0] | (raw[1] << 8);
                 const uint32_t entry = raw[2] | (raw[3] << 8);
@@ -500,6 +509,16 @@ namespace ben10::libsd_native
                 ++done;
             }
             return done;
+        }
+
+        int32_t procBatch(NativeImportCall &call, uint32_t batch, uint32_t rets, uint32_t count, uint32_t voices)
+        {
+            return procBatchWith(
+                call,
+                [&](uint32_t i, uint8_t (&raw)[8]) {
+                    return call.readMemory((batch & kIopRamMask) + 8u * i, raw, sizeof(raw));
+                },
+                rets, count, voices);
         }
 
         // ------------------------------------------------- transfers
@@ -766,9 +785,183 @@ namespace ben10::libsd_native
                 g_trace = true;
                 g_traceAll = std::string_view(t) == "all";
             }
+            g_enabled = true;
             ps2x::iop::registerNativeImportLibrary("libsd", &handle);
             std::fprintf(stderr, "[libsd] native libsd on the port's SPU2 model\n");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The C++ API for the port's own IOP code (libsd_api.h). Each function does
+// what the import of the same name does in handle(): catch the SPU2 up with
+// the IOP clock, act, trace with the same line.
+namespace ben10::libsd
+{
+    using namespace ben10::libsd_native;
+
+    bool enabled() { return g_enabled; }
+
+    int32_t init(Context &ctx, uint32_t flag)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        if ((flag & 1u) == 0u)
+        {
+            spu2Device()->reset();
+            state() = State{};
+            ++g_blockGeneration[0];
+            ++g_blockGeneration[1];
+        }
+        spu2StartOutput();
+        trace(4u, "sceSdInit", flag, 0, 0, 0);
+        return 0;
+    }
+
+    void setParam(Context &ctx, uint16_t entry, uint16_t value)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        libsd_native::setParam(entry, value);
+        trace(5u, "sceSdSetParam", entry, value, 0, 0);
+    }
+
+    uint16_t getParam(Context &ctx, uint16_t entry)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        const uint16_t value = libsd_native::getParam(entry);
+        trace(6u, "sceSdGetParam", entry, 0, 0, value);
+        return value;
+    }
+
+    void setSwitch(Context &ctx, uint16_t entry, uint32_t value)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        libsd_native::setSwitch(entry, value);
+        trace(7u, "sceSdSetSwitch", entry, value, 0, 0);
+    }
+
+    uint32_t getSwitch(Context &ctx, uint16_t entry)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        const uint32_t value = libsd_native::getSwitch(entry);
+        trace(8u, "sceSdGetSwitch", entry, 0, 0, value);
+        return value;
+    }
+
+    void setAddr(Context &ctx, uint16_t entry, uint32_t value)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        libsd_native::setAddr(entry, value);
+        trace(9u, "sceSdSetAddr", entry, value, 0, 0);
+    }
+
+    uint32_t getAddr(Context &ctx, uint16_t entry)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        const uint32_t value = libsd_native::getAddr(entry);
+        trace(10u, "sceSdGetAddr", entry, 0, 0, value);
+        return value;
+    }
+
+    void setCoreAttr(Context &ctx, uint16_t entry, uint32_t value)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        libsd_native::setCoreAttr(entry, value);
+        trace(11u, "sceSdSetCoreAttr", entry, value, 0, 0);
+    }
+
+    int32_t procBatchEx(Context &ctx, const BatchEntry *entries, uint32_t count, uint32_t voices)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        const int32_t done = procBatchWith(
+            ctx,
+            [&](uint32_t i, uint8_t (&raw)[8]) {
+                const BatchEntry &e = entries[i];
+                raw[0] = static_cast<uint8_t>(e.func);
+                raw[1] = static_cast<uint8_t>(e.func >> 8);
+                raw[2] = static_cast<uint8_t>(e.entry);
+                raw[3] = static_cast<uint8_t>(e.entry >> 8);
+                for (int b = 0; b < 4; ++b)
+                    raw[4 + b] = static_cast<uint8_t>(e.value >> (8 * b));
+                return true;
+            },
+            0u, count, voices);
+        trace(16u, "sceSdProcBatchEx", 0u, count, voices, static_cast<uint32_t>(done));
+        return done;
+    }
+
+    int32_t voiceTrans(Context &ctx, uint32_t channel, uint32_t mode, uint32_t iopAddress, uint32_t spuAddress,
+                       uint32_t size)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        const int32_t result = libsd_native::voiceTrans(ctx, channel, mode, iopAddress, spuAddress, size);
+        trace(17u, "sceSdVoiceTrans", channel, spuAddress, size, static_cast<uint32_t>(result));
+        return result;
+    }
+
+    int32_t voiceTransStatus(Context &ctx, uint32_t channel, uint32_t flag)
+    {
+        (void)ctx;
+        (void)channel;
+        (void)flag;
+        return 1; // the copy is done at once (handle(): ordinal 19)
+    }
+
+    int32_t blockTrans(Context &ctx, uint32_t channel, uint32_t mode, uint32_t iopAddress, uint32_t size)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        const int32_t result = libsd_native::blockTrans(ctx, static_cast<int>(channel & 1u), mode, iopAddress, size);
+        trace(18u, "sceSdBlockTrans", channel, mode, size, static_cast<uint32_t>(result));
+        return result;
+    }
+
+    uint32_t blockTransStatus(Context &ctx, uint32_t channel, uint32_t flag)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        const uint32_t result = libsd_native::blockTransStatus(static_cast<int>(channel & 1u));
+        trace(20u, "sceSdBlockTransStatus", channel, flag, 0, result);
+        return result;
+    }
+
+    int32_t setEffectAttr(Context &ctx, int core, const EffectAttr &attr)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        uint8_t raw[20] = {};
+        auto put32 = [&](int at, uint32_t v) {
+            for (int b = 0; b < 4; ++b)
+                raw[at + b] = static_cast<uint8_t>(v >> (8 * b));
+        };
+        put32(0, attr.core);
+        put32(4, attr.mode);
+        put32(8, static_cast<uint16_t>(attr.depthL) | (static_cast<uint32_t>(static_cast<uint16_t>(attr.depthR)) << 16));
+        put32(12, attr.delay);
+        put32(16, attr.feedback);
+        const int32_t result = setEffectAttrRaw(core & 1, raw);
+        if (g_trace)
+        {
+            const CoreRegs &r = state().cores[core & 1];
+            std::fprintf(stderr, "[libsd] sceSdSetEffectAttr(core %u): mode %u depth %d/%d delay %u feedback %u -> %d\n",
+                         static_cast<uint32_t>(core & 1), r.effectMode, r.depthL, r.depthR, r.delay, r.feedback, result);
+        }
+        return result;
+    }
+
+    int32_t clearEffectWorkArea(Context &ctx, int core, uint32_t channel, uint32_t mode)
+    {
+        spu2AdvanceTo(ctx.cycles());
+        const int32_t result = libsd_native::clearEffectWorkArea(core & 1, mode & 0xFFu);
+        trace(25u, "sceSdClearEffectWorkArea", static_cast<uint32_t>(core), channel, mode, static_cast<uint32_t>(result));
+        return result;
+    }
+
+    uint32_t setTransIntrHandler(Context &ctx, uint32_t channel, uint32_t function, uint32_t argument)
+    {
+        (void)ctx;
+        State &s = state();
+        const uint32_t previous = s.transHandler[channel & 1u];
+        s.transHandler[channel & 1u] = function;
+        s.transArg[channel & 1u] = argument;
+        trace(26u, "sceSdSetTransIntrHandler", channel, function, argument, previous);
+        return previous;
     }
 }
 
