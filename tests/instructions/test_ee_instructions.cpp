@@ -309,6 +309,27 @@ TEST_F(EeTest, Pextlw) {
     EXPECT_EQ(get128(V0), (U128{0x000000010000000Aull, 0x000000020000000Bull}));
 }
 
+// PCSX2 PINTH (MMI.cpp): Rd.US = {Rt.US[0], Rs.US[4], Rt.US[1], Rs.US[5],
+// Rt.US[2], Rs.US[6], Rt.US[3], Rs.US[7]} (halfword 0 = the lowest): the
+// lower halfwords of rt interleaved with the upper halfwords of rs.
+TEST_F(EeTest, Pinth) {
+    set128(A0, 0x1007'1006'1005'1004ull, 0x1003'1002'1001'1000ull); // rs: h7..h0 = 1007..1000
+    set128(A1, 0x2007'2006'2005'2004ull, 0x2003'2002'2001'2000ull); // rt: h7..h0 = 2007..2000
+    run(CASE_t_pinth);
+    EXPECT_EQ(get128(V0), (U128{0x1005'2001'1004'2000ull, 0x1007'2003'1006'2002ull}));
+}
+
+// PCSX2 PINTEH (MMI.cpp): Rd.US = {Rt.US[0], Rs.US[0], Rt.US[2], Rs.US[2],
+// Rt.US[4], Rs.US[4], Rt.US[6], Rs.US[6]}: the even halfwords of rt and rs,
+// interleaved (each word = rs.low << 16 | rt.low). Used by the movie
+// player's colour conversion (findings/25 s.9).
+TEST_F(EeTest, Pinteh) {
+    set128(A0, 0x1007'1006'1005'1004ull, 0x1003'1002'1001'1000ull);
+    set128(A1, 0x2007'2006'2005'2004ull, 0x2003'2002'2001'2000ull);
+    run(CASE_t_pinteh);
+    EXPECT_EQ(get128(V0), (U128{0x1002'2002'1000'2000ull, 0x1006'2006'1004'2004ull}));
+}
+
 // PCSX2 _PADDSH: 16-bit add saturating at 0x7FFF / 0x8000.
 TEST_F(EeTest, PaddshSaturates) {
     set128(A0, 0, 0x0001'8000'7FFF'7000ull);

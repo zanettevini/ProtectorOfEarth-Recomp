@@ -203,3 +203,34 @@ Linux debug build, 2 cores, `BEN10_GAME_PRINT=1`:
   loaded again later, id 10, and unloaded the same way). Skipping the
   movies with Start/Cross: each skip stops and unloads the module, and the
   run reaches the first level in under three minutes.
+
+## 9. The cutscenes' colours: PINTEH
+
+- Seen (maintainer, Windows, the first level played through): the story
+  cutscenes play smoothly but with odd colours, "like a CRT TV filter".
+  The same is in the Cartoon Network logo captured on Linux by the
+  paraLLEl-GS mirror ([27](27-parallel-gs-mirror.md)): vertical stripes
+  across the whole picture, in steps of two screen pixels (one movie
+  pixel, the movie is drawn at twice its width): one grey, one coloured
+  (for example 136,136,136 next to 112,80,104).
+- The CPU GS and paraLLEl-GS draw the same stripes, so the frame was wrong
+  before the GS: in the movie player's own colour conversion. Grey every
+  other pixel means one pixel of each pair got no chroma.
+- The conversion: three functions, 0x001B59D0, 0x001B5D40 and 0x001B6170
+  (one per output format; the last packs 16-bit pixels with PPAC5), the
+  only MMI-heavy code near the movie player. They use 20 kinds of MMI
+  operation; ten of them had no instruction test. Reading the
+  translations: PS2_PINTH and PS2_PINTEH (the runtime's macros) unpacked
+  the low (PINTH) or high (PINTEH) four halfwords of both registers. On the
+  EE, PINTH interleaves rt's lower halfwords with rs's **upper** ones, and
+  PINTEH takes the **even** halfwords of both (PCSX2 `MMI.cpp`). The
+  conversion uses PINTEH to pair each chroma value with its two pixels.
+- Fix: patch 0086 (both macros). New end-to-end tests `EeTest.Pinth` and
+  `EeTest.Pinteh` failed with the old macros (PINTEH gave the upper
+  halfwords: `{2004, 1004, 2005, 1005, ...}` for `{2000, 1000, 2002,
+  1002, ...}`) and pass with the new ones; ctest 123/123.
+- Only the movie functions above use PINTH/PINTEH in the executable.
+- Result (Linux): the intro movies' frames have smooth colours, no
+  stripes (a row through the button-press shot changes gradually, where
+  before it alternated grey and colour every movie pixel). Not yet checked
+  on Windows, nor in the story cutscenes there.

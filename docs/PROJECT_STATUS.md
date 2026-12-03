@@ -124,22 +124,25 @@ game) and the [README](../README.md#-going-native) board.
   the boot screens and the intro movie; the CPU and GPU buffers differ
   only in dithering and at text edges (KNOWN_ISSUES B22). Windows and AMD
   (R2) untested.
+- The cutscenes' colour stripes (maintainer, Windows): PINTH/PINTEH
+  translated wrong, fixed by patch 0086 with two new instruction tests
+  (findings/25 s.9); the movie frames are smooth on Linux.
 
 ## Tests run
 
 | What | Where | Result |
 |---|---|---|
 | `ctest` (109 cases: 102 instruction + 2 memory layout active, 5 disabled on purpose, findings/14 s.8) | Linux, GCC 13 | **104/104 pass** |
-| `ctest --preset linux-tests` with patch 0085 (all suites, 126 cases, 5 disabled on purpose) | Linux, GCC 13 | **121/121 pass** (2026-12-03) |
+| `ctest --preset linux-tests` with patches 0001-0086 (all suites, 128 cases, 5 disabled on purpose) | Linux, GCC 13 | **123/123 pass** (2026-12-03; EeTest.Pinth/Pinteh new, failing before 0086) |
 | paraLLEl-GS mirror against the CPU GS (boot screens, intro movie; two runs) | Linux, lavapipe | same numbers in both runs; 0 packets cut inside a GIFtag; displayed buffer mean difference 0.02-8.3 per channel (findings/27 s.5) |
 | Native ALASD against the interpreted module, the same scripted run (boot, menus, first level) | Linux, Xvfb | the 1,299 state-changing libsd calls identical in order; stream transfers in the same per-stream shares (findings/26 s.7) |
-| PS2Recomp's own `ps2x_tests` with patches 0001-0085 (built separately) | Linux, GCC 13 | **455/455 pass** (run from `ps2xTest/` or the submodule root; patch 0078 moves one test's heap bound, findings/25) |
+| PS2Recomp's own `ps2x_tests` with patches 0001-0086 (built separately) | Linux, GCC 13 | **455/455 pass** (run from `ps2xTest/` or the submodule root; patch 0078 moves one test's heap bound, findings/25) |
 | `ben10_audio_tests` (the SPU2 model: ADPCM, envelope, voices, mix, reverb, PCM input) | Linux, GCC 13 | **17/17 pass** (findings/23-25) |
 | The same, before patches 0002-0005 | Linux | 24 passed, 8 failed (findings/14 s.5) |
 | Full `ben10_poe` build, after each binding batch | Linux, GCC 13, `-O0` | compiles and links |
 | Boot runs under Xvfb, sampled with gdb | Linux | moves past each bound blocker (findings/15) |
 | `tools/ghidra_analyze.sh` | Linux | reproduces the same function list (20,234 identical entries) |
-| Patches applied by CMake | Linux | 0001-0085 apply in order on a clean checkout of the pinned commit and give exactly the patched tree (`git apply` on a worktree); CMake resets the submodule and reapplies them all when the patch set changes (stamp file) |
+| Patches applied by CMake | Linux | 0001-0086 apply in order on a clean checkout of the pinned commit and give exactly the patched tree (`git apply` on a worktree); CMake resets the submodule and reapplies them all when the patch set changes (stamp file) |
 | VU1 replay (`ben10_vu1_replay --sum`), 40 workloads from the first level | Linux | identical checksums before and after patch 0013 (findings/20 s.3) |
 | VU replay after patches 0045-0046 (flag ring, flag results left out in blocks), 40 VU1 and 60 VU0 workloads | Linux | identical checksums interpreted, translated and translated without blocks; every flag read (cycle and value) the same interpreted and translated (findings/20 s.28) |
 | GS replay (`ben10_gs_replay`), 15 s of the first level (695,840 backend calls) and random recordings (`ben10_gs_synth`) | Linux | 2, 3, 4, 6, 10 and 16 row bands give the same GS memory as PS2Recomp's GSCpuBackend on the level and on the random recordings, in repeated runs; before the fixes of findings/20 s.21, s.24 and s.44 they did not, and differed run to run |

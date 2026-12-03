@@ -33,7 +33,10 @@
    (KNOWN_ISSUES B22). **Now (same Windows build):** configure with
    `-DBEN10_PARALLEL_GS=ON`, run the mirror on the AMD GPU (KNOWN_ISSUES
    R2) through the menus and the first level, and send the `[gs-gpu]`
-   lines and the pictures. **Then:** dithering and text edges against
+   lines and the pictures. The maintainer played the first level on
+   Windows: the cutscenes run well but had colour stripes, fixed by patch
+   0086 (PINTH/PINTEH, findings/25 s.9); to check in the next Windows
+   build (full rebuild: the patch set changed). **Then:** dithering and text edges against
    PCSX2's picture; D4 step 2 (the window shows paraLLEl-GS's picture).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).

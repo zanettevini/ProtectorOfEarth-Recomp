@@ -61,7 +61,7 @@ The game's code is already translated to C++. What is still emulated is the **PS
 | Executable analysis | ✅ | 4,420 functions; the script API table (findings/09-12) |
 | Translation to C++ | ✅ | 0 unsupported instructions (findings/13) |
 | Full build | ✅ | the generated C++ + runtime compile and link on Linux (findings/14) and Windows, MSVC Release (findings/19 s.1) |
-| Per-instruction tests | 🔧 | 109 instruction cases (104 pass, 5 disabled for documented differences) plus PS2Recomp's 454; translator bugs found and fixed: 4 (findings/14), then VF0 writes, 5 MMI permutes, the VU0 macro memory ops (findings/18 s.11-12), 128-bit HI/LO, FPU compares, VU0 DIV/SQRT/RSQRT (findings/14 s.8) |
+| Per-instruction tests | 🔧 | 111 instruction cases (106 pass, 5 disabled for documented differences) plus PS2Recomp's 455; translator bugs found and fixed: 4 (findings/14), then VF0 writes, 5 MMI permutes, the VU0 macro memory ops (findings/18 s.11-12), 128-bit HI/LO, FPU compares, VU0 DIV/SQRT/RSQRT (findings/14 s.8), PINTH/PINTEH (findings/25 s.9) |
 | Boot | ✅ | loads the 8 IOP modules and its data, runs past 3,000 frames once the runtime's own data left the game's heap (findings/15 s.15) |
 | First frame | ✅ | the memory card warning, drawn by the game under Xvfb, Linux (findings/15 s.16); not compared with PCSX2 yet |
 | Main menu | ✅ | memory card found (libmc bound), save created, title screen and main menu (findings/18) |

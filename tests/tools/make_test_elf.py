@@ -138,6 +138,8 @@ def pexew(rd, rt):         return r_type(MMI, 0, rt, rd, 0x1E, 0x09)   # MMI2
 def prot3w(rd, rt):        return r_type(MMI, 0, rt, rd, 0x1F, 0x09)   # MMI2
 def pexch(rd, rt):         return r_type(MMI, 0, rt, rd, 0x1A, 0x29)   # MMI3
 def pexcw(rd, rt):         return r_type(MMI, 0, rt, rd, 0x1E, 0x29)   # MMI3
+def pinth(rd, rs, rt):     return r_type(MMI, rs, rt, rd, 0x0A, 0x09)  # MMI2
+def pinteh(rd, rs, rt):    return r_type(MMI, rs, rt, rd, 0x0A, 0x29)  # MMI3
 def qfsrv(rd, rs, rt):     return r_type(MMI, rs, rt, rd, 0x1B, 0x28)  # MMI1
 def pmthi(rs):             return r_type(MMI, rs, 0, 0, 0x08, 0x29)    # MMI3
 def pmtlo(rs):             return r_type(MMI, rs, 0, 0, 0x09, 0x29)    # MMI3
@@ -252,6 +254,8 @@ CASES["t_sqrt_s"] = _fpu_case(sqrt_s(0, 12))
 CASES["t_pcpyld"] = lambda pc: [pcpyld(V0, A0, A1)] + ret()
 CASES["t_pcpyud"] = lambda pc: [pcpyud(V0, A0, A1)] + ret()
 CASES["t_pextlw"] = lambda pc: [pextlw(V0, A0, A1)] + ret()
+CASES["t_pinth"] = lambda pc: [pinth(V0, A0, A1)] + ret()
+CASES["t_pinteh"] = lambda pc: [pinteh(V0, A0, A1)] + ret()
 CASES["t_paddsh"] = lambda pc: [paddsh(V0, A0, A1)] + ret()
 CASES["t_psubuh"] = lambda pc: [psubuh(V0, A0, A1)] + ret()
 CASES["t_padduh"] = lambda pc: [padduh(V0, A0, A1)] + ret()

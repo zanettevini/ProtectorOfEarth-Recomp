@@ -1,0 +1,42 @@
+PS2Recomp patch 0086: PINTH and PINTEH interleave the right halfwords
+
+What broke: the story cutscenes (Bink movies) showed vertical stripes, two
+pixels grey and two pixels coloured across the picture, with wrong colours
+("like a CRT filter"). The movie player's colour conversion (game functions
+0x001B59D0, 0x001B5D40, 0x001B6170, the only users of PINTH/PINTEH in the
+executable) builds its chroma with PINTEH, which came out wrong, so every
+other pixel lost its colour.
+
+Why: PS2_PINTH and PS2_PINTEH unpacked the low (PINTH) or high (PINTEH)
+four halfwords of both registers, with an identity shuffle that did
+nothing. On the EE, PINTH interleaves the lower halfwords of rt with the
+UPPER halfwords of rs: {rt.h0, rs.h4, rt.h1, rs.h5, ...}; PINTEH takes the
+EVEN halfwords of both: {rt.h0, rs.h0, rt.h2, rs.h2, ...} (PCSX2 MMI.cpp
+PINTH/PINTEH, the EE Core Instruction Set Manual).
+
+Fix: PINTH = unpacklo_epi16(rt, rs's upper 64 bits moved down); PINTEH =
+(rt & 0x0000FFFF per word) | (rs << 16 per word).
+
+How it was found: the paraLLEl-GS mirror's pictures (findings/27) showed
+the stripes on both GS, so the frame was wrong before the GS; the movie
+player's MMI-heavy functions use six permutes and shifts without a test;
+new end-to-end tests EeTest.Pinth and EeTest.Pinteh (tests/instructions)
+failed with the old macros and pass with these (findings/25 s.9).
+
+--- a/ps2xRuntime/include/ps2_runtime_macros.h
++++ b/ps2xRuntime/include/ps2_runtime_macros.h
+@@ -851,8 +851,12 @@
+ #define PS2_PPACB(a, b) ps2_ppacb((__m128i)(a), (__m128i)(b))
+ 
+ // Packed Interleave (PINT)
+-#define PS2_PINTH(a, b) _mm_unpacklo_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
+-#define PS2_PINTEH(a, b) _mm_unpackhi_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
++// PINTH: rd.h = {rt.h0, rs.h4, rt.h1, rs.h5, rt.h2, rs.h6, rt.h3, rs.h7}
++// (the lower halfwords of rt interleaved with the upper halfwords of rs).
++// PINTEH: rd.h = {rt.h0, rs.h0, rt.h2, rs.h2, rt.h4, rs.h4, rt.h6, rs.h6}
++// (each word = rs.low16 << 16 | rt.low16). a = rs, b = rt (PCSX2 MMI.cpp).
++#define PS2_PINTH(a, b) _mm_unpacklo_epi16((__m128i)(b), _mm_unpackhi_epi64((__m128i)(a), (__m128i)(a)))
++#define PS2_PINTEH(a, b) _mm_or_si128(_mm_and_si128((__m128i)(b), _mm_set1_epi32(0xFFFF)), _mm_slli_epi32((__m128i)(a), 16))
+ 
+ // Packed Multiply-Add (PMADD)
+ #define PS2_PMADDW(a, b) _mm_add_epi32(_mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(1, 0, 3, 2)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(1, 0, 3, 2))), _mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0))))
