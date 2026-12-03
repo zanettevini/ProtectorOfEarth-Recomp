@@ -43,7 +43,12 @@ Each decision: what, why, alternatives, and status
 
 ## D4. GS in Vulkan via paraLLEl-GS
 
-- **Status**: proposed.
+- **Status**: accepted (maintainer, 2026-12-03), to start after D18 step 3
+  (ALASD native). First checks: the licence in paraLLEl-GS's official
+  repository and how BT2 Recomp feeds it GIF data (findings/05 s.5); an
+  early run on an AMD RDNA GPU on Windows (KNOWN_ISSUES R2). It comes in
+  behind an option, with the current CPU GS as the default and the
+  reference for image comparisons until it matches.
 - **Why**: Vulkan, LGPL-3.0, already integrated in a Windows port.
 - **Risk**: AMD drivers. See [KNOWN_ISSUES](KNOWN_ISSUES.md).
 - See [findings/05](findings/05-vulkan-renderer.md).
