@@ -174,3 +174,32 @@ Linux debug build, 2 cores, `BEN10_GAME_PRINT=1`:
   not seen in the Linux runs; what the EE does with it is not known.
 - Opcodes 0 and 2 of the module and the EE handler's opcodes are named
   from their code only, not from any symbol.
+
+## 8. After the last intro movie: the module's stop and unload
+
+- Seen: with the movies playing (s.6), the game stopped on the last frame
+  of the last intro movie (`HVSIntro.BIK`), with either sound driver;
+  pressing a button during a movie stopped it on that movie. The log ended
+  with `CBinkPlayer::Shutting Down...`, `Stopping...`, `Stopped`.
+- Found with gdb stack samples of the game thread: it looped in the
+  delay loop at 0x001C9CB0 of 0x001C9BF0, the module loader's bind
+  (`sceSifBindRpc` on SID 0x80000006, retried until the server answers).
+  The player's shutdown (0x001B2AF8) stops and unloads its IOP module
+  with 0x001C9F88 (`sceSifStopModule(id, arg_len, args, &result)`,
+  loader function 7) and 0x001CA190 (`sceSifUnloadModule(id)`, function
+  8), and both bind the loader first. The loader is in the IOP ROM and is
+  never published: the runtime loads modules itself, and only the two load
+  entry points were bound (ben10_poe.toml, findings/15 s.9, where this
+  exact spin was predicted). Before the movies played, the shutdown never
+  got that far.
+- Fix: `src/overrides/iop_module_unload.cpp` replaces both functions.
+  Stop calls `PS2Runtime::stopIopModule` (ends the module's threads,
+  removes its RPC servers and exports, forgets it) and writes the result;
+  unload returns the id (the runtime's stop already unloaded it). The
+  shutdown ignores both results.
+- Result (Linux): the game goes on after the last movie to the memory
+  card check, the title screen, the menus and the first level
+  (`[iop-module] stop id=9 -> stopped`, `unload id=9`; the module is
+  loaded again later, id 10, and unloaded the same way). Skipping the
+  movies with Start/Cross: each skip stops and unloads the module, and the
+  run reaches the first level in under three minutes.
