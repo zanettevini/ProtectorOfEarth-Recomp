@@ -1,0 +1,254 @@
+PS2Recomp patch 0092: native IOP modules are given a module ID without loading their IRX
+
+What was missing: patch 0085 lets a program serve an IOP module's RPC
+server natively, but the guest module was still loaded and started when
+the game asked for it (sceSifLoadModule), even though nothing of it was
+used afterwards: its code ran its start entry in the IOP interpreter and
+its memory stayed taken.
+
+How it was found: Protector of Earth Recomp serves the game's sound driver
+ALASD natively (decision D18 step 3, findings/26); its findings listed
+"ALASD.IRX is still loaded" as open (findings/26 s.8).
+
+The change:
+  - registerNativeModule(name) / isNativeModule(name) in
+    iop_native_imports.h: a process-wide list of module file names
+    ("ALASD.IRX", any case, path or bare name; stored as the module
+    manager's leaf key, "alasd").
+  - IopSubsystem::loadModule skips the physical load of a registered
+    module and lets the module manager give it an HLE-style ID (start
+    result 0, reference-counted, stoppable like the other HLE modules);
+    IopModuleManager::loadHle accepts registered names besides its own.
+    The load is logged as "[IOP:native] module=... is served natively".
+  Only meant for modules no other module imports from (an IRX with no
+  export library): a native module has no exports to link against.
+  No behaviour changes for programs that register nothing.
+
+Test: new "a native module loads without its IRX and gets a stoppable ID"
+(a module missing from the virtual disc fails to load before it is
+registered and loads after; the name matches by path, file name or key;
+other names do not match). ps2x_tests 460/460 with 0001-0093.
+
+diff --git a/ps2xIOP/include/ps2x/iop/iop_native_imports.h b/ps2xIOP/include/ps2x/iop/iop_native_imports.h
+--- a/ps2xIOP/include/ps2x/iop/iop_native_imports.h
++++ b/ps2xIOP/include/ps2x/iop/iop_native_imports.h
+@@ -86,4 +86,16 @@
+ 
+     // Registers (or replaces) the native server of one SID; process-wide.
+     void registerNativeRpcServer(uint32_t sid, NativeRpcHandler handler);
++
++    // Native modules: a program that rewrites a whole IOP module natively
++    // (its RPC server above, its own work) can say so by the module's file
++    // name. Loading that module (sceSifLoadModule of any path whose file is
++    // `name`, e.g. "ALASD.IRX" or "alasd") then gives it a module ID
++    // without loading or starting the guest IRX: nothing of it runs and it
++    // takes no IOP memory. Only for modules no other module imports from
++    // (the IRX has no export library). Process-wide.
++    void registerNativeModule(std::string_view name);
++    // True when `name` (a path or file name, any case, with or without
++    // ".irx") was registered with registerNativeModule.
++    [[nodiscard]] bool isNativeModule(std::string_view name);
+ }
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -17,6 +17,7 @@
+ #include "imports/iop_vblank.h"
+ #include "iop_emulator_const.h"
+ #include "ps2x/iop/iop_native_imports.h"
++#include "ps2x/iop/ps2_path.h"
+ 
+ #include <algorithm>
+ #include <cctype>
+@@ -25,7 +26,9 @@
+ #include <optional>
+ #include <span>
+ #include <sstream>
++#include <string>
+ #include <utility>
++#include <vector>
+ 
+ namespace ps2x::iop::detail
+ {
+@@ -1040,6 +1043,61 @@
+ 
+ namespace ps2x::iop
+ {
++    namespace
++    {
++        // Native modules (iop_native_imports.h), by ps2PathLeafKey.
++        struct NativeModuleRegistry
++        {
++            std::mutex mutex;
++            std::vector<std::string> keys;
++        };
++
++        NativeModuleRegistry &nativeModuleRegistry()
++        {
++            static NativeModuleRegistry registry;
++            return registry;
++        }
++
++        // "cdrom0:\MODULES\ALASD.IRX;1", "ALASD.IRX" and "alasd" all give
++        // "alasd", the key the module manager uses.
++        std::string nativeModuleKey(std::string_view name)
++        {
++            std::string key = ps2PathLeafKey(name);
++            if (!key.empty())
++                return key;
++            key.assign(name);
++            const size_t slash = key.find_last_of("/\\:");
++            if (slash != std::string::npos)
++                key.erase(0u, slash + 1u);
++            for (char &c : key)
++                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++            if (key.size() > 4u && key.ends_with(".irx"))
++                key.resize(key.size() - 4u);
++            return key;
++        }
++    }
++
++    void registerNativeModule(std::string_view name)
++    {
++        const std::string key = nativeModuleKey(name);
++        if (key.empty())
++            return;
++        NativeModuleRegistry &registry = nativeModuleRegistry();
++        std::lock_guard<std::mutex> lock(registry.mutex);
++        if (std::find(registry.keys.begin(), registry.keys.end(), key) == registry.keys.end())
++            registry.keys.push_back(key);
++    }
++
++    bool isNativeModule(std::string_view name)
++    {
++        const std::string key = nativeModuleKey(name);
++        if (key.empty())
++            return false;
++        NativeModuleRegistry &registry = nativeModuleRegistry();
++        std::lock_guard<std::mutex> lock(registry.mutex);
++        return std::find(registry.keys.begin(), registry.keys.end(), key) != registry.keys.end();
++    }
++
+     void registerNativeRpcServer(uint32_t sid, NativeRpcHandler handler)
+     {
+         detail::NativeRpcRegistry &registry = detail::nativeRpcRegistry();
+diff --git a/ps2xIOP/src/iop_subsystem.cpp b/ps2xIOP/src/iop_subsystem.cpp
+--- a/ps2xIOP/src/iop_subsystem.cpp
++++ b/ps2xIOP/src/iop_subsystem.cpp
+@@ -4,6 +4,7 @@
+ #include "iop_module_manager.h"
+ #include "emulator/iop_emulator.h"
+ #include "module_factories.h"
++#include "ps2x/iop/iop_native_imports.h"
+ #include "ps2x/iop/ps2_path.h"
+ 
+ #include <sstream>
+@@ -65,15 +66,16 @@
+             }
+         }
+ 
+-        void recordLoadOutcome(std::string_view path, bool hle)
++        void recordLoadOutcome(std::string_view path, bool hle, bool native = false)
+         {
+             constexpr size_t maxOutcomes = 32u;
+             if (loadOutcomes.size() >= maxOutcomes || !loggedLoadPaths.emplace(path).second)
+                 return;
+-            std::string message = hle ? "[IOP:HLE] fallback module='" : "[IOP:load-failed] module='";
++            std::string message = native ? "[IOP:native] module='" : hle ? "[IOP:HLE] fallback module='" : "[IOP:load-failed] module='";
+             message.append(path);
+-            message += hle ? "' physical IRX unavailable; using registered HLE provider"
+-                           : "' no HLE provider accepted the module; physical IRX was not loaded";
++            message += native ? "' is served natively by the program (registerNativeModule); its IRX is not loaded"
++                       : hle  ? "' physical IRX unavailable; using registered HLE provider"
++                              : "' no HLE provider accepted the module; physical IRX was not loaded";
+             loadOutcomes.push_back(message);
+             host.log(hle ? LogLevel::Info : LogLevel::Warning, message);
+         }
+@@ -120,7 +122,10 @@
+         if (!parsed)
+             return {true, -1, -1};
+ 
+-        if (parsed.device != Ps2PathDevice::Rom0)
++        // A module the program rewrote natively (registerNativeModule) is
++        // never loaded: the module manager gives it an ID like an HLE module.
++        const bool native = isNativeModule(ps2PathLeafKey(parsed));
++        if (parsed.device != Ps2PathDevice::Rom0 && !native)
+         {
+             ModuleLoadResult physical = m_impl->emulator.loadModule(path, arguments, argumentSize);
+             if (physical.moduleId > 0)
+@@ -136,7 +141,7 @@
+         {
+             m_impl->rebuildRoutes();
+             if (parsed.device != Ps2PathDevice::Rom0)
+-                m_impl->recordLoadOutcome(path, true);
++                m_impl->recordLoadOutcome(path, true, native);
+         }
+         else
+         {
+diff --git a/ps2xIOP/src/iop_module_manager.cpp b/ps2xIOP/src/iop_module_manager.cpp
+--- a/ps2xIOP/src/iop_module_manager.cpp
++++ b/ps2xIOP/src/iop_module_manager.cpp
+@@ -1,5 +1,6 @@
+ #include "iop_module_manager.h"
+ 
++#include "ps2x/iop/iop_native_imports.h"
+ #include "ps2x/iop/ps2_path.h"
+ 
+ #include <algorithm>
+@@ -78,7 +79,7 @@
+     {
+         ModuleLoadResult result{true, -1, -1};
+         const std::string key = ps2PathLeafKey(path);
+-        if (key.empty() || (!m_builtinKeys.contains(key) && !m_serviceKeys.contains(key)))
++        if (key.empty() || (!m_builtinKeys.contains(key) && !m_serviceKeys.contains(key) && !isNativeModule(key)))
+             return result;
+ 
+         const auto existing = m_hleIdsByKey.find(key);
+diff --git a/ps2xTest/src/ps2_iop_tests.cpp b/ps2xTest/src/ps2_iop_tests.cpp
+--- a/ps2xTest/src/ps2_iop_tests.cpp
++++ b/ps2xTest/src/ps2_iop_tests.cpp
+@@ -1,4 +1,5 @@
+ #include "MiniTest.h"
++#include "ps2x/iop/iop_native_imports.h"
+ #include "ps2x/iop/ps2_path.h"
+ #include "../../ps2xIOP/tests/iop_compat_test_support.h"
+ 
+@@ -57,6 +58,38 @@
+                       "stopping LIBSD should deactivate its RPC endpoint");
+         });
+ 
++        tc.Run("a native module loads without its IRX and gets a stoppable ID", [](TestCase &t)
++        {
++            // registerNativeModule (iop_native_imports.h): the program serves
++            // the module natively, so loading it must not need (or run) the
++            // guest IRX. The disc has no such file here: before the module is
++            // registered the load fails, after it the load succeeds.
++            const std::filesystem::path root = std::filesystem::temp_directory_path() / "ps2x_iop_native_module";
++            std::filesystem::remove_all(root);
++            std::filesystem::create_directories(root);
++            iop_test::Host host;
++            host.cdRoot = root.string();
++            ps2x::iop::IopSubsystem subsystem(host);
++
++            const char *path = "cdrom0:\\MODULES\\NATIVETEST.IRX;1";
++            t.IsTrue(subsystem.loadModule(path).moduleId < 0, "an unregistered missing module must fail to load");
++
++            ps2x::iop::registerNativeModule("NativeTest.irx");
++            t.IsTrue(ps2x::iop::isNativeModule("cdrom0:\\MODULES\\NATIVETEST.IRX;1"),
++                     "a path to the registered module should match by its file name");
++            t.IsTrue(ps2x::iop::isNativeModule("nativetest"), "the bare key should match");
++            t.IsFalse(ps2x::iop::isNativeModule("LIBSD.IRX"), "other modules must not match");
++
++            const ps2x::iop::ModuleLoadResult loaded = subsystem.loadModule(path);
++            t.IsTrue(loaded.handled, "the load should be handled");
++            t.IsTrue(loaded.moduleId > 0, "the native module should get a module ID");
++            t.Equals(loaded.startResult, 0, "its start should report success");
++            int32_t stopResult = -1;
++            t.IsTrue(subsystem.stopModule(loaded.moduleId, &stopResult), "the native module should stop like an HLE module");
++            t.Equals(stopResult, 0, "stopping should report success");
++            std::filesystem::remove_all(root);
++        });
++
+         tc.Run("the IOP's virtual disc reports where a cdrom0 file is", [](TestCase &t)
+         {
+             const std::filesystem::path root = std::filesystem::temp_directory_path() / "ps2x_iop_cd_lookup";

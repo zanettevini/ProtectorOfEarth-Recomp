@@ -34,6 +34,7 @@
 #include "gs_interface.hpp"
 #include "thread_id.hpp"
 
+#include <chrono>
 #include <cstring>
 
 namespace ben10::pgs
@@ -110,41 +111,35 @@ namespace ben10::pgs
 
             bool scanout(uint32_t field, bool readBack, Frame &out) override
             {
-                ParallelGS::VSyncInfo info = {};
-                info.phase = field & 1u;
-                info.dst_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                info.dst_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-                info.dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
-                info.force_progressive = true;
-                info.anti_blur = true;
-                const ParallelGS::ScanoutResult result = m_gs.vsync(info);
-                if (!result.image)
+                Vulkan::ImageHandle image = vsync(field);
+                if (!image)
                     return false;
                 if (!readBack)
                     return true;
-
-                const Vulkan::Image &image = *result.image;
-                out.width = image.get_width();
-                out.height = image.get_height();
-                Vulkan::BufferCreateInfo bufferInfo = {};
-                bufferInfo.domain = Vulkan::BufferDomain::CachedHost;
-                bufferInfo.size = VkDeviceSize(out.width) * out.height * 4u;
-                bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-                const Vulkan::BufferHandle buffer = m_device->create_buffer(bufferInfo);
-                auto cmd = m_device->request_command_buffer();
-                cmd->copy_image_to_buffer(*buffer, image, 0, {0, 0, 0}, {out.width, out.height, 1}, 0, 0,
-                                          {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
-                cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                             VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
-                Vulkan::Fence fence;
-                m_device->submit(cmd, &fence);
-                fence->wait();
-                const auto *pixels = static_cast<const uint32_t *>(
-                    m_device->map_host_buffer(*buffer, Vulkan::MEMORY_ACCESS_READ_BIT));
-                out.rgba.assign(pixels, pixels + size_t(out.width) * out.height);
-                m_device->unmap_host_buffer(*buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
+                Readback copy = startReadback(*image);
+                finishReadback(copy, out);
                 return true;
             }
+
+            bool scanoutAsync(uint32_t field, Frame &ready, bool &readyValid) override
+            {
+                // The previous field's copy has had a whole VBlank to finish:
+                // take it first, then queue this field's.
+                readyValid = false;
+                if (m_pending.buffer)
+                {
+                    finishReadback(m_pending, ready);
+                    m_pending = {};
+                    readyValid = true;
+                }
+                Vulkan::ImageHandle image = vsync(field);
+                if (!image)
+                    return false;
+                m_pending = startReadback(*image);
+                return true;
+            }
+
+            uint64_t lastReadbackWaitMicros() const override { return m_lastWaitMicros; }
 
             void readVram(std::vector<uint8_t> &out) override
             {
@@ -154,12 +149,74 @@ namespace ben10::pgs
             }
 
         private:
+            // A copy of a scanout image into host memory, in flight.
+            struct Readback
+            {
+                Vulkan::BufferHandle buffer;
+                Vulkan::Fence fence;
+                uint32_t width = 0;
+                uint32_t height = 0;
+            };
+
+            // One field of the CRT circuits; null when nothing is displayed.
+            Vulkan::ImageHandle vsync(uint32_t field)
+            {
+                ParallelGS::VSyncInfo info = {};
+                info.phase = field & 1u;
+                info.dst_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                info.dst_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                info.dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
+                info.force_progressive = true;
+                info.anti_blur = true;
+                // The handle keeps the image alive while its copy is recorded.
+                return m_gs.vsync(info).image;
+            }
+
+            // Records and submits the copy of `image` into a host-visible
+            // buffer, signalled by a fence; does not wait.
+            Readback startReadback(const Vulkan::Image &image)
+            {
+                Readback copy;
+                copy.width = image.get_width();
+                copy.height = image.get_height();
+                Vulkan::BufferCreateInfo bufferInfo = {};
+                bufferInfo.domain = Vulkan::BufferDomain::CachedHost;
+                bufferInfo.size = VkDeviceSize(copy.width) * copy.height * 4u;
+                bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                copy.buffer = m_device->create_buffer(bufferInfo);
+                auto cmd = m_device->request_command_buffer();
+                cmd->copy_image_to_buffer(*copy.buffer, image, 0, {0, 0, 0}, {copy.width, copy.height, 1}, 0, 0,
+                                          {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
+                cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+                m_device->submit(cmd, &copy.fence);
+                return copy;
+            }
+
+            // Waits for the copy (timed) and reads the picture out.
+            void finishReadback(Readback &copy, Frame &out)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                copy.fence->wait();
+                m_lastWaitMicros = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                std::chrono::steady_clock::now() - start)
+                                                .count());
+                out.width = copy.width;
+                out.height = copy.height;
+                const auto *pixels = static_cast<const uint32_t *>(
+                    m_device->map_host_buffer(*copy.buffer, Vulkan::MEMORY_ACCESS_READ_BIT));
+                out.rgba.assign(pixels, pixels + size_t(out.width) * out.height);
+                m_device->unmap_host_buffer(*copy.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
+            }
+
             // Destroyed bottom-up: the GS interface, then the device, then
             // the context.
             std::unique_ptr<Vulkan::Context> m_context;
             std::unique_ptr<Vulkan::Device> m_device;
             ParallelGS::GSInterface m_gs;
             std::string m_description;
+            Readback m_pending;            // scanoutAsync's copy in flight
+            uint64_t m_lastWaitMicros = 0;
         };
     }
 

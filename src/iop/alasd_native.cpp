@@ -11,9 +11,10 @@
 // What this file does
 //   The same driver, rewritten in C++ from a reading of the module
 //   (findings/26 lists every function by its .text offset). It registers a
-//   native RPC server for SID 0x01212121 (patch 0085), so the interpreted
-//   ALASD.IRX, still loaded, is never called (its tick starts only from its
-//   Init, so it stays idle). It drives the SPU2 through the
+//   native RPC server for SID 0x01212121 (patch 0085) and marks ALASD.IRX
+//   as a native module (patch 0092), so the game's load of ALASD.IRX gets
+//   a module ID without the IRX being loaded or run (findings/26 s.9).
+//   It drives the SPU2 through the
 //   port's native libsd (src/iop/libsd_api.h), reads its streams straight
 //   from the disc (NativeImportCall::readDisc) and runs its tick as a timed
 //   native callback on the IOP clock (patch 0082).
@@ -1936,7 +1937,14 @@ namespace ben10::alasd_native
             }
             g_trace = std::getenv("BEN10_TRACE_ALASD_NATIVE") != nullptr;
             ps2x::iop::registerNativeRpcServer(kSid, &serve);
-            std::fprintf(stderr, "[alasd] native ALASD serves SID 0x%08X\n", kSid);
+            // The game still loads ALASD.IRX by name (sceSifLoadModule of
+            // cdrom0:\MODULES\ALASD.IRX;1); this gives it a module ID
+            // without loading or starting the IRX (patch 0092): nothing of
+            // the original runs and its IOP memory stays free. No other
+            // module imports from ALASD (it has no export library;
+            // findings/26 s.9).
+            ps2x::iop::registerNativeModule("ALASD.IRX");
+            std::fprintf(stderr, "[alasd] native ALASD serves SID 0x%08X; ALASD.IRX is not loaded\n", kSid);
         }
     }
 }

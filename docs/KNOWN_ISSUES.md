@@ -27,7 +27,7 @@
 
 | # | Debt | Why | Way out |
 |---|---|---|---|
-| T1 | IOP run by `ps2xIOP` (R3000A interpretation) | fastest way to a boot (D2) | native services for the 8 modules ([findings/10](findings/10-iop-modules.md)); native so far: libsd ([23](findings/23-spu2-model-and-native-libsd.md)), CDARB's reads for the EE ([17](findings/17-cdarb-and-alasd.md)), ALASD ([26](findings/26-alasd-native.md), `BEN10_NATIVE_ALASD=0` for the interpreted one) |
+| T1 | IOP run by `ps2xIOP` (R3000A interpretation) | fastest way to a boot (D2) | native services for the 8 modules ([findings/10](findings/10-iop-modules.md)); native so far: libsd ([23](findings/23-spu2-model-and-native-libsd.md)), CDARB's reads for the EE ([17](findings/17-cdarb-and-alasd.md)), ALASD ([26](findings/26-alasd-native.md), `BEN10_NATIVE_ALASD=0` for the interpreted one; with the native driver ALASD.IRX is no longer loaded, s.9) |
 | T2 | VU1/VU0 micro mode may run on an interpreter | first frame (D3) | static translation from `.DVP.ovlytab` ([findings/11](findings/11-vu-microprograms.md)) |
 
 ## Technical risks

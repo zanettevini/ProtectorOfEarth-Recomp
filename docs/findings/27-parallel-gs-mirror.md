@@ -146,8 +146,8 @@ the CPU GS's?
 - The menus and the 3D of the first level, compared (needs a real GPU).
 - The last difference on the auto-save notice (s.7): 0.24% of the pixels,
   by at most 8.
-- COLCLAMP = 0 (wrap) in the CPU GS (the game writes 1).
-- SMODE1: written by the runtime's `GsSetCrt` instead of here.
+- ~~COLCLAMP = 0 (wrap) in the CPU GS (the game writes 1).~~ Done, s.10.
+- ~~SMODE1: written by the runtime's `GsSetCrt` instead of here.~~ Done, s.9.
 - D4 step 2: the window shows paraLLEl-GS's picture (needs a hook in the
   runtime's presentation, a PS2Recomp patch); step 3: the CPU GS's work
   (reads of GS memory, local-to-host transfers, SIGNAL/FINISH/LABEL)
@@ -219,3 +219,36 @@ level:
   the 3D surfaces (rounding of the interpolated colour and texture
   coordinates); the larger ones sit on some polygon edges.
 - Not yet compared: which side's rounding matches the hardware in 3D.
+
+## 9. SMODE1 from the runtime's SetGsCrt
+
+The mirror filled in SMODE1 because the runtime's `GsSetCrt` never wrote
+it (s.3). PS2Recomp patch 0091 makes `GsSetCrt` write it as the BIOS
+does for Sony's mode numbers 2 (NTSC) and 3 (PAL): 0x0000000740804504 and
+0x0000000740806504. The values come from NetBSD's PS2 GS driver
+(`sys/arch/playstation2/ee/gs.c`, table `gs_crt_param`, field layout from
+`gsreg.h`): VCKSEL 1, SLCK2 1, NVCK 1, CLKSEL 1, SPML 4, CMOD 2 (NTSC) or
+3 (PAL), T1248 1, LC 32, RC 4, with PRST and SINT cleared as that driver
+leaves them after starting sync. The game calls `SetGsCrt(1, 2, 1)`
+(interlaced, NTSC, frame); the runtime's comment had the mode numbers as
+0 = NTSC, 1 = PAL, corrected. VESA and DTV modes keep SMODE1 as it was
+(not modelled). The mirror's fill-in (0x4504, the same CMOD, LC, RC and
+T1248) stays only for VBlanks before the game's `SetGsCrt`. New test in
+PS2Recomp's suite (458/458).
+
+## 10. COLCLAMP = 0 in the CPU GS
+
+COLCLAMP.CLAMP chooses what the GS does with a blended colour outside
+0-255: 1 saturates it, 0 keeps its low 8 bits (GS manual, COLCLAMP). The
+CPU GS always saturated. PCSX2 (GSDrawScanline, WriteFrame: a mask with
+0xFF when COLCLAMP is 0) and paraLLEl-GS (ubershader: `fract(colour /
+256)` when the bit is clear) both wrap, after blending and after the DIMX
+dither is added. PS2Recomp patch 0093 does the same in the CPU GS: the
+SIMD blend masks each channel to 8 bits before its saturating packs, and
+the scalar paths use a helper that masks or clamps. The game writes
+COLCLAMP = 1, so its picture does not change; the register's reset value
+stays 0, as before and as in paraLLEl-GS (its registers start at zero).
+New test (CT32 additive blend: 0xFFFFE0 clamped, 0x2000E0 wrapped; a CT16
+dither below 0: 0 clamped, 31 per channel wrapped); no other PS2Recomp
+test changed (460/460).
+

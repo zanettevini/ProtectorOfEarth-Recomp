@@ -50,11 +50,17 @@
    Linux ([findings/29](findings/29-parallel-gs-show.md)): with
    `BEN10_GS_GPU=show` the window shows paraLLEl-GS's picture (patch 0090,
    a host frame source in the runtime); the CPU GS stays the default.
+   Since then (Linux): SMODE1 from the runtime's `SetGsCrt` (patch 0091),
+   COLCLAMP 0 in the CPU GS (patch 0093), ALASD.IRX no longer loaded
+   with the native driver (patch 0092), and an asynchronous readback
+   option (`BEN10_GS_GPU_READBACK=async`).
    **Now (Windows, full rebuild: the patch set changed):** run with
    `BEN10_GS_GPU=show` on the AMD GPU through the menus and the first
    level; check the picture (3D, text, cutscenes, no line jump), the
-   frame rate and the `[gs-gpu]` lines (`shown: ... uploaded by the
-   window`). **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
+   frame rate, the sound (ALASD.IRX is no longer loaded) and the
+   `[gs-gpu]` lines (`shown: ... uploaded by the window`, `readback
+   (wait): mean wait ...`); then once more with
+   `BEN10_GS_GPU_READBACK=async` to compare the waits and the feel. **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
    events; the CPU GS off).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).

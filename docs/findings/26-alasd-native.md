@@ -167,9 +167,35 @@ did not reach (no such call in either log).
   can be given one.
 - CDARB still serves the other IOP disc users; ALASD no longer goes
   through it.
-- `ALASD.IRX` is still loaded (the game loads it by name) and runs its
+- ~~`ALASD.IRX` is still loaded (the game loads it by name) and runs its
   start entry, but its RPC server is never called, so its tick never
-  starts. Skipping the load would free its memory; not done yet.
+  starts. Skipping the load would free its memory; not done yet.~~ Done,
+  s.9.
 - The movie module loads 0x1900 bytes lower in IOP memory than with the
   interpreted driver (the heap blocks are taken differently); nothing
   depends on that address.
+
+## 9. ALASD.IRX no longer loaded
+
+With the native driver, the game still loaded `ALASD.IRX` by name
+(`sceSifLoadModule("cdrom0:\MODULES\ALASD.IRX;1")`) and the IOP
+interpreter ran its start entry, although nothing called it afterwards.
+PS2Recomp patch 0092 adds `registerNativeModule(name)`: the IOP subsystem
+then gives a registered module an ID the way it does for its own HLE
+modules (start result 0, reference-counted, stoppable) without loading
+or starting the IRX. `alasd_native.cpp` registers `ALASD.IRX` next to its
+RPC server; with `BEN10_NATIVE_ALASD=0` nothing is registered and the
+IRX runs as before.
+
+This is only safe for a module nobody links against: `ALASD.IRX` has no
+export library (`tools/analyzer/irx_imports.py`: imports only), and none
+of the game's other modules (CDARB, CDVDSTM, LIBSD, MCMAN, MCSERV,
+MTAPMAN, PADMAN, SCREAM, SIO2MAN, STREAM, USBD, USBKB) imports from it.
+
+Checked on Linux (2026-12-04): the log shows `[IOP:native]` for the
+module and the game gets module ID 0x40000000 (the HLE range); from boot
+to the first level the native driver's libsd calls (BEN10_TRACE_LIBSD=all,
+state-changing calls, without results) are identical to the interpreted
+driver's over the 310 calls both runs reached. The movie module and
+the native driver's heap now sit in memory the IRX used to take.
+

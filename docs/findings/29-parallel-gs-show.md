@@ -61,10 +61,17 @@ mode, `BEN10_GS_GPU=show`:
   and the frames the window uploaded.
 
 The cost over the mirror: one 640x448 copy from GPU to host memory per
-VBlank and a wait for it on the GPU thread (not on the game's threads).
-The window gets the picture about one GPU thread pass after the VBlank;
-an asynchronous readback (start the copy, take it at the next VBlank) can
-remove that wait if it shows up in measurements.
+VBlank, on the GPU thread (not on the game's threads). Two ways to take
+it, chosen by `BEN10_GS_GPU_READBACK`:
+
+- `wait` (default): the GPU thread waits for each VBlank's copy, so the
+  window gets that VBlank's picture as soon as the GPU has drawn it.
+- `async`: the copy is started at the VBlank and taken at the next one
+  (`Device::scanoutAsync`), so the GPU thread does not wait for the GPU
+  but the picture reaches the window one VBlank (16.7 ms) later.
+
+The status line reports which is used and how long the GPU thread waited
+for the copies (mean and worst), to choose between them on a real GPU.
 
 ## 4. How it was checked
 
@@ -92,6 +99,12 @@ the title screen, with window screenshots every 30 seconds.
   built but off, and the window shows the CPU GS's picture (the ESRB
   screen at 31 s), as before.
 - PS2Recomp's tests with patches 0001-0090: 457/457.
+- Second run (patches 0001-0093, findings/27 s.9): SMODE1 now comes from
+  the runtime's `SetGsCrt` (0x740804504 at every VBlank in
+  `BEN10_TRACE_DISPLAY`) and paraLLEl-GS still draws the boot screens.
+  Readback waits on lavapipe, where the "GPU" is the CPU and the numbers
+  say little about a real GPU: `wait` mean 25.8 ms (worst 226 ms),
+  `async` mean 13.6 ms (worst 205 ms); both showed the same screens.
 
 ## 6. Open
 

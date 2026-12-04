@@ -1,0 +1,101 @@
+PS2Recomp patch 0091: SetGsCrt writes SMODE1 for NTSC and PAL, as the BIOS does
+
+What broke: paraLLEl-GS (the GPU GS the port can run, findings/27) refused
+to scan out ("Unknown video format"): it reads SMODE1's CMOD, LC, RC and
+T1248 to know the video format, and SMODE1 was 0. On a PS2 the BIOS's
+SetGsCrt writes SMODE1; the runtime's GsSetCrt only wrote SMODE2 (and
+PMODE's circuit 1). The port worked around it by filling in SMODE1 itself.
+
+The fix: GsSetCrt writes SMODE1 for Sony's mode numbers 2 (NTSC) and 3
+(PAL): 0x0000000740804504 and 0x0000000740806504. The values are the NTSC
+and PAL setup of NetBSD's PS2 GS driver (sys/arch/playstation2/ee/gs.c,
+gs_crt_param; field layout from gsreg.h's SMODE1 macro), with PRST and
+SINT cleared as that driver leaves them once sync has started. Other modes
+(VESA, DTV) keep SMODE1 as it is: not modelled. The comment on the mode
+argument said 0=NTSC, 1=PAL; Sony's numbering is 2=NTSC, 3=PAL (the game
+passes 2), corrected.
+
+How it was found: findings/27 s.3 and s.4 (the scanout empty until SMODE1 was set).
+
+Test: new "GsSetCrt sets SMODE1 for NTSC and PAL as the BIOS does" (fails
+without the fix: SMODE1 stays 0). The existing "GsSetCrt updates SMODE2"
+test passes mode 0 and only checks SMODE2, unchanged. ps2x_tests 458/458.
+
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+@@ -6,7 +6,7 @@
+     void GsSetCrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         int interlaced = getRegU32(ctx, 4); // $a0 - 0=non-interlaced, 1=interlaced
+-        int videoMode = getRegU32(ctx, 5);  // $a1 - 0=NTSC, 1=PAL, 2=VESA, 3=HiVision
++        int videoMode = getRegU32(ctx, 5);  // $a1 - 2=NTSC, 3=PAL, 0x1A..=VESA, 0x50..=DTV (Sony's numbering)
+         int frameMode = getRegU32(ctx, 6);  // $a2 - 0=field, 1=frame
+ 
+         if (runtime)
+@@ -18,6 +18,23 @@
+ 
+             gs.smode2 = smode2;
+ 
++            // SMODE1 (the PCRTC's sync and clock setup) is written by the
++            // BIOS's SetGsCrt on a PS2, and GPU GS renderers read its CMOD,
++            // LC, RC and T1248 to know the video format. The values are the
++            // NTSC and PAL setup of NetBSD's PS2 GS driver
++            // (sys/arch/playstation2/ee/gs.c, gs_crt_param: VCKSEL 1,
++            // SLCK2 1, NVCK 1, CLKSEL 1, SPML 4, CMOD 2/3, T1248 1, LC 32,
++            // RC 4), with PRST and SINT cleared as that driver leaves them
++            // once sync has started. Other modes keep SMODE1 as it is.
++            if (videoMode == 2)
++            {
++                gs.smode1 = 0x0000000740804504ull; // NTSC
++            }
++            else if (videoMode == 3)
++            {
++                gs.smode1 = 0x0000000740806504ull; // PAL
++            }
++
+             // Keep CRT1 enabled after the BIOS syscall selects a display mode.
+             if ((gs.pmode & 0x3ull) == 0ull)
+             {
+diff --git a/ps2xTest/src/ps2_gs_tests.cpp b/ps2xTest/src/ps2_gs_tests.cpp
+--- a/ps2xTest/src/ps2_gs_tests.cpp
++++ b/ps2xTest/src/ps2_gs_tests.cpp
+@@ -520,6 +520,38 @@
+                      "GsSetCrt should return success");
+         });
+ 
++        tc.Run("GsSetCrt sets SMODE1 for NTSC and PAL as the BIOS does", [](TestCase &t)
++        {
++            // Expected values: NetBSD's PS2 GS driver (gs.c, gs_crt_param
++            // NTSC_INTER / PAL_INTER, SMODE1 macro in gsreg.h) with PRST
++            // (bit 16) and SINT (bit 17) cleared, as that driver writes them
++            // after starting sync. CMOD (bits 13-14) is 2 for NTSC, 3 for PAL.
++            PS2Runtime runtime;
++            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
++            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
++
++            R5900Context ctx{};
++            setRegU32(ctx, 4, 1u); // interlaced
++            setRegU32(ctx, 5, 2u); // NTSC (Sony's mode number)
++            setRegU32(ctx, 6, 1u); // frame mode
++            runtime.memory().gs().smode1 = 0u;
++            GsSetCrt(rdram.data(), &ctx, &runtime);
++            t.Equals(runtime.memory().gs().smode1, 0x0000000740804504ull,
++                     "GsSetCrt NTSC should write the BIOS's NTSC SMODE1");
++            t.Equals((runtime.memory().gs().smode1 >> 13) & 0x3ull, 2ull, "NTSC CMOD should be 2");
++
++            setRegU32(ctx, 5, 3u); // PAL
++            GsSetCrt(rdram.data(), &ctx, &runtime);
++            t.Equals(runtime.memory().gs().smode1, 0x0000000740806504ull,
++                     "GsSetCrt PAL should write the BIOS's PAL SMODE1");
++
++            setRegU32(ctx, 5, 0x1Au); // VESA 640x480 60 Hz: not modelled
++            runtime.memory().gs().smode1 = 0x1234u;
++            GsSetCrt(rdram.data(), &ctx, &runtime);
++            t.Equals(runtime.memory().gs().smode1, 0x1234ull,
++                     "GsSetCrt should leave SMODE1 alone for modes it does not model");
++        });
++
+         tc.Run("sceGsSetDefDBuffDc seeds display envs and swap applies the selected page", [](TestCase &t)
+         {
+             PS2Runtime runtime;

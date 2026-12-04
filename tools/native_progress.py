@@ -75,7 +75,7 @@ PIECES = [
       ("LIBSD (sound chip): native functions on the port's SPU2 (src/iop/libsd_native.cpp, findings/23)", "native"),
       ("CDARB: the EE's disc reads (src/iop/cdarb_native.cpp)", "native"),
       ("CDARB: ALASD's audio streams, now read by the native ALASD itself (findings/26)", "native"),
-      ("ALASD (audio driver, engine's own): src/iop/alasd_native.cpp, same libsd calls as the interpreted module (findings/26)", "native")]),
+      ("ALASD (audio driver, engine's own): src/iop/alasd_native.cpp, same libsd calls as the interpreted module; ALASD.IRX no longer loaded (findings/26)", "native")]),
     ("VU microprograms",
      "C++ translated at build time from the .DVP.ovlytab table (findings/11), run on the port's own VU model, src/vu/core (findings/21 s.35)",
      [("program A", "native"), ("program B", "native"),

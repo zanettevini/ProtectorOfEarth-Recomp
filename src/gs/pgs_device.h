@@ -63,6 +63,18 @@ namespace ben10::pgs
         // nothing is displayed.
         virtual bool scanout(uint32_t field, bool readBack, Frame &out) = 0;
 
+        // Like scanout with readBack, but without waiting for this field's
+        // copy: it is started now and handed out by the next call. `ready`
+        // receives the copy started by the previous call (readyValid tells
+        // whether there was one), so the picture comes one VBlank later and
+        // the calling thread rarely waits. Returns false when this field
+        // displays nothing (no copy is started).
+        virtual bool scanoutAsync(uint32_t field, Frame &ready, bool &readyValid) = 0;
+
+        // Microseconds the last readback (scanout with readBack, or the copy
+        // scanoutAsync handed out) waited for the GPU.
+        virtual uint64_t lastReadbackWaitMicros() const = 0;
+
         // All of GS memory (4 MB, GS address order) after the queued work
         // (waits for the GPU).
         virtual void readVram(std::vector<uint8_t> &out) = 0;

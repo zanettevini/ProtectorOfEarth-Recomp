@@ -12,7 +12,7 @@
 //   from boot, for example 600:640): it wraps the game's VBlank handler
 //   (0x0012E5F8, also wrapped by frame_rate.cpp; findings/15 s.12) and, for
 //   each VBlank in that range, prints after the handler ran:
-//     [display] vblank 612 field 1 pmode 0x... smode2 0x3
+//     [display] vblank 612 field 1 pmode 0x... smode1 0x... smode2 0x3
 //               dispfb1 fbp 0 fbw 10 psm 0x0A dbx 0 dby 0 display1 dx 636 dy 50 magh 3 magv 0 dw 2559 dh 447
 //               dispfb2 ... display2 ...
 //   field is CSR.FIELD (bit 13), the field the GS is about to show.
@@ -56,10 +56,11 @@ namespace ben10::display_trace
         if (number < g_first || number > g_last)
             return;
         const GSRegisters &gs = runtime->memory().gs();
-        std::fprintf(stderr, "[display] vblank %llu field %u pmode 0x%llX smode2 0x%llX",
+        std::fprintf(stderr, "[display] vblank %llu field %u pmode 0x%llX smode1 0x%llX smode2 0x%llX",
                      static_cast<unsigned long long>(number),
                      unsigned((gs.csr.load(std::memory_order_relaxed) >> 13) & 1u),
-                     static_cast<unsigned long long>(gs.pmode), static_cast<unsigned long long>(gs.smode2));
+                     static_cast<unsigned long long>(gs.pmode), static_cast<unsigned long long>(gs.smode1),
+                     static_cast<unsigned long long>(gs.smode2));
         if (gs.pmode & 1u)
             printCircuit("circuit1", gs.dispfb1, gs.display1);
         if (gs.pmode & 2u)

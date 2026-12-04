@@ -1,0 +1,153 @@
+PS2Recomp patch 0093: CPU GS: COLCLAMP 0 wraps the blended colour instead of saturating
+
+What was missing: the CPU GS always saturated the result of alpha
+blending (and of dithering) to 0-255, the COLCLAMP = 1 behaviour. With
+COLCLAMP.CLAMP = 0 the GS keeps the low 8 bits instead, so values above
+255 wrap to small ones and values below 0 to large ones (GS manual,
+COLCLAMP; PCSX2 GSDrawScanline WriteFrame masks with 0xFF; paraLLEl-GS's
+ubershader takes fract(colour / 256)).
+
+How it was found: Protector of Earth Recomp's comparison of the CPU GS
+with paraLLEl-GS (findings/27 s.6 listed COLCLAMP = 0 as open). The game
+itself writes COLCLAMP = 1, so its picture does not change.
+
+The change: in the frame write, after blending and dithering, each colour
+channel is masked to 8 bits when COLCLAMP bit 0 is clear, clamped as
+before when it is set (SIMD path: an AND before the saturating packs;
+scalar path: a helper). The register's reset value stays 0 as before
+(GS::reset); programs that blend past 255 without ever writing COLCLAMP
+now wrap, as on PCSX2 and paraLLEl-GS. No other test changed.
+
+Test: new "COLCLAMP 1 saturates the blended colour, COLCLAMP 0 wraps it"
+(additive blend 0xC0 + 0x60/0x40/0x20 in CT32: 0xFFFFE0 clamped,
+0x2000E0 wrapped; CT16 dither of -4 below 0: 0 clamped, 31 per channel
+wrapped). It fails without the change. ps2x_tests 460/460.
+
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -1213,9 +1213,18 @@
+         const u8 srcG = g;
+         const u8 srcB = b;
+         // DTHE on a 16-bit frame buffer: the DIMX value for this pixel is
+-        // added to R, G and B after blending, then clamped (COLCLAMP = 1,
+-        // the only setting the runtime implements) and cut to 5 bits.
++        // added to R, G and B after blending, then cut to 8 bits by
++        // COLCLAMP and to 5 bits by the frame buffer format.
+         const int dither = (state.dthe & 1u) != 0u && bitsPerPixel(fpsm) == 16 ? ditherValue(state.dimx, x, y) : 0;
++        // COLCLAMP.CLAMP: 1 saturates the blended (and dithered) colour to
++        // 0-255; 0 keeps its low 8 bits, so it wraps (GS manual, COLCLAMP;
++        // PCSX2 GSDrawScanline WriteFrame; paraLLEl-GS ubershader: fract of
++        // value / 256).
++        const bool wrapColour = (state.colclamp & 1u) == 0u;
++        auto finishColour = [wrapColour](int value) -> uint8_t
++        {
++            return wrapColour ? static_cast<uint8_t>(value & 0xFF) : clampU8(value);
++        };
+ 
+         if (state.prim.abe)
+         {
+@@ -1252,6 +1261,12 @@
+                 // Dithering adds to the blend's result before the clamp
+                 // (PCSX2 GSDrawScanline WriteFrame); 0 when off.
+                 blended = _mm_add_epi32(blended, _mm_setr_epi32(dither, dither, dither, 0));
++                if (wrapColour)
++                {
++                    // COLCLAMP 0: keep the low 8 bits (two's complement, so
++                    // -1 becomes 255); the packs below then change nothing.
++                    blended = _mm_and_si128(blended, _mm_set1_epi32(0xFF));
++                }
+                 blended = _mm_packs_epi32(blended, blended);
+                 blended = _mm_packus_epi16(blended, blended);
+                 const uint32_t rgb = static_cast<uint32_t>(_mm_cvtsi128_si32(blended));
+@@ -1267,23 +1282,23 @@
+                         return cd;
+                     return 0;
+                 };
+-                r = clampU8(((pickRGB(asel, r, dr) - pickRGB(bsel, r, dr)) * cAlpha >> 7) + pickRGB(dsel, r, dr) + dither);
+-                g = clampU8(((pickRGB(asel, g, dg) - pickRGB(bsel, g, dg)) * cAlpha >> 7) + pickRGB(dsel, g, dg) + dither);
+-                b = clampU8(((pickRGB(asel, b, db) - pickRGB(bsel, b, db)) * cAlpha >> 7) + pickRGB(dsel, b, db) + dither);
++                r = finishColour(((pickRGB(asel, r, dr) - pickRGB(bsel, r, dr)) * cAlpha >> 7) + pickRGB(dsel, r, dr) + dither);
++                g = finishColour(((pickRGB(asel, g, dg) - pickRGB(bsel, g, dg)) * cAlpha >> 7) + pickRGB(dsel, g, dg) + dither);
++                b = finishColour(((pickRGB(asel, b, db) - pickRGB(bsel, b, db)) * cAlpha >> 7) + pickRGB(dsel, b, db) + dither);
+ #endif
+             }
+             else
+             {
+-                r = clampU8(srcR + dither);
+-                g = clampU8(srcG + dither);
+-                b = clampU8(srcB + dither);
++                r = finishColour(srcR + dither);
++                g = finishColour(srcG + dither);
++                b = finishColour(srcB + dither);
+             }
+         }
+         else if (dither != 0)
+         {
+-            r = clampU8(r + dither);
+-            g = clampU8(g + dither);
+-            b = clampU8(b + dither);
++            r = finishColour(r + dither);
++            g = finishColour(g + dither);
++            b = finishColour(b + dither);
+         }
+ 
+         if (writeMask.writeAlpha && (ctx.fba & 0x1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24)
+diff --git a/ps2xTest/src/ps2_gs_tests.cpp b/ps2xTest/src/ps2_gs_tests.cpp
+--- a/ps2xTest/src/ps2_gs_tests.cpp
++++ b/ps2xTest/src/ps2_gs_tests.cpp
+@@ -1098,6 +1098,54 @@
+             t.Equals(gs.ReadVram(GS_PSM_CT32, 0u, 1u, 0u, 0u), 0x00404040u, "a CT32 frame is not dithered");
+         });
+ 
++        tc.Run("COLCLAMP 1 saturates the blended colour, COLCLAMP 0 wraps it", [](TestCase &t)
++        {
++            // GS manual, COLCLAMP: CLAMP 0 = the low 8 bits of the result
++            // ("mask"), 1 = clamped to 0-255. Same in PCSX2 (GSDrawScanline
++            // WriteFrame: COLCLAMP 0 masks with 0xFF) and paraLLEl-GS (fract
++            // of colour / 256). Additive blending Cs * FIX/128 + Cd with FIX
++            // 128 over 0xC0 with 0x60 gives 0x120: 0xFF clamped, 0x20 wrapped.
++            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
++            GS gs;
++            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
++            gs.writeRegister(GS_REG_FRAME_1, (1ull << 16) | (static_cast<uint64_t>(GS_PSM_CT32) << 24));
++            gs.writeRegister(GS_REG_ZBUF_1, (1ull) << 32);
++            gs.writeRegister(GS_REG_SCISSOR_1, (63ull << 16) | (63ull << 48));
++            gs.writeRegister(GS_REG_TEST_1, 0x30000ull);
++            auto point = [&](int x, int y, uint64_t rgba, bool blend)
++            {
++                gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_POINT) | (blend ? (1ull << 6) : 0ull));
++                gs.writeRegister(GS_REG_RGBAQ, rgba);
++                gs.writeRegister(GS_REG_XYZ2, (static_cast<uint64_t>(y) << 20) | (static_cast<uint64_t>(x) << 4));
++            };
++            gs.writeRegister(GS_REG_ALPHA_1, 0x08ull | 0x20ull | 0x40ull | (128ull << 32));
++
++            gs.writeRegister(GS_REG_COLCLAMP, 1ull);
++            point(0, 0, 0x00C0C0C0ull, false);
++            point(0, 0, 0x00604020ull, true);
++            t.Equals(gs.ReadVram(GS_PSM_CT32, 0u, 1u, 0u, 0u) & 0x00FFFFFFu, 0x00FFFFE0u,
++                     "COLCLAMP 1: B 0xC0 + 0x60 and G 0xC0 + 0x40 saturate to 0xFF, R 0xC0 + 0x20 is 0xE0");
++
++            gs.writeRegister(GS_REG_COLCLAMP, 0ull);
++            point(1, 0, 0x00C0C0C0ull, false);
++            point(1, 0, 0x00604020ull, true);
++            t.Equals(gs.ReadVram(GS_PSM_CT32, 0u, 1u, 1u, 0u) & 0x00FFFFFFu, 0x002000E0u,
++                     "COLCLAMP 0: B 0x120 and G 0x100 keep their low 8 bits (0x20, 0x00), R 0xE0 is unchanged");
++
++            // Dithering below 0 wraps too: CT16, colour 0, DIMX entry -4 at
++            // (0, 0): -4 is 252 wrapped (5-bit 31), 0 clamped.
++            gs.writeRegister(GS_REG_FRAME_1, (1ull << 16) | (static_cast<uint64_t>(GS_PSM_CT16) << 24));
++            gs.writeRegister(GS_REG_DIMX, 0x6071243571603524ull); // entry (0,0) = 4 = -4 as 3-bit signed
++            gs.writeRegister(GS_REG_DTHE, 1ull);
++            gs.writeRegister(GS_REG_COLCLAMP, 1ull);
++            point(0, 4, 0x00000000ull, false);
++            t.Equals(gs.ReadVram(GS_PSM_CT16, 0u, 1u, 0u, 4u) & 0x7FFFu, 0u, "COLCLAMP 1: 0 - 4 clamps to 0");
++            gs.writeRegister(GS_REG_COLCLAMP, 0ull);
++            point(0, 4, 0x00000000ull, false);
++            t.Equals(gs.ReadVram(GS_PSM_CT16, 0u, 1u, 0u, 4u) & 0x7FFFu, 0x7FFFu,
++                     "COLCLAMP 0: 0 - 4 wraps to 252, 5-bit 31 in each channel");
++        });
++
+         tc.Run("CT32 raster writes alias cleanly into later CT32 texture sampling", [](TestCase &t)
+         {
+             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);

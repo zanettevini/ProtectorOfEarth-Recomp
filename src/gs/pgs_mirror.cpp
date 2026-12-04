@@ -19,7 +19,10 @@
 //   PS2Recomp patch 0090). The CPU GS still runs and still answers the
 //   game's readbacks and events (D4 step 3 takes that over); checks are off
 //   unless BEN10_GS_GPU_CHECK_EVERY asks for them. When no Vulkan device can
-//   be used, the window keeps the CPU GS's picture.
+//   be used, the window keeps the CPU GS's picture. By default the GPU
+//   thread waits for each picture's copy; BEN10_GS_GPU_READBACK=async takes
+//   it one VBlank later instead, without waiting (the status line reports
+//   the waits).
 //
 // HOW IT HOOKS IN
 //   - The GIF arbiter's output (PS2Runtime::gifArbiter(), set when the
@@ -107,13 +110,17 @@ namespace ben10::pgs_mirror
         std::atomic<uint64_t> producerWaits{0};
         std::atomic<uint64_t> shownFrames{0};  // show mode: scanouts handed to the window
         std::atomic<uint64_t> takenFrames{0};  // show mode: frames the window uploaded
+        std::atomic<uint64_t> readbacks{0};               // scanouts copied back to the CPU
+        std::atomic<uint64_t> readbackWaitMicros{0};      // time the GPU thread waited for those copies
+        std::atomic<uint64_t> readbackWaitWorstMicros{0}; // the longest such wait
     };
 
     class Mirror
     {
     public:
-        Mirror(PS2Runtime &runtime, bool show, uint32_t checkEvery, std::string dumpDir)
-            : m_runtime(runtime), m_show(show), m_checkEvery(checkEvery), m_dumpDir(std::move(dumpDir))
+        Mirror(PS2Runtime &runtime, bool show, bool asyncReadback, uint32_t checkEvery, std::string dumpDir)
+            : m_runtime(runtime), m_show(show), m_asyncReadback(asyncReadback), m_checkEvery(checkEvery),
+              m_dumpDir(std::move(dumpDir))
         {
             m_readyFuture = m_ready.get_future();
             m_thread = std::thread([this] { run(); });
@@ -171,11 +178,12 @@ namespace ben10::pgs_mirror
                 gs.dispfb1, gs.display1, gs.dispfb2, gs.display2, gs.extbuf, gs.extdata,
                 gs.extwrite, gs.bgcolor};
             std::copy(std::begin(regs), std::end(regs), item.regs);
-            // SMODE1 is written by the BIOS's SetGsCrt on a PS2; the
-            // runtime's SetGsCrt does not write it, so it reads 0 here, which
-            // paraLLEl-GS rejects ("Unknown video format", no picture). The
-            // game asks for NTSC interlaced (findings/27): RC 4, LC 32
-            // (analog), T1248 1, CMOD 2 (NTSC), the fields paraLLEl-GS reads.
+            // SMODE1 is written by the BIOS's SetGsCrt on a PS2, and by the
+            // runtime's since PS2Recomp patch 0091 (findings/27 s.9).
+            // paraLLEl-GS rejects SMODE1 = 0 ("Unknown video format", no
+            // picture), so if it still reads 0 (before the game's SetGsCrt)
+            // NTSC is assumed: RC 4, LC 32 (analog), T1248 1, CMOD 2, the
+            // fields paraLLEl-GS reads.
             if (item.regs[1] == 0)
                 item.regs[1] = 0x4504u;
             item.field = static_cast<uint32_t>((gs.csr.load(std::memory_order_relaxed) >> 13) & 1u); // CSR.FIELD
@@ -292,17 +300,51 @@ namespace ben10::pgs_mirror
                 device->privileged(item.regs);
                 pgs::Frame frame;
                 const bool dump = item.check && !m_dumpDir.empty();
-                const bool shown = device->scanout(item.field, dump || m_show, frame);
+                bool shown = false;
+                if (m_show && m_asyncReadback && !dump)
+                {
+                    // The previous field's picture comes out now, this one's
+                    // next VBlank (s.3 of findings/29).
+                    bool readyValid = false;
+                    shown = device->scanoutAsync(item.field, frame, readyValid);
+                    if (readyValid)
+                    {
+                        countReadback(*device);
+                        publish(&frame);
+                    }
+                    else if (!shown)
+                    {
+                        publish(nullptr); // nothing displayed and no picture in flight: black
+                    }
+                }
+                else
+                {
+                    shown = device->scanout(item.field, dump || m_show, frame);
+                    if (shown && (dump || m_show))
+                        countReadback(*device);
+                    if (m_show)
+                        publish(shown ? &frame : nullptr);
+                }
                 m_stats.scanouts.fetch_add(1, std::memory_order_relaxed);
                 if (!shown)
                     m_stats.emptyScanouts.fetch_add(1, std::memory_order_relaxed);
-                if (m_show)
-                    publish(shown ? &frame : nullptr);
                 if (item.check)
                 {
                     device->readVram(gpuVram);
                     compare(item, item.data, gpuVram, shown && dump ? &frame : nullptr);
                 }
+            }
+        }
+
+        void countReadback(const pgs::Device &device)
+        {
+            const uint64_t waited = device.lastReadbackWaitMicros();
+            m_stats.readbacks.fetch_add(1, std::memory_order_relaxed);
+            m_stats.readbackWaitMicros.fetch_add(waited, std::memory_order_relaxed);
+            uint64_t worst = m_stats.readbackWaitWorstMicros.load(std::memory_order_relaxed);
+            while (waited > worst &&
+                   !m_stats.readbackWaitWorstMicros.compare_exchange_weak(worst, waited, std::memory_order_relaxed))
+            {
             }
         }
 
@@ -512,15 +554,22 @@ namespace ben10::pgs_mirror
 
         std::string showSummary() const
         {
-            char text[128];
-            std::snprintf(text, sizeof(text), "; shown: %llu frames scanned out, %llu uploaded by the window",
+            char text[256];
+            const uint64_t readbacks = m_stats.readbacks.load();
+            std::snprintf(text, sizeof(text),
+                          "; shown: %llu frames scanned out, %llu uploaded by the window; readback (%s): mean wait "
+                          "%.2f ms, worst %.2f ms",
                           static_cast<unsigned long long>(m_stats.shownFrames.load()),
-                          static_cast<unsigned long long>(m_stats.takenFrames.load()));
+                          static_cast<unsigned long long>(m_stats.takenFrames.load()),
+                          m_asyncReadback ? "async" : "wait",
+                          readbacks ? double(m_stats.readbackWaitMicros.load()) / double(readbacks) / 1000.0 : 0.0,
+                          double(m_stats.readbackWaitWorstMicros.load()) / 1000.0);
             return text;
         }
 
         PS2Runtime &m_runtime;
         const bool m_show;
+        const bool m_asyncReadback; // show mode: BEN10_GS_GPU_READBACK=async
         const uint32_t m_checkEvery;
         const std::string m_dumpDir;
         std::thread m_thread;
@@ -586,7 +635,14 @@ namespace ben10::pgs_mirror
             std::fprintf(stderr, "[gs-gpu] VBlank handler not found, mirror not installed\n");
             return;
         }
-        g_mirror = new Mirror(runtime, show, checkEvery, dumpDir);
+        // How show mode reads the picture back: "wait" (default: each
+        // VBlank's picture, the GPU thread waits for its copy) or "async"
+        // (the copy finishes during the next VBlank: no wait, one VBlank
+        // later on screen). The status line gives the waits to choose by.
+        bool asyncReadback = false;
+        if (const char *readback = std::getenv("BEN10_GS_GPU_READBACK"); readback && std::strcmp(readback, "async") == 0)
+            asyncReadback = true;
+        g_mirror = new Mirror(runtime, show, asyncReadback, checkEvery, dumpDir);
         // Waits for the Vulkan device (well under a second) so that the
         // window is only switched to a GPU that works.
         if (!g_mirror->waitReady())
