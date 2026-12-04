@@ -35,7 +35,12 @@
    `-DBEN10_PARALLEL_GS=ON`, run the mirror on the AMD GPU (KNOWN_ISSUES
    R2) through the menus and the first level, and send the `[gs-gpu]`
    lines and the pictures, and look at the CPU GS's picture with patches
-   0087/0088 (text, menus, the level). The maintainer played the first level on
+   0087/0088 (text, menus, the level). On Windows (2026-12-04, without
+   the mirror: the variable was set in another window and did not reach
+   the game) the colours and text looked right, the paraLLEl-GS option
+   built with clang-cl, and the game held 30 fps; the picture jumped one
+   line at 60 Hz, fixed by patch 0089 (findings/28), to check. The
+   maintainer played the first level on
    Windows: the cutscenes run well but had colour stripes, fixed by patch
    0086 (PINTH/PINTEH, findings/25 s.9); to check in the next Windows
    build (full rebuild: the patch set changed). **Then:** D4 step 2 (the window shows

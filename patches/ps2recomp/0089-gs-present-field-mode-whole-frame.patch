@@ -1,0 +1,194 @@
+PS2Recomp patch 0089: interlaced field-mode output is shown as the whole frame
+
+What broke: the picture of Ben 10: Protector of Earth jumped up and down by
+one line many times a second, from the first screen to the levels
+(maintainer, Windows).
+
+Why: the game sets SMODE2 to INT 1, FFMD 0 (interlaced FIELD mode: the GS
+reads every other line of a full-height frame buffer, the even lines in one
+field and the odd lines in the next). Its frame buffers are full frames
+(DISPLAY DH 447). The runtime's presentation showed, at each VBlank, only
+the current field's lines, each doubled (applyFieldPresentation): rows
+0,0,2,2,... then 1,1,3,3,..., so the whole picture moved one line between
+fields, 60 times a second. A CRT draws the two fields on alternate
+scanlines, so on a PS2 the picture holds still.
+
+The fix: present the whole frame buffer at every VBlank in that mode (a
+"weave"). paraLLEl-GS does the same with its force_progressive option
+(GSRenderer: alternative sampling off). Interlaced FRAME mode (FFMD 1) is
+unchanged (it already read every line). The game's anti-flicker merge
+(circuit 1 one line below circuit 2, blended 50/50 by PMODE ALP 0x80) is
+still applied, as on the PS2.
+
+How it was found: BEN10_TRACE_DISPLAY (the port's display register log,
+findings/28) shows PMODE 0x8027, SMODE2 0x1, both circuits on the same
+buffer with DBY 1 and 0, at every VBlank of the boot screens; reading the
+presentation path found the per-field line doubling.
+
+Test: "latched host presentation line-doubles interlaced field output"
+checked the doubling itself; it is replaced by "latched host presentation
+shows interlaced field-mode output as the whole frame" (each host row is
+its own frame-buffer line, in both fields). ps2x_tests 457/457.
+
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index 892a1c2..b0188d2 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -522,33 +522,6 @@ namespace
+             static_cast<uint8_t>((pmode64 >> 8) & 0xFFu)};
+     }
+ 
+-    struct GSSmode2State
+-    {
+-        bool interlaced = false;
+-        bool frameMode = true;
+-    };
+-
+-    GSSmode2State decodeSMode2(uint64_t smode2)
+-    {
+-        return {(smode2 & 0x1ull) != 0ull, ((smode2 >> 1) & 0x1ull) != 0ull};
+-    }
+-
+-    void applyFieldPresentation(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height, bool oddField)
+-    {
+-        if (pixels.empty() || width == 0u || height < 2u)
+-            return;
+-        const std::vector<uint8_t> source = pixels;
+-        for (uint32_t y = 0; y < height; ++y)
+-        {
+-            uint32_t sourceY = ((y >> 1u) << 1u) + (oddField ? 1u : 0u);
+-            if (sourceY >= height)
+-                sourceY = height - 1u;
+-            std::memcpy(pixels.data() + y * kHostFrameWidth * 4u,
+-                        source.data() + sourceY * kHostFrameWidth * 4u,
+-                        width * 4u);
+-        }
+-    }
+-
+     void normalizePresentationAlpha(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
+     {
+         for (uint32_t y = 0; y < height; ++y)
+@@ -2471,9 +2444,14 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
+ {
+     PresentationFrame result{};
+     const GSPmodeState pmode = decodePmode(request.pmode);
+-    const GSSmode2State smode2 = decodeSMode2(request.smode2);
+-    const bool fieldMode = smode2.interlaced && !smode2.frameMode;
+-    const bool oddField = (request.vsyncTick & 1ull) != 0ull;
++    // Interlaced FIELD mode (SMODE2 INT 1, FFMD 0) reads every other line of
++    // a full-height frame buffer, the even lines in one field and the odd
++    // ones in the next; a CRT shows them on alternate scanlines, so the
++    // picture holds still. The host shows the whole frame buffer at every
++    // VBlank (a "weave", what paraLLEl-GS's force_progressive does): showing
++    // one field's lines doubled instead made the picture jump up and down
++    // one line at 60 Hz. Interlaced FRAME mode (FFMD 1) already reads every
++    // line here.
+     const GSFrameReg displayFrame1 = decodeDisplayFrame(request.dispfb1);
+     const GSFrameReg displayFrame2 = decodeDisplayFrame(request.dispfb2);
+     const GSDisplayReadOrigin origin1 = decodeDisplayReadOrigin(request.dispfb1);
+@@ -2566,8 +2544,6 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
+                     dst[3] = pmode.amod ? dst[3] : src[3];
+                 }
+             normalizePresentationAlpha(result.pixels, result.width, result.height);
+-            if (fieldMode)
+-                applyFieldPresentation(result.pixels, result.width, result.height, oddField);
+             result.displayFbp = displayFrame1.fbp;
+             result.sourceFbp = selected1.fbp;
+             return result;
+@@ -2581,8 +2557,6 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
+     GSFrameReg selected = displayFrame;
+     if (!copySource(displayFrame, origin, result.width, result.height, true, false, selected, result.pixels, result.usedPreferred))
+         return {};
+-    if (fieldMode)
+-        applyFieldPresentation(result.pixels, result.width, result.height, oddField);
+     normalizePresentationAlpha(result.pixels, result.width, result.height);
+     result.displayFbp = displayFrame.fbp;
+     result.sourceFbp = selected.fbp;
+diff --git a/ps2xTest/src/ps2_gs_tests.cpp b/ps2xTest/src/ps2_gs_tests.cpp
+index 39b9538..04065a2 100644
+--- a/ps2xTest/src/ps2_gs_tests.cpp
++++ b/ps2xTest/src/ps2_gs_tests.cpp
+@@ -1812,8 +1812,12 @@ void register_ps2_gs_tests()
+                      "single-circuit presentation should normalize the last row alpha");
+         });
+ 
+-        tc.Run("latched host presentation line-doubles interlaced field output", [](TestCase &t)
++        tc.Run("latched host presentation shows interlaced field-mode output as the whole frame", [](TestCase &t)
+         {
++            // SMODE2 INT 1, FFMD 0: each field reads every other line of the
++            // full-height buffer. The host shows the whole buffer at every
++            // VBlank, so the picture does not move between fields (doubling
++            // one field's lines made it jump one line at 60 Hz).
+             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+             GSRegisters regs{};
+             regs.pmode = 0x0001ull;
+@@ -1829,46 +1833,31 @@ void register_ps2_gs_tests()
+             GS gs;
+             gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+ 
+-            constexpr uint32_t kLine0 = 0x000000FFu;
+-            constexpr uint32_t kLine1 = 0x0000FF00u;
+-            constexpr uint32_t kLine2 = 0x00FF0000u;
+-            constexpr uint32_t kLine3 = 0x00FFFF00u;
+-            writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, 0u, kLine0);
+-            writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, 1u, kLine1);
+-            writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, 2u, kLine2);
+-            writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, 3u, kLine3);
++            constexpr uint32_t kLines[4] = {0x000000FFu, 0x0000FF00u, 0x00FF0000u, 0x00FFFF00u};
++            for (uint32_t y = 0; y < 4; ++y)
++                writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, y, kLines[y]);
+ 
+-            gs.latchHostPresentationFrame();
+-
+-            std::vector<uint8_t> latchedFrame;
+-            uint32_t latchedWidth = 0u;
+-            uint32_t latchedHeight = 0u;
+-            t.IsTrue(gs.copyLatchedHostPresentationFrame(latchedFrame, latchedWidth, latchedHeight),
+-                     "interlaced field presentation should produce a host frame");
+-            t.Equals(latchedWidth, 640u,
+-                     "field presentation should preserve display width");
+-            t.Equals(latchedHeight, 448u,
+-                     "field presentation should preserve display height");
+-
+-            auto pixelAtRow = [&](uint32_t row) -> uint32_t
++            for (uint32_t field = 0; field < 2; ++field)
+             {
+-                const size_t off = static_cast<size_t>(row) * 640u * 4u;
+-                return static_cast<uint32_t>(latchedFrame[off + 0u]) |
+-                       (static_cast<uint32_t>(latchedFrame[off + 1u]) << 8) |
+-                       (static_cast<uint32_t>(latchedFrame[off + 2u]) << 16);
+-            };
+-
+-            const uint32_t row0 = pixelAtRow(0u);
+-            const uint32_t row1 = pixelAtRow(1u);
+-            const uint32_t row2 = pixelAtRow(2u);
+-            const uint32_t row3 = pixelAtRow(3u);
+-
+-            t.Equals(row0, row1,
+-                     "field presentation should duplicate the active field into the next scanline");
+-            t.Equals(row2, row3,
+-                     "field presentation should duplicate later field scanlines as well");
+-            t.IsTrue(row0 != row2,
+-                     "field presentation should still preserve different source content across field rows");
++                regs.vsyncTick = field; // the even, then the odd field
++                gs.latchHostPresentationFrame();
++
++                std::vector<uint8_t> latchedFrame;
++                uint32_t latchedWidth = 0u;
++                uint32_t latchedHeight = 0u;
++                t.IsTrue(gs.copyLatchedHostPresentationFrame(latchedFrame, latchedWidth, latchedHeight),
++                         "interlaced field presentation should produce a host frame");
++                t.Equals(latchedWidth, 640u, "field presentation should preserve display width");
++                t.Equals(latchedHeight, 448u, "field presentation should preserve display height");
++                for (uint32_t row = 0; row < 4; ++row)
++                {
++                    const size_t off = static_cast<size_t>(row) * 640u * 4u;
++                    const uint32_t pixel = static_cast<uint32_t>(latchedFrame[off + 0u]) |
++                                           (static_cast<uint32_t>(latchedFrame[off + 1u]) << 8) |
++                                           (static_cast<uint32_t>(latchedFrame[off + 2u]) << 16);
++                    t.Equals(pixel, kLines[row], "each host row shows its own frame-buffer line, in both fields");
++                }
++            }
+         });
+ 
+         tc.Run("GIF PACKED A+D writes DISPFB1 and DISPLAY1 privileged registers", [](TestCase &t)
