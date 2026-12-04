@@ -137,6 +137,30 @@ words of GS memory in the two GS. Each GS reads it back with its own
 layout, so the texture looks the same; which layout the GS uses for an
 odd PSMT8 buffer width is not checked.
 
+## 7b. On a real GPU (Windows, 2026-12-04)
+
+The mirror (`BEN10_GS_GPU=mirror`, a check every 300 VBlanks) on an AMD
+RDNA2 GPU with patch 0094, menus and the first level:
+
+| Screen | Pixels differing (more than 8) |
+|---|---|
+| boot notices, legal text | 0.00-0.55% (0.00%) |
+| loading | 1.23% (0.01%) |
+| first level, 3D | 11.6-16.7% (0.03-1.45%) |
+
+Before patch 0094 the same screens of the level gave 12-16% (findings/27
+s.8): the Gouraud rule was not the main source in the game. In the
+pictures at VBlank 3600 and 4500, paraLLEl-GS is one step darker in about
+three quarters of the differing pixels (31,268 lower, 10,116 higher, 109
+mixed at 3600; 33,247 / 14,436 / 190 at 4500), spread evenly over the
+textured ground and walls, with the higher ones mostly on object edges
+and the HUD. A bias that one-sided points at a rounding rule applied to
+most textured pixels (bilinear filtering, s.6, or the texture function),
+not at coverage. The real GPU's sampler, unlike lavapipe's, is the
+reference paraLLEl-GS was tuned on, so the bilinear experiment of s.6 is
+worth repeating there (an A/B switch in the CPU GS, or `ben10_pgs_compare`
+built on Windows).
+
 ## 8. Open
 
 - Fog (s.5) and texture sampling and filtering (s.6): need a reference

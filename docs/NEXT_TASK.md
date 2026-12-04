@@ -63,7 +63,13 @@
    `BEN10_GS_GPU_READBACK=async` to compare the waits and the feel; and
    the mirror (`run-mirror.bat`) through the first level's fights, to
    compare the `check` lines with findings/27 s.8 (12-16% differing in
-   3D before patch 0094; findings/30 has the offline numbers). **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
+   3D before patch 0094; findings/30 has the offline numbers).
+   Done on Windows (findings/29 s.5b, findings/30 s.7b): show mode at
+   30 fps, readback waits about 2 ms, async felt the same (default stays
+   `wait`); the mirror still finds 12-17% of the level's pixels differing,
+   paraLLEl-GS mostly one step darker over textured surfaces. **Next:**
+   repeat the bilinear-rule experiment of findings/30 s.6 against the
+   real GPU (an A/B switch in the CPU GS), then D4 step 3. **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
    events; the CPU GS off).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).

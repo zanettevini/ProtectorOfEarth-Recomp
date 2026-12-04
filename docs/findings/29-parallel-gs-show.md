@@ -1,6 +1,6 @@
 # 29. paraLLEl-GS draws the window (decision D4 step 2)
 
-Status: in progress. Built and run on Linux (Mesa lavapipe); Windows untested.
+Status: works on Linux (Mesa lavapipe) and on Windows (AMD RDNA2, Vulkan 1.4).
 
 ## 1. What was asked
 
@@ -106,10 +106,26 @@ the title screen, with window screenshots every 30 seconds.
   say little about a real GPU: `wait` mean 25.8 ms (worst 226 ms),
   `async` mean 13.6 ms (worst 205 ms); both showed the same screens.
 
+## 5b. Windows (2026-12-04)
+
+Run by the maintainer on Windows with an AMD RDNA2 GPU (Vulkan 1.4), clang
+build with patches 0001-0094, through the menus and into the first level:
+
+- `BEN10_GS_GPU=show` (readback `wait`): the game at 30 frames a second
+  throughout, the GPU never fell behind (`the game waited for the GPU 0
+  times`, queue empty). Readback wait per VBlank: mean 1.2 ms in the menus
+  rising to 2.0 ms in the level, worst 5.8 ms. The window uploaded about
+  89% of the scanouts (it skips the ones it misses, s.3). ALASD.IRX not
+  loaded, sound as before.
+- `BEN10_GS_GPU_READBACK=async`: mean wait 0.01-0.03 ms, worst 7.8 ms,
+  30 frames a second; the maintainer felt no difference in the controls.
+  The default stays `wait` (the picture one VBlank sooner, for about 2 ms
+  of the GPU thread's time, not the game's).
+
 ## 6. Open
 
-- Windows on the AMD GPU: the picture, the frame rate, and any added
-  input lag.
+- ~~Windows on the AMD GPU: the picture, the frame rate, and any added
+  input lag.~~ Done, s.5b.
 - Upscaling (paraLLEl-GS's super-sampling) would give pictures larger than
   the runtime's 640x512 texture; the hook would need the texture to follow
   the source's size first.
