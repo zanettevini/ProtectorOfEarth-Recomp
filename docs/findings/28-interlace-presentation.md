@@ -48,7 +48,7 @@ it is paraLLEl-GS's `anti_blur` option, for later behind a setting).
   `ps2x_tests` 457/457.
 - Linux: 12 captures of the window in a row on the legal screen are
   identical (no vertical shift between any two).
-- Windows: not yet checked.
+- Windows (maintainer, 2026-12-04): the picture no longer moves.
 
 ## 5. Open
 

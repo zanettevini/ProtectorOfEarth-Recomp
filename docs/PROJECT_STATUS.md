@@ -132,7 +132,7 @@ game) and the [README](../README.md#-going-native) board.
 - The picture jumping one line at 60 Hz (maintainer, Windows): the game
   uses interlaced field mode with full frames; the host showed one
   field's lines doubled per VBlank. It now shows the whole frame (patch
-  0089, findings/28); stable on Linux.
+  0089, findings/28); stable on Linux and on Windows.
 - The cutscenes' colour stripes (maintainer, Windows): PINTH/PINTEH
   translated wrong, fixed by patch 0086 with two new instruction tests
   (findings/25 s.9); the movie frames are smooth on Linux.

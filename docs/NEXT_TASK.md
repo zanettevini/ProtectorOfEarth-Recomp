@@ -39,7 +39,7 @@
    the mirror: the variable was set in another window and did not reach
    the game) the colours and text looked right, the paraLLEl-GS option
    built with clang-cl, and the game held 30 fps; the picture jumped one
-   line at 60 Hz, fixed by patch 0089 (findings/28), to check. Then the
+   line at 60 Hz, fixed by patch 0089 (findings/28), confirmed. Then the
    mirror on Windows (findings/27 s.8): it runs on an AMD RDNA2 GPU at 30
    fps without holding the game back; in 3D, 12-16% of the pixels differ,
    almost all by one 5-bit step. The
