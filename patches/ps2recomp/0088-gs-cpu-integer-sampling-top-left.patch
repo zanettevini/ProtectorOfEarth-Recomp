@@ -1,0 +1,580 @@
+PS2Recomp patch 0088: the CPU GS samples pixels where the GS does
+
+What broke: the CPU GS's triangles and sprites differed from paraLLEl-GS
+(which follows the hardware) on nearly every textured edge: text, logos
+and 2D screens of Ben 10: Protector of Earth came out half a pixel off,
+blurred or sharpened on the wrong axis (findings/27 s.5, KNOWN_ISSUES
+B22). Three causes:
+
+1. Triangles were sampled at pixel centres (x + 0.5, y + 0.5), with every
+   pixel on an edge included (an epsilon). The GS samples a pixel at its
+   integer position and fills top-left: a pixel exactly on an edge is
+   drawn only for a top or left edge. So the CPU GS's colours and texture
+   coordinates were half a pixel off, and triangles sharing an edge both
+   drew the pixels on it (twice-blended seams; the right and bottom rows
+   of a quad drawn).
+2. Sprites covered from int(x0) for max(1, x1 - x0) pixels, and their UVs
+   were evaluated at pixel centres. The GS covers left <= x < right (a
+   sprite with both corners on one point covers nothing) and interpolates
+   at the integer position.
+3. FST sprites dropped UV's 4 fractional bits (u >> 4), so the usual
+   half-texel offset (+8) was lost; the centre sampling of 2. happened to
+   put most of it back.
+
+The fix: positions in exact 1/16-pixel integers (XYZ and XYOFFSET are
+12.4 fixed point, OFX/OFY's fraction kept); triangle edge functions in
+64-bit integers at integer pixel positions, with the top-left rule
+(inside: e > 0, or e == 0 on a top or left edge), weights from them for
+the interpolation; sprites cover ceil(left)..ceil(right) - 1 and
+interpolate UV/ST from v0 to v1 at the pixel's position; FST UV keeps its
+fraction. As in PCSX2's software rasteriser (GSRasterizer: ceil() of the
+top and left edges, values at integer positions) and paraLLEl-GS
+(evaluate_barycentric_ij at integer coordinates).
+
+Result: on the game's boot screens, legal text and intro movie, the CPU
+GS's frame buffer is now identical to paraLLEl-GS's (0 of 512 pages of GS
+memory differ), and within 0.24% of the pixels, by at most 8, on the
+auto-save notice (findings/27 s.7).
+
+Tests: new "GS rasterises at integer pixel positions with the top-left
+fill rule" (a two-triangle square drawn once per pixel and not on its
+right/bottom edges; empty and half-pixel sprites; a bilinear FST sprite
+with half-texel UVs reading exact texels): fails without the fix, passes
+with it. Eleven existing tests relied on the old rules and were changed
+without changing what they check or expect: eight drew one pixel with a
+sprite whose two corners were the same point (now one pixel and one texel
+apart); two STQ triangle tests read the value at pixel (1,1), worked out
+for the old centre sampling (XYOFFSET 0.5 pixel now puts the integer
+sample at the same point); the triangle-fan test read CT32 pixels at
+y * 64 + x, not at their swizzled GS address (now through
+readReferencePSMCT32Pixel). ps2x_tests 457/457.
+
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index 0cf4b0b..892a1c2 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -1657,26 +1657,25 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+     const GSVertex &v1 = batch.vertices[1];
+     const auto &ctx = state.context;
+ 
+-    int ofx = ctx.xyoffset.ofx >> 4;
+-    int ofy = ctx.xyoffset.ofy >> 4;
+-
+-    int x0 = static_cast<int>(v0.x) - ofx;
+-    int y0 = static_cast<int>(v0.y) - ofy;
+-    int x1 = static_cast<int>(v1.x) - ofx;
+-    int y1 = static_cast<int>(v1.y) - ofy;
++    // Window positions in 1/16 pixel, exact (see DrawTriangle). The GS
++    // samples pixels at integer positions and fills top-left: a sprite
++    // covers the pixels with left <= x < right and top <= y < bottom, so
++    // a sprite from 0.0 to 32.0 covers 32 columns, and one narrower than a
++    // pixel may cover none.
++    const int64_t X0 = static_cast<int64_t>(std::llround(v0.x * 16.0f)) - static_cast<int64_t>(ctx.xyoffset.ofx);
++    const int64_t Y0 = static_cast<int64_t>(std::llround(v0.y * 16.0f)) - static_cast<int64_t>(ctx.xyoffset.ofy);
++    const int64_t X1 = static_cast<int64_t>(std::llround(v1.x * 16.0f)) - static_cast<int64_t>(ctx.xyoffset.ofx);
++    const int64_t Y1 = static_cast<int64_t>(std::llround(v1.y * 16.0f)) - static_cast<int64_t>(ctx.xyoffset.ofy);
+     u32 z1 = static_cast<u32>(v1.z);
+ 
+-    if (x0 > x1)
+-        std::swap(x0, x1);
+-    if (y0 > y1)
+-        std::swap(y0, y1);
+-
+-    const int unclippedX0 = x0;
+-    const int unclippedY0 = y0;
+-    const int spanX = std::max(1, x1 - x0);
+-    const int spanY = std::max(1, y1 - y0);
+-    const int unclippedX1 = unclippedX0 + spanX - 1;
+-    const int unclippedY1 = unclippedY0 + spanY - 1;
++    // ceil(v / 16) for any sign.
++    auto ceilPixel = [](int64_t v) -> int { return static_cast<int>(v >= 0 ? (v + 15) / 16 : -((-v) / 16)); };
++    const int unclippedX0 = ceilPixel(std::min(X0, X1));
++    const int unclippedY0 = ceilPixel(std::min(Y0, Y1));
++    const int unclippedX1 = ceilPixel(std::max(X0, X1)) - 1;
++    const int unclippedY1 = ceilPixel(std::max(Y0, Y1)) - 1;
++    if (unclippedX1 < unclippedX0 || unclippedY1 < unclippedY0)
++        return;
+ 
+     // If the sprite rectangle is fully outside scissor, nothing should render.
+     if (unclippedX1 < ctx.scissor.x0 || unclippedX0 > ctx.scissor.x1 ||
+@@ -1714,10 +1713,13 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+         float u0f, v0f, u1f, v1f;
+         if (state.prim.fst)
+         {
+-            u0f = static_cast<float>(v0.u >> 4);
+-            v0f = static_cast<float>(v0.v >> 4);
+-            u1f = static_cast<float>(v1.u >> 4);
+-            v1f = static_cast<float>(v1.v >> 4);
++            // UV is 12.4 fixed point: keep the sub-texel part (a game's
++            // usual +8 = half a texel; dropping it shifted every sample by
++            // up to a texel).
++            u0f = static_cast<float>(v0.u) / 16.0f;
++            v0f = static_cast<float>(v0.v) / 16.0f;
++            u1f = static_cast<float>(v1.u) / 16.0f;
++            v1f = static_cast<float>(v1.v) / 16.0f;
+         }
+         else
+         {
+@@ -1729,23 +1731,23 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+             v1f = (v1.t / q1) * static_cast<float>(texH);
+         }
+ 
+-        float spriteW = static_cast<float>(spanX);
+-        float spriteH = static_cast<float>(spanY);
+-        if (spriteW < 1.0f)
+-            spriteW = 1.0f;
+-        if (spriteH < 1.0f)
+-            spriteH = 1.0f;
++        // U and V are interpolated from v0 to v1 at each pixel's integer
++        // position (both are non-zero spans: the sprite covers a pixel).
++        const float invSpanX = 16.0f / static_cast<float>(X1 - X0);
++        const float invSpanY = 16.0f / static_cast<float>(Y1 - Y0);
++        const float x0f = static_cast<float>(X0) / 16.0f;
++        const float y0f = static_cast<float>(Y0) / 16.0f;
+ 
+         for (int y = drawY0; y <= drawY1; ++y)
+         {
+             if (!rowInBand(y))
+                 continue;
+-            float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
++            const float ty = (static_cast<float>(y) - y0f) * invSpanY;
+             float texVf = v0f + (v1f - v0f) * ty;
+ 
+             for (int x = drawX0; x <= drawX1; ++x)
+             {
+-                float tx = (static_cast<float>(x - unclippedX0) + 0.5f) / spriteW;
++                const float tx = (static_cast<float>(x) - x0f) * invSpanX;
+                 float texUf = u0f + (u1f - u0f) * tx;
+                 uint32_t texel = 0xFFFF00FFu;
+                 if (state.prim.fst)
+@@ -1819,15 +1821,21 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+     const GSVertex &v2 = batch.vertices[2];
+     const auto &ctx = state.context;
+ 
+-    int ofx = ctx.xyoffset.ofx >> 4;
+-    int ofy = ctx.xyoffset.ofy >> 4;
+-
+-    float fx0 = v0.x - static_cast<float>(ofx);
+-    float fy0 = v0.y - static_cast<float>(ofy);
+-    float fx1 = v1.x - static_cast<float>(ofx);
+-    float fy1 = v1.y - static_cast<float>(ofy);
+-    float fx2 = v2.x - static_cast<float>(ofx);
+-    float fy2 = v2.y - static_cast<float>(ofy);
++    // Window positions in the GS's 1/16-pixel fixed point: XYZ is 12.4
++    // fixed point (the vertex floats hold it exactly) and XYOFFSET too, so
++    // the subtraction keeps OFX/OFY's fraction and every value is exact.
++    const int64_t X0 = static_cast<int64_t>(std::llround(v0.x * 16.0f)) - static_cast<int64_t>(ctx.xyoffset.ofx);
++    const int64_t Y0 = static_cast<int64_t>(std::llround(v0.y * 16.0f)) - static_cast<int64_t>(ctx.xyoffset.ofy);
++    const int64_t X1 = static_cast<int64_t>(std::llround(v1.x * 16.0f)) - static_cast<int64_t>(ctx.xyoffset.ofx);
++    const int64_t Y1 = static_cast<int64_t>(std::llround(v1.y * 16.0f)) - static_cast<int64_t>(ctx.xyoffset.ofy);
++    const int64_t X2 = static_cast<int64_t>(std::llround(v2.x * 16.0f)) - static_cast<int64_t>(ctx.xyoffset.ofx);
++    const int64_t Y2 = static_cast<int64_t>(std::llround(v2.y * 16.0f)) - static_cast<int64_t>(ctx.xyoffset.ofy);
++    const float fx0 = static_cast<float>(X0) / 16.0f;
++    const float fy0 = static_cast<float>(Y0) / 16.0f;
++    const float fx1 = static_cast<float>(X1) / 16.0f;
++    const float fy1 = static_cast<float>(Y1) / 16.0f;
++    const float fx2 = static_cast<float>(X2) / 16.0f;
++    const float fy2 = static_cast<float>(Y2) / 16.0f;
+ 
+     int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
+     int maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));
+@@ -1849,13 +1857,28 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+     if (state.prim.tme)
+         BeginSampling(state, samplerSetup);
+ 
+-    float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
+-    if (std::fabs(denom) < 0.001f)
++    // The GS samples each pixel at its integer position (x, y), not at
++    // x + 0.5 (the reason for the "half-pixel offset" of GPU renderers of the
++    // GS), and fills with the top-left rule: a pixel exactly on an edge
++    // belongs to the triangle only if that edge is a top or left edge, so
++    // triangles sharing an edge draw each pixel once.
++    // Edge functions in exact integers (1/256 pixel^2): e_i > 0 inside. e0
++    // and e1 are the weights of v0 and v1 times |D|; e2 = |D| - e0 - e1.
++    const int64_t D = (Y1 - Y2) * (X0 - X2) + (X2 - X1) * (Y0 - Y2);
++    if (D == 0)
+         return;
+-
+-    const float winding = (denom < 0.0f) ? -1.0f : 1.0f;
+-    const float invAbsDenom = 1.0f / std::fabs(denom);
+-    constexpr float kEdgeEpsilon = 1.0e-4f;
++    const int64_t sign = D < 0 ? -1 : 1;
++    const int64_t absD = D * sign;
++    const int64_t ea0 = (Y1 - Y2) * sign, eb0 = (X2 - X1) * sign; // d e0 / dx, d e0 / dy
++    const int64_t ea1 = (Y2 - Y0) * sign, eb1 = (X0 - X2) * sign;
++    const int64_t ea2 = -(ea0 + ea1), eb2 = -(eb0 + eb1);
++    // Top or left edge: the inside grows towards +x (a left edge), or the
++    // edge is horizontal and the inside grows towards +y (a top edge; y
++    // grows downwards).
++    const bool topLeft0 = ea0 > 0 || (ea0 == 0 && eb0 > 0);
++    const bool topLeft1 = ea1 > 0 || (ea1 == 0 && eb1 > 0);
++    const bool topLeft2 = ea2 > 0 || (ea2 == 0 && eb2 > 0);
++    const double invAbsD = 1.0 / static_cast<double>(absD);
+ 
+ #if PS2_GS_BILINEAR_SIMD
+     // Per-vertex colour (the bytes as four floats) and S, T, Q.
+@@ -1956,70 +1979,28 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+         WritePixelWith(pixelSetup, state, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog, insideScissor);
+     };
+ 
+-#if PS2_GS_BILINEAR_SIMD
+-    // The edge test four pixels at a time: w0, w1 and w2 per lane with the
+-    // scalar expressions' operations in the same order, and a pixel is
+-    // skipped exactly when one of them is below -kEdgeEpsilon (a NaN weight
+-    // is not, as in the scalar test).
+-    const __m128 e0a = _mm_set1_ps(fy1 - fy2), e0b = _mm_set1_ps(fx2 - fx1);
+-    const __m128 e1a = _mm_set1_ps(fy2 - fy0), e1b = _mm_set1_ps(fx0 - fx2);
+-    const __m128 vfx2 = _mm_set1_ps(fx2);
+-    const __m128 vwinding = _mm_set1_ps(winding);
+-    const __m128 vinv = _mm_set1_ps(invAbsDenom);
+-    const __m128 vone = _mm_set1_ps(1.0f);
+-    const __m128 vneg = _mm_set1_ps(-kEdgeEpsilon);
+-    const __m128 vhalf = _mm_set1_ps(0.5f);
+     for (int y = minY; y <= maxY; ++y)
+     {
+         if (!rowInBand(y))
+             continue;
+-        float py = static_cast<float>(y) + 0.5f;
+-        const __m128 dy = _mm_set1_ps(py - fy2);
+-        for (int x = minX; x <= maxX; x += 4)
+-        {
+-            const __m128 px = _mm_add_ps(_mm_cvtepi32_ps(_mm_setr_epi32(x, x + 1, x + 2, x + 3)), vhalf);
+-            const __m128 dx = _mm_sub_ps(px, vfx2);
+-            const __m128 w0v = _mm_mul_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(e0a, dx), _mm_mul_ps(e0b, dy)), vwinding), vinv);
+-            const __m128 w1v = _mm_mul_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(e1a, dx), _mm_mul_ps(e1b, dy)), vwinding), vinv);
+-            const __m128 w2v = _mm_sub_ps(_mm_sub_ps(vone, w0v), w1v);
+-            const __m128 outside = _mm_or_ps(_mm_or_ps(_mm_cmplt_ps(w0v, vneg), _mm_cmplt_ps(w1v, vneg)), _mm_cmplt_ps(w2v, vneg));
+-            int covered = (~_mm_movemask_ps(outside)) & 0xF;
+-            if (maxX - x < 3)
+-                covered &= (1 << (maxX - x + 1)) - 1;
+-            if (covered == 0)
++        const int64_t dy = static_cast<int64_t>(y) * 16 - Y2;
++        // Edge values at x = minX, then stepped by 16 (one pixel) per x.
++        const int64_t dx0 = static_cast<int64_t>(minX) * 16 - X2;
++        int64_t e0 = ea0 * dx0 + eb0 * dy;
++        int64_t e1 = ea1 * dx0 + eb1 * dy;
++        const int64_t step0 = ea0 * 16, step1 = ea1 * 16;
++        for (int x = minX; x <= maxX; ++x, e0 += step0, e1 += step1)
++        {
++            const int64_t e2 = absD - e0 - e1;
++            if (!(e0 > 0 || (e0 == 0 && topLeft0)) || !(e1 > 0 || (e1 == 0 && topLeft1)) ||
++                !(e2 > 0 || (e2 == 0 && topLeft2)))
+                 continue;
+-            alignas(16) float w0s[4], w1s[4], w2s[4];
+-            _mm_store_ps(w0s, w0v);
+-            _mm_store_ps(w1s, w1v);
+-            _mm_store_ps(w2s, w2v);
+-            for (int lane = 0; lane < 4; ++lane)
+-            {
+-                if (covered & (1 << lane))
+-                    shadePixel(x + lane, y, w0s[lane], w1s[lane], w2s[lane]);
+-            }
+-        }
+-    }
+-#else
+-    for (int y = minY; y <= maxY; ++y)
+-    {
+-        if (!rowInBand(y))
+-            continue;
+-        float py = static_cast<float>(y) + 0.5f;
+-        for (int x = minX; x <= maxX; ++x)
+-        {
+-            float px = static_cast<float>(x) + 0.5f;
+-
+-            float w0 = (((fy1 - fy2) * (px - fx2) + (fx2 - fx1) * (py - fy2)) * winding) * invAbsDenom;
+-            float w1 = (((fy2 - fy0) * (px - fx2) + (fx0 - fx2) * (py - fy2)) * winding) * invAbsDenom;
+-            float w2 = 1.0f - w0 - w1;
+-
+-            if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
+-                continue;
+-
++            const float w0 = static_cast<float>(static_cast<double>(e0) * invAbsD);
++            const float w1 = static_cast<float>(static_cast<double>(e1) * invAbsD);
++            const float w2 = 1.0f - w0 - w1;
+             shadePixel(x, y, w0, w1, w2);
+         }
+     }
+-#endif
+ }
+ 
+ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
+diff --git a/ps2xTest/src/ps2_gs_tests.cpp b/ps2xTest/src/ps2_gs_tests.cpp
+index 9eb234a..39b9538 100644
+--- a/ps2xTest/src/ps2_gs_tests.cpp
++++ b/ps2xTest/src/ps2_gs_tests.cpp
+@@ -940,6 +940,83 @@ void register_ps2_gs_tests()
+                      "with FBA enabled, CT32 writes should force the framebuffer alpha high bit");
+         });
+ 
++        tc.Run("GS rasterises at integer pixel positions with the top-left fill rule", [](TestCase &t)
++        {
++            // The GS samples a pixel at its integer position and fills
++            // top-left: an edge on a pixel's position includes it only for a
++            // top or left edge, so a sprite covers left <= x < right and
++            // triangles sharing an edge draw each pixel once (PCSX2
++            // GSRasterizer: ceil() of the top and left edges).
++            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
++            GS gs;
++            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
++            gs.writeRegister(GS_REG_FRAME_1, (1ull << 16) | (static_cast<uint64_t>(GS_PSM_CT32) << 24));
++            gs.writeRegister(GS_REG_ZBUF_1, (1ull) << 32);
++            gs.writeRegister(GS_REG_SCISSOR_1, (31ull << 16) | (31ull << 48));
++            gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
++            gs.writeRegister(GS_REG_TEST_1, 0x30000ull);
++            auto xy = [](uint32_t x16, uint32_t y16) -> uint64_t { return static_cast<uint64_t>(x16) | (static_cast<uint64_t>(y16) << 16); };
++            auto px = [&](uint32_t x, uint32_t y) -> uint32_t { return readReferencePSMCT32Pixel(vram, 0u, 1u, x, y); };
++
++            // 1. A square from (1,1) to (5,5) as a two-triangle strip, blended
++            //    additively (Cs * FIX/128 + Cd, FIX 128): a pixel drawn twice
++            //    would read 0x20.
++            gs.writeRegister(GS_REG_ALPHA_1, 0x08ull | 0x20ull | 0x40ull | (128ull << 32));
++            gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_TRISTRIP) | (1ull << 6));
++            gs.writeRegister(GS_REG_RGBAQ, 0x00101010ull);
++            gs.writeRegister(GS_REG_XYZ2, xy(16, 16));
++            gs.writeRegister(GS_REG_XYZ2, xy(80, 16));
++            gs.writeRegister(GS_REG_XYZ2, xy(16, 80));
++            gs.writeRegister(GS_REG_XYZ2, xy(80, 80));
++            bool once = true, outsideClear = true;
++            for (uint32_t y = 0; y <= 6; ++y)
++                for (uint32_t x = 0; x <= 6; ++x)
++                {
++                    const bool inside = x >= 1 && x <= 4 && y >= 1 && y <= 4;
++                    const uint32_t rgb = px(x, y) & 0x00FFFFFFu;
++                    if (inside && rgb != 0x101010u)
++                        once = false;
++                    if (!inside && rgb != 0u)
++                        outsideClear = false;
++                }
++            t.IsTrue(once, "each pixel of the square, (1,1)-(4,4), is drawn exactly once");
++            t.IsTrue(outsideClear, "the right and bottom edges (x = 5, y = 5) are not drawn");
++
++            // 2. Sprites: both corners on one point cover nothing; from 8.5
++            //    to 10.5 covers pixels 9 and 10 (8.5 <= x < 10.5).
++            gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_SPRITE));
++            gs.writeRegister(GS_REG_RGBAQ, 0x00FFFFFFull);
++            gs.writeRegister(GS_REG_XYZ2, xy(128, 16));
++            gs.writeRegister(GS_REG_XYZ2, xy(128, 16));
++            t.Equals(px(8, 1) & 0x00FFFFFFu, 0u, "a sprite with both corners on one point covers no pixel");
++            gs.writeRegister(GS_REG_XYZ2, xy(136, 128));
++            gs.writeRegister(GS_REG_XYZ2, xy(168, 144));
++            t.Equals(px(8, 8) & 0x00FFFFFFu, 0u, "pixel 8 lies left of 8.5");
++            t.Equals(px(9, 8) & 0x00FFFFFFu, 0xFFFFFFu, "pixel 9 is covered");
++            t.Equals(px(10, 8) & 0x00FFFFFFu, 0xFFFFFFu, "pixel 10 is covered");
++            t.Equals(px(11, 8) & 0x00FFFFFFu, 0u, "pixel 11 lies right of 10.5");
++
++            // 3. A bilinear FST sprite with UV half a texel in (+8 in 12.4):
++            //    pixel x samples u = x + 0.5, filtered at u - 0.5 = x, so each
++            //    pixel reads its own texel exactly.
++            constexpr uint32_t kTexTbp = 64u;
++            const uint32_t texels[4] = {0x80112233u, 0x80445566u, 0x80778899u, 0x80AABBCCu};
++            for (uint32_t i = 0; i < 4; ++i)
++                writeReferencePSMCT32Pixel(vram, kTexTbp, 1u, i, 0u, texels[i]);
++            const uint64_t tex0 = static_cast<uint64_t>(kTexTbp) | (1ull << 14) | (static_cast<uint64_t>(GS_PSM_CT32) << 20) |
++                                  (2ull << 26) | (0ull << 30) | (1ull << 34) | (1ull << 35); // 4x1, TCC, DECAL
++            gs.writeRegister(GS_REG_TEX0_1, tex0);
++            gs.writeRegister(GS_REG_TEX1_1, (1ull << 5) | (1ull << 6)); // MMAG, MMIN linear
++            gs.writeRegister(GS_REG_CLAMP_1, 1ull | (1ull << 2));       // CLAMP in U and V
++            gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_SPRITE) | (1ull << 4) | (1ull << 8)); // TME, FST
++            gs.writeRegister(GS_REG_UV, 8ull | (8ull << 16));
++            gs.writeRegister(GS_REG_XYZ2, xy(192, 192));
++            gs.writeRegister(GS_REG_UV, 72ull | (24ull << 16));
++            gs.writeRegister(GS_REG_XYZ2, xy(256, 208));
++            for (uint32_t i = 0; i < 4; ++i)
++                t.Equals(px(12u + i, 12u), texels[i], "a half-texel UV offset reads each texel unfiltered");
++        });
++
+         tc.Run("DTHE dithers 16-bit frame writes with the DIMX matrix", [](TestCase &t)
+         {
+             // The PS2's usual matrix (written by Ben 10: Protector of Earth):
+@@ -1052,8 +1129,11 @@ void register_ps2_gs_tests()
+             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
+             gs.writeRegister(GS_REG_UV, kUvRow1);
+             gs.writeRegister(GS_REG_XYZ2, 0ull);
+-            gs.writeRegister(GS_REG_UV, kUvRow1);
+-            gs.writeRegister(GS_REG_XYZ2, 0ull);
++            // The second corner one pixel (and one texel) further: the GS fills
++            // left <= x < right, so a sprite with both corners on the same point
++            // covers no pixel.
++            gs.writeRegister(GS_REG_UV, (kUvRow1) + (16ull | (16ull << 16)));
++            gs.writeRegister(GS_REG_XYZ2, (0ull) + (16ull | (16ull << 16)));
+ 
+             const uint32_t dstPixel = readReferenceFramePSMCT32Pixel(vram, 150u, 1u, 0u, 0u);
+             t.Equals(dstPixel, static_cast<uint32_t>(kSourceColor),
+@@ -2860,8 +2940,11 @@ void register_ps2_gs_tests()
+             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
+             gs.writeRegister(GS_REG_UV, 0ull);
+             gs.writeRegister(GS_REG_XYZ2, 0ull);
+-            gs.writeRegister(GS_REG_UV, 0ull);
+-            gs.writeRegister(GS_REG_XYZ2, 0ull);
++            // The second corner one pixel (and one texel) further: the GS fills
++            // left <= x < right, so a sprite with both corners on the same point
++            // covers no pixel.
++            gs.writeRegister(GS_REG_UV, (0ull) + (16ull | (16ull << 16)));
++            gs.writeRegister(GS_REG_XYZ2, (0ull) + (16ull | (16ull << 16)));
+ 
+             uint32_t pixel = 0u;
+             std::memcpy(&pixel, vram.data(), sizeof(pixel));
+@@ -3133,8 +3216,11 @@ void register_ps2_gs_tests()
+             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
+             gs.writeRegister(GS_REG_UV, 0ull);
+             gs.writeRegister(GS_REG_XYZ2, 0ull);
+-            gs.writeRegister(GS_REG_UV, 0ull);
+-            gs.writeRegister(GS_REG_XYZ2, 0ull);
++            // The second corner one pixel (and one texel) further: the GS fills
++            // left <= x < right, so a sprite with both corners on the same point
++            // covers no pixel.
++            gs.writeRegister(GS_REG_UV, (0ull) + (16ull | (16ull << 16)));
++            gs.writeRegister(GS_REG_XYZ2, (0ull) + (16ull | (16ull << 16)));
+ 
+             uint32_t pixel = 0u;
+             std::memcpy(&pixel, vram.data(), sizeof(pixel));
+@@ -3195,8 +3281,11 @@ void register_ps2_gs_tests()
+             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
+             gs.writeRegister(GS_REG_UV, 0ull);
+             gs.writeRegister(GS_REG_XYZ2, 0ull);
+-            gs.writeRegister(GS_REG_UV, 0ull);
+-            gs.writeRegister(GS_REG_XYZ2, 0ull);
++            // The second corner one pixel (and one texel) further: the GS fills
++            // left <= x < right, so a sprite with both corners on the same point
++            // covers no pixel.
++            gs.writeRegister(GS_REG_UV, (0ull) + (16ull | (16ull << 16)));
++            gs.writeRegister(GS_REG_XYZ2, (0ull) + (16ull | (16ull << 16)));
+ 
+             uint32_t pixel = 0u;
+             std::memcpy(&pixel, vram.data(), sizeof(pixel));
+@@ -3261,8 +3350,11 @@ void register_ps2_gs_tests()
+             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
+             gs.writeRegister(GS_REG_UV, 0ull);
+             gs.writeRegister(GS_REG_XYZ2, 0ull);
+-            gs.writeRegister(GS_REG_UV, 0ull);
+-            gs.writeRegister(GS_REG_XYZ2, 0ull);
++            // The second corner one pixel (and one texel) further: the GS fills
++            // left <= x < right, so a sprite with both corners on the same point
++            // covers no pixel.
++            gs.writeRegister(GS_REG_UV, (0ull) + (16ull | (16ull << 16)));
++            gs.writeRegister(GS_REG_XYZ2, (0ull) + (16ull | (16ull << 16)));
+ 
+             uint32_t pixel = 0u;
+             std::memcpy(&pixel, vram.data(), sizeof(pixel));
+@@ -3798,7 +3890,10 @@ void register_ps2_gs_tests()
+                 gs.writeRegister(GS_REG_FRAME_1, kFrame);
+                 gs.writeRegister(GS_REG_ZBUF_1, kZbuf);
+                 gs.writeRegister(GS_REG_SCISSOR_1, kScissor);
+-                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
++                // XYOFFSET (0.5, 0.5) pixel: the GS samples pixel (1,1) at its integer
++            // position, (1.5, 1.5) from the vertex at (0,0) with this offset, the
++            // point whose interpolated values the expectation below works out.
++            gs.writeRegister(GS_REG_XYOFFSET_1, 8ull | (8ull << 32));
+                 gs.writeRegister(GS_REG_TEST_1, 0x30000ull);
+                 gs.writeRegister(GS_REG_ALPHA_1, 0ull);
+                 gs.writeRegister(GS_REG_TEX0_1, kTex0);
+@@ -3965,7 +4060,10 @@ void register_ps2_gs_tests()
+             gs.writeRegister(GS_REG_FRAME_1, kFrame);
+             gs.writeRegister(GS_REG_ZBUF_1, kZbuf);
+             gs.writeRegister(GS_REG_SCISSOR_1, (4ull << 16) | (4ull << 48));
+-            gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
++            // XYOFFSET (0.5, 0.5) pixel: the GS samples pixel (1,1) at its integer
++            // position, (1.5, 1.5) from the vertex at (0,0) with this offset, the
++            // point whose interpolated values the expectation below works out.
++            gs.writeRegister(GS_REG_XYOFFSET_1, 8ull | (8ull << 32));
+             gs.writeRegister(GS_REG_TEST_1, 0x30000ull);
+             gs.writeRegister(GS_REG_TEX0_1, kTex0);
+             gs.writeRegister(GS_REG_CLAMP_1, 1ull);
+@@ -4190,9 +4288,9 @@ void register_ps2_gs_tests()
+                 int last = -1;
+                 for (uint32_t x = 6u; x <= 26u; ++x)
+                 {
+-                    const size_t offset = (static_cast<size_t>(y) * 64u + static_cast<size_t>(x)) * 4u;
+-                    uint32_t pixel = 0u;
+-                    std::memcpy(&pixel, vram.data() + offset, sizeof(pixel));
++                    // CT32 frame pixels are swizzled into blocks and pages:
++                    // read them at their GS address, not at y * 64 + x.
++                    const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, x, static_cast<uint32_t>(y));
+                     if ((pixel & 0x00FFFFFFu) != 0u)
+                     {
+                         if (first < 0)
+@@ -4211,9 +4309,9 @@ void register_ps2_gs_tests()
+                 sawFilledRow = true;
+                 for (int x = first; x <= last; ++x)
+                 {
+-                    const size_t offset = (static_cast<size_t>(y) * 64u + static_cast<size_t>(x)) * 4u;
+-                    uint32_t pixel = 0u;
+-                    std::memcpy(&pixel, vram.data() + offset, sizeof(pixel));
++                    // CT32 frame pixels are swizzled into blocks and pages:
++                    // read them at their GS address, not at y * 64 + x.
++                    const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, x, static_cast<uint32_t>(y));
+                     if ((pixel & 0x00FFFFFFu) == 0u)
+                     {
+                         t.Fail("triangle fan quad should not leave interior holes within a covered row");
+@@ -4803,8 +4901,11 @@ void register_ps2_gs_tests()
+             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
+             gs.writeRegister(GS_REG_UV, 0ull);
+             gs.writeRegister(GS_REG_XYZ2, 0ull);
+-            gs.writeRegister(GS_REG_UV, 0ull);
+-            gs.writeRegister(GS_REG_XYZ2, 0ull);
++            // The second corner one pixel (and one texel) further: the GS fills
++            // left <= x < right, so a sprite with both corners on the same point
++            // covers no pixel.
++            gs.writeRegister(GS_REG_UV, (0ull) + (16ull | (16ull << 16)));
++            gs.writeRegister(GS_REG_XYZ2, (0ull) + (16ull | (16ull << 16)));
+ 
+             uint32_t pixelHL = 0u;
+             std::memcpy(&pixelHL, vram.data(), sizeof(pixelHL));
+@@ -4826,8 +4927,11 @@ void register_ps2_gs_tests()
+             gs.writeRegister(GS_REG_TEX0_1, kTex0HH);
+             gs.writeRegister(GS_REG_UV, 0ull);
+             gs.writeRegister(GS_REG_XYZ2, 0ull);
+-            gs.writeRegister(GS_REG_UV, 0ull);
+-            gs.writeRegister(GS_REG_XYZ2, 0ull);
++            // The second corner one pixel (and one texel) further: the GS fills
++            // left <= x < right, so a sprite with both corners on the same point
++            // covers no pixel.
++            gs.writeRegister(GS_REG_UV, (0ull) + (16ull | (16ull << 16)));
++            gs.writeRegister(GS_REG_XYZ2, (0ull) + (16ull | (16ull << 16)));
+ 
+             uint32_t pixelHH = 0u;
+             std::memcpy(&pixelHH, vram.data(), sizeof(pixelHH));
+diff --git a/ps2xTest/src/ps2_runtime_expansion_tests.cpp b/ps2xTest/src/ps2_runtime_expansion_tests.cpp
+index 23e2421..d1479bf 100644
+--- a/ps2xTest/src/ps2_runtime_expansion_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_expansion_tests.cpp
+@@ -1318,10 +1318,13 @@ void register_ps2_runtime_expansion_tests()
+             gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_SPRITE));
+             gs.writeRegister(GS_REG_RGBAQ, 0xFF3214C8ull); // RGBA=(200,20,50,255)
+ 
+-            // With XYOFFSET=(1,1), vertex at (2,2) draws to pixel (1,1).
++            // With XYOFFSET=(1,1), the sprite from (2,2) to (3,3) covers pixel
++            // (1,1) (the GS fills left <= x < right: a sprite with both corners
++            // on one point covers nothing).
+             const uint64_t xyz = (32ull) | (32ull << 16) | (0ull << 32);
++            const uint64_t xyzEnd = (48ull) | (48ull << 16) | (0ull << 32);
+             gs.writeRegister(GS_REG_XYZ2, xyz);
+-            gs.writeRegister(GS_REG_XYZ2, xyz);
++            gs.writeRegister(GS_REG_XYZ2, xyzEnd);
+ 
+             const uint32_t insideOff = frameOffsetBytes(1u, 1u, 1u);
+             t.Equals(vram[insideOff + 0u], static_cast<uint8_t>(200u), "inside draw should write R");
+@@ -1335,7 +1338,7 @@ void register_ps2_runtime_expansion_tests()
+             const uint64_t scissorOutside = (3ull) | (4ull << 16) | (3ull << 32) | (4ull << 48);
+             gs.writeRegister(GS_REG_SCISSOR_1, scissorOutside);
+             gs.writeRegister(GS_REG_XYZ2, xyz);
+-            gs.writeRegister(GS_REG_XYZ2, xyz);
++            gs.writeRegister(GS_REG_XYZ2, xyzEnd);
+ 
+             bool anyWrite = false;
+             for (size_t i = 0; i < 1024u; ++i)
+@@ -1382,9 +1385,12 @@ void register_ps2_runtime_expansion_tests()
+             gs.writeRegister(GS_REG_ALPHA_1, alpha);
+             gs.writeRegister(GS_REG_RGBAQ, 0xFFC8C8C8ull); // src RGB = 200
+ 
+-            const uint64_t xyz = (16ull) | (16ull << 16) | (0ull << 32); // pixel (1,1)
+-            gs.writeRegister(GS_REG_XYZ2, xyz);
++            // The sprite from (1,1) to (2,2) covers pixel (1,1) (the GS fills
++            // left <= x < right).
++            const uint64_t xyz = (16ull) | (16ull << 16) | (0ull << 32);
++            const uint64_t xyzEnd = (32ull) | (32ull << 16) | (0ull << 32);
+             gs.writeRegister(GS_REG_XYZ2, xyz);
++            gs.writeRegister(GS_REG_XYZ2, xyzEnd);
+ 
+             // ((200 - 40) * 64 >> 7) + 40 = 120
+             t.Equals(vram[pxOff + 0u], static_cast<uint8_t>(120u), "alpha blend should update R with FIX factor");

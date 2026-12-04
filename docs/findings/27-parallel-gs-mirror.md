@@ -144,10 +144,58 @@ the CPU GS's?
   (clang-cl takes paraLLEl-GS's GCC-style warning flags; `-Wall` there
   means all warnings, so the build log is long).
 - The menus and the 3D of the first level, compared (needs a real GPU).
-- Dithering and the text edges: compare with PCSX2's picture of the same
-  frame; fix whichever side is wrong.
+- The last difference on the auto-save notice (s.7): 0.24% of the pixels,
+  by at most 8.
+- COLCLAMP = 0 (wrap) in the CPU GS (the game writes 1).
 - SMODE1: written by the runtime's `GsSetCrt` instead of here.
 - D4 step 2: the window shows paraLLEl-GS's picture (needs a hook in the
   runtime's presentation, a PS2Recomp patch); step 3: the CPU GS's work
   (reads of GS memory, local-to-host transfers, SIGNAL/FINISH/LABEL)
   answered by paraLLEl-GS, and the CPU GS off.
+
+## 7. The two differences, found and fixed in the CPU GS
+
+The mirror's comparison made both measurable, and pointed at the CPU GS
+(paraLLEl-GS follows the hardware; PCSX2's software renderer was read as
+the second reference, never run).
+
+- **Dithering** (patch 0087). The game writes DIMX
+  `0x6071243571603524` once (the usual PS2 matrix: rows -4 2 -3 3 /
+  0 -2 1 -1 / -3 3 -4 2 / 1 -1 0 -2), COLCLAMP 1, and turns DTHE on and
+  off around its draws (logged with a temporary trace). The CPU GS stored
+  DTHE and DIMX without using them. Now, for 16-bit frame buffers, the
+  entry at (y & 3, x & 3) is added to R, G and B after blending, before
+  the clamp and the 5-bit cut, as PCSX2 does (GSDrawScanline WriteFrame).
+- **Where a pixel is sampled** (patch 0088). A temporary trace of the
+  game's textured primitives on the boot screens: the text is drawn as
+  1:1 quads of STQ triangles (TEX1 = 0x60: bilinear) at x = .0 or .5 and
+  integer y, with texel-aligned S and T; the legal screens are images
+  drawn as 20 sprites of 32x448 pixels with FST UVs half a texel in
+  (V + 8). Wrong turn: moving the triangles to integer sampling alone made
+  the auto-save text closer (mean 7.68 to 2.19) but the legal text worse
+  (8.30 to 15.21): the sprites still sampled at pixel centres, and their
+  FST UVs had lost their fraction (`u >> 4`), which centre sampling had
+  been making up for. With all three fixed (triangles at integer
+  positions with the top-left rule, sprites covering left <= x < right
+  and interpolating at integer positions, FST UV with its fraction):
+
+| VBlank | Screen | Before 0087/0088: mean R/G/B, pixels differing, pages | After |
+|---|---|---|---|
+| 300 | black | 0.02, 0.23%, 8 | 0.00, 0.00%, 7 |
+| 600 | auto-save notice | 7.68, 8.31%, 179 | 0.02, 0.24% (none by more than 8), 158 |
+| 1200 | legal text | 2.13, 5.30%, 40 | 0.00, 0.00%, **0** |
+| 1500 | legal text | 8.30, 15.10%, 60 | 0.00, 0.00%, **0** |
+| 1800 | Cartoon Network logo | 5.20/7.70/6.46, 63.11%, 70 | 0.00, 0.00%, **0** |
+| 2100 | intro movie | (not reached before) | 0.00, 0.00%, **0** |
+
+  From the legal screens on, the two GS memories are identical byte for
+  byte at each check. (The pages counted at 300-900 hold buffers outside
+  the displayed one.)
+- In the first level (CPU GS, Linux), the picture shows no seams or
+  holes. The GS's raster thread, busy all the time in both cases, drew
+  about 890,000 primitives per 10 s against 600,000-690,000 with the old
+  code in a similar stretch of the level (not the same frames, so only a
+  sign that the integer edge test is not slower).
+- The same fixes change how every game drawn with PS2Recomp's CPU GS
+  looks; PS2Recomp's own GS tests were adjusted where they relied on the
+  old rules (patch 0088's header).

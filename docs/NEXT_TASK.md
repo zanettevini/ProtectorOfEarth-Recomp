@@ -29,15 +29,17 @@
    D4 step 1 done on Linux ([findings/27](findings/27-parallel-gs-mirror.md)):
    paraLLEl-GS builds behind `BEN10_PARALLEL_GS` and runs beside the CPU
    GS (`BEN10_GS_GPU=mirror`), comparing their pictures; on lavapipe the
-   boot screens and the movie match except for dithering and text edges
-   (KNOWN_ISSUES B22). **Now (same Windows build):** configure with
+   boot screens and the movie now match byte for byte, after two CPU GS
+   fixes the comparison found: dithering (patch 0087) and where pixels
+   are sampled (patch 0088; findings/27 s.7). **Now (same Windows build):** configure with
    `-DBEN10_PARALLEL_GS=ON`, run the mirror on the AMD GPU (KNOWN_ISSUES
    R2) through the menus and the first level, and send the `[gs-gpu]`
-   lines and the pictures. The maintainer played the first level on
+   lines and the pictures, and look at the CPU GS's picture with patches
+   0087/0088 (text, menus, the level). The maintainer played the first level on
    Windows: the cutscenes run well but had colour stripes, fixed by patch
    0086 (PINTH/PINTEH, findings/25 s.9); to check in the next Windows
-   build (full rebuild: the patch set changed). **Then:** dithering and text edges against
-   PCSX2's picture; D4 step 2 (the window shows paraLLEl-GS's picture).
+   build (full rebuild: the patch set changed). **Then:** D4 step 2 (the window shows
+   paraLLEl-GS's picture).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).
 

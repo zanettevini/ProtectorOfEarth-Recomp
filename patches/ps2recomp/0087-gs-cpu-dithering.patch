@@ -1,0 +1,167 @@
+PS2Recomp patch 0087: the CPU GS dithers 16-bit frame writes (DTHE/DIMX)
+
+What broke: the runtime's CPU GS stored DTHE and DIMX but never applied
+them. Ben 10: Protector of Earth draws its movies and most screens into a
+16-bit (PSMCT16S) frame buffer with DTHE on, so its colours came out
+without the PS2's dither pattern: compared with paraLLEl-GS on the same
+GIF data, the intro movie's frame differed in 63% of its pixels, in steps
+of one 5-bit level, more often in alternate columns (findings/27 s.5).
+
+The fix: after blending (before the clamp and the cut to 5 bits), each
+pixel's R, G and B get the DIMX entry at (y & 3, x & 3), a 3-bit signed
+value at bit ((row * 4 + column) * 4), when DTHE is set and the frame
+buffer is 16-bit. That is PCSX2's order (GSDrawScanline WriteFrame: dither,
+then COLCLAMP, then the 16-bit pack; GSRegs.h DIMX; GSState::ExpandDIMX).
+The blend's SIMD path adds it before its saturating pack; the constant-pixel
+shortcut (no frame read) is skipped when dithering, as the colour then
+depends on the position. COLCLAMP = 0 (wrap) is still not implemented; the
+game writes COLCLAMP = 1.
+
+Test: "DTHE dithers 16-bit frame writes with the DIMX matrix"
+(ps2_gs_tests.cpp), with the game's DIMX value: fails without the fix,
+passes with it.
+
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index 2b03c62..0cf4b0b 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -52,6 +52,17 @@ namespace
+         return (std::fabs(q) > 1.0e-8f) ? q : 1.0f;
+     }
+ 
++    // The dither value DTHE adds at a pixel: DIMX holds a 4x4 matrix of
++    // 3-bit signed values (-4..+3), entry (row y & 3, column x & 3) at bit
++    // ((row * 4 + column) * 4) (GS manual, DIMX; PCSX2 GSRegs.h and
++    // GSState::ExpandDIMX). Used only for 16-bit frame buffers.
++    inline int ditherValue(uint64_t dimx, int x, int y)
++    {
++        const unsigned shift = static_cast<unsigned>((((y & 3) * 4) + (x & 3)) * 4);
++        const int v = static_cast<int>((dimx >> shift) & 0x7u);
++        return v >= 4 ? v - 8 : v;
++    }
++
+     u16 Rgba8888ToRgba5551(u32 c)
+     {
+         uint32_t r = ((c >> 0) & 0xFF) >> 3;
+@@ -1228,6 +1239,10 @@ PS2_GS_FORCEINLINE void GSCpuBackend::WritePixelWith(const PixelSetup &setup, co
+         const u8 srcR = r;
+         const u8 srcG = g;
+         const u8 srcB = b;
++        // DTHE on a 16-bit frame buffer: the DIMX value for this pixel is
++        // added to R, G and B after blending, then clamped (COLCLAMP = 1,
++        // the only setting the runtime implements) and cut to 5 bits.
++        const int dither = (state.dthe & 1u) != 0u && bitsPerPixel(fpsm) == 16 ? ditherValue(state.dimx, x, y) : 0;
+ 
+         if (state.prim.abe)
+         {
+@@ -1261,6 +1276,9 @@ PS2_GS_FORCEINLINE void GSCpuBackend::WritePixelWith(const PixelSetup &setup, co
+                 const __m128i vd = dsel == 0 ? cs : (dsel == 1 ? cd : none);
+                 __m128i blended = _mm_mullo_epi32(_mm_sub_epi32(va, vb), _mm_set1_epi32(cAlpha));
+                 blended = _mm_add_epi32(_mm_srai_epi32(blended, 7), vd);
++                // Dithering adds to the blend's result before the clamp
++                // (PCSX2 GSDrawScanline WriteFrame); 0 when off.
++                blended = _mm_add_epi32(blended, _mm_setr_epi32(dither, dither, dither, 0));
+                 blended = _mm_packs_epi32(blended, blended);
+                 blended = _mm_packus_epi16(blended, blended);
+                 const uint32_t rgb = static_cast<uint32_t>(_mm_cvtsi128_si32(blended));
+@@ -1276,18 +1294,24 @@ PS2_GS_FORCEINLINE void GSCpuBackend::WritePixelWith(const PixelSetup &setup, co
+                         return cd;
+                     return 0;
+                 };
+-                r = clampU8(((pickRGB(asel, r, dr) - pickRGB(bsel, r, dr)) * cAlpha >> 7) + pickRGB(dsel, r, dr));
+-                g = clampU8(((pickRGB(asel, g, dg) - pickRGB(bsel, g, dg)) * cAlpha >> 7) + pickRGB(dsel, g, dg));
+-                b = clampU8(((pickRGB(asel, b, db) - pickRGB(bsel, b, db)) * cAlpha >> 7) + pickRGB(dsel, b, db));
++                r = clampU8(((pickRGB(asel, r, dr) - pickRGB(bsel, r, dr)) * cAlpha >> 7) + pickRGB(dsel, r, dr) + dither);
++                g = clampU8(((pickRGB(asel, g, dg) - pickRGB(bsel, g, dg)) * cAlpha >> 7) + pickRGB(dsel, g, dg) + dither);
++                b = clampU8(((pickRGB(asel, b, db) - pickRGB(bsel, b, db)) * cAlpha >> 7) + pickRGB(dsel, b, db) + dither);
+ #endif
+             }
+             else
+             {
+-                r = srcR;
+-                g = srcG;
+-                b = srcB;
++                r = clampU8(srcR + dither);
++                g = clampU8(srcG + dither);
++                b = clampU8(srcB + dither);
+             }
+         }
++        else if (dither != 0)
++        {
++            r = clampU8(r + dither);
++            g = clampU8(g + dither);
++            b = clampU8(b + dither);
++        }
+ 
+         if (writeMask.writeAlpha && (ctx.fba & 0x1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24)
+         {
+@@ -1595,6 +1619,9 @@ namespace
+         const bool frmw = destinationAlphaTestNeedsRead || (writeMask.writesFramebuffer() && ((ctx.frame.fbmsk != 0) || alphaBlendEnabled || preserveDestinationAlpha));
+         if (frmw || ztestMethod == 2u || ztestMethod == 3u)
+             return false;
++        // Dithering makes the colour depend on the pixel's position.
++        if ((state.dthe & 1u) != 0u && bitsPerPixel(fpsm) == 16 && writeMask.writesFramebuffer())
++            return false;
+ 
+         if (!writeMask.writesAnything())
+             return true; // WritePixel returns without writing
+diff --git a/ps2xTest/src/ps2_gs_tests.cpp b/ps2xTest/src/ps2_gs_tests.cpp
+index 621bc4b..9eb234a 100644
+--- a/ps2xTest/src/ps2_gs_tests.cpp
++++ b/ps2xTest/src/ps2_gs_tests.cpp
+@@ -940,6 +940,55 @@ void register_ps2_gs_tests()
+                      "with FBA enabled, CT32 writes should force the framebuffer alpha high bit");
+         });
+ 
++        tc.Run("DTHE dithers 16-bit frame writes with the DIMX matrix", [](TestCase &t)
++        {
++            // The PS2's usual matrix (written by Ben 10: Protector of Earth):
++            // rows -4 2 -3 3 / 0 -2 1 -1 / -3 3 -4 2 / 1 -1 0 -2, entry
++            // (y & 3, x & 3) at bit ((row * 4 + column) * 4), 3-bit signed.
++            const uint64_t dimx = 0x6071243571603524ull;
++            const int matrix[4][4] = {{-4, 2, -3, 3}, {0, -2, 1, -1}, {-3, 3, -4, 2}, {1, -1, 0, -2}};
++
++            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
++            GS gs;
++            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
++            gs.writeRegister(GS_REG_FRAME_1, (1ull << 16) | (static_cast<uint64_t>(GS_PSM_CT16) << 24));
++            gs.writeRegister(GS_REG_ZBUF_1, (1ull) << 32);
++            gs.writeRegister(GS_REG_SCISSOR_1, (63ull << 16) | (63ull << 48));
++            gs.writeRegister(GS_REG_TEST_1, 0x30000ull);
++            gs.writeRegister(GS_REG_DIMX, dimx);
++            gs.writeRegister(GS_REG_COLCLAMP, 1ull);
++
++            // R = G = B = 64: 64 + d is 60..63 (5-bit 7) for d < 0 and
++            // 64..67 (5-bit 8) for d >= 0; without dithering always 8.
++            auto drawAndRead = [&](uint64_t dthe, int x, int y) -> uint32_t
++            {
++                gs.writeRegister(GS_REG_DTHE, dthe);
++                gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_POINT));
++                gs.writeRegister(GS_REG_RGBAQ, 0x00404040ull);
++                gs.writeRegister(GS_REG_XYZ2, (static_cast<uint64_t>(y) << 20) | (static_cast<uint64_t>(x) << 4));
++                return gs.ReadVram(GS_PSM_CT16, 0u, 1u, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
++            };
++            for (int y = 0; y < 8; ++y)
++            {
++                for (int x = 0; x < 8; ++x)
++                {
++                    const uint32_t level = matrix[y & 3][x & 3] < 0 ? 7u : 8u;
++                    const uint32_t expected = level | (level << 5) | (level << 10);
++                    t.Equals(drawAndRead(1ull, x, y), expected,
++                             "with DTHE, each pixel gets the DIMX entry of (y & 3, x & 3) before the cut to 5 bits");
++                }
++            }
++            t.Equals(drawAndRead(0ull, 1, 0), 8u | (8u << 5) | (8u << 10), "without DTHE, no dithering");
++
++            // Dithering is for 16-bit frame buffers only.
++            gs.writeRegister(GS_REG_FRAME_1, (1ull << 16) | (static_cast<uint64_t>(GS_PSM_CT32) << 24));
++            gs.writeRegister(GS_REG_DTHE, 1ull);
++            gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_POINT));
++            gs.writeRegister(GS_REG_RGBAQ, 0x00404040ull);
++            gs.writeRegister(GS_REG_XYZ2, 0ull);
++            t.Equals(gs.ReadVram(GS_PSM_CT32, 0u, 1u, 0u, 0u), 0x00404040u, "a CT32 frame is not dithered");
++        });
++
+         tc.Run("CT32 raster writes alias cleanly into later CT32 texture sampling", [](TestCase &t)
+         {
+             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
