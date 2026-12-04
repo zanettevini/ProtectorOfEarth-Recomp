@@ -125,7 +125,10 @@ game) and the [README](../README.md#-going-native) board.
   bugs, now fixed: no DTHE dithering (patch 0087) and pixels sampled at
   their centres, without the top-left rule, with FST sprite UVs cut to
   whole texels (patch 0088); from the legal screens on, both GS memories
-  are identical (findings/27 s.7). Windows and AMD (R2) untested.
+  are identical (findings/27 s.7). On Windows, on an AMD RDNA2 GPU, the
+  mirror ran from boot to the first level's fights at 30 fps without
+  holding the game back; in 3D, 12-16% of the pixels differ, almost all by
+  one 5-bit step (findings/27 s.8).
 - The picture jumping one line at 60 Hz (maintainer, Windows): the game
   uses interlaced field mode with full frames; the host showed one
   field's lines doubled per VBlank. It now shows the whole frame (patch

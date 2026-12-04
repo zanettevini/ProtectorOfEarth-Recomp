@@ -199,3 +199,23 @@ the second reference, never run).
 - The same fixes change how every game drawn with PS2Recomp's CPU GS
   looks; PS2Recomp's own GS tests were adjusted where they relied on the
   old rules (patch 0088's header).
+
+## 8. First run on Windows with an AMD RDNA2 GPU
+
+The maintainer ran the clang-cl build with the option on and
+`BEN10_GS_GPU=mirror` (2026-12-04), from the boot to fights in the first
+level:
+
+- paraLLEl-GS built with clang-cl and ran on AMD's Vulkan driver (Vulkan
+  1.4) with no error: KNOWN_ISSUES R2 does not affect this GPU generation.
+- 2.33 million GIF packets (3.8 GB) mirrored, 4,799 scanouts, none empty;
+  the GPU never held the game back (0 waits, queue at 4 MB) and the game
+  kept its 30 frames per second.
+- Boot screens: as on Linux, the two GS memories agree (at most 0.61% of
+  the displayed pixels differ, none by more than 8).
+- The first level (3D): 12-16% of the displayed pixels differ, almost all
+  by exactly one 5-bit step (8); more than 8 on 0.00-0.67%. Side by side
+  the pictures look the same. The one-step differences are spread over
+  the 3D surfaces (rounding of the interpolated colour and texture
+  coordinates); the larger ones sit on some polygon edges.
+- Not yet compared: which side's rounding matches the hardware in 3D.
