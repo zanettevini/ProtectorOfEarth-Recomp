@@ -1,0 +1,390 @@
+PS2Recomp patch 0095: CPU GS: switchable texture rules (sixteenths, mipmaps) for comparison with paraLLEl-GS
+
+What it is for: in Protector of Earth Recomp's 3D levels the CPU GS and
+paraLLEl-GS (the GS on the GPU) differ in 12-17% of the displayed pixels,
+paraLLEl-GS mostly one step darker over textured surfaces (findings/30
+s.7b). The suspects are two texture rules in which the CPU GS differs
+from paraLLEl-GS. Which one matters can only be measured against a real
+GPU's sampler, so both become switches, off by default: one build can
+then be compared with the switch on and off.
+
+The change: GSCpuBackend::SetTextureRules / GetTextureRules, a
+process-wide TextureRules { sixteenths, mipmaps } read by SampleTextureWith.
+  - sixteenths: texture coordinates snapped to sixteenths of a texel after
+    a 1/64-sixteenth bias (floor(uv * 16 + 1/64)), for nearest and
+    bilinear sampling; bilinear weights in sixteenths and each channel
+    N / 256 rounded to nearest, ties to even (bilinearFilterSixteenths,
+    SSE2 and scalar). paraLLEl-GS: ubershader sample_texture.
+  - mipmaps: for S/T/Q textures, TEX1's level of detail (LCM 0: from Q,
+    -log2|Q| * 2^(L+4) + K in sixteenths, rounded up; LCM 1: K >> 4)
+    chooses MMAG or MMIN by its sign and, for MMIN's mipmap modes, the
+    nearest level up to MXL, read at MIPTBP1/MIPTBP2 with the size and
+    CLAMP region shifted down. Without a mipmap mode, MMAG alone decides
+    the filter, as in paraLLEl-GS. Not done: trilinear blending between
+    levels (the nearest level is used), MTBA (automatic MIPTBP1), FST
+    textures.
+With both off (the default) the sampling is unchanged: the same
+coordinates, filter choice, texture base and float bilinear as before.
+
+Test: new "texture rules: sixteenths round bilinear halves to even,
+mipmaps pick the MIPTBP level" (a ramp texture where halves round
+1, 2, 3 by default and 0, 2, 2 with sixteenths; a red level 0 and a green
+level 1 where LCM 1, K = 1.0 gives green with mipmaps and red without).
+No other test changed. ps2x_tests 462/462.
+
+diff --git a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+@@ -54,6 +54,24 @@
+     // the same palette.
+     uint64_t ClutHash() const;
+ 
++    // Texture rules that can be switched on to compare with paraLLEl-GS (the
++    // GS on the GPU; Protector of Earth Recomp findings/30). Process-wide,
++    // for every backend; set before drawing starts. Both off by default:
++    //   sixteenths: texture coordinates snapped to 1/16 texel
++    //     (floor(uv * 16 + 1/64)), bilinear weights in sixteenths and
++    //     N / 256 rounded to nearest, ties to even;
++    //   mipmaps: TEX1's level of detail (LCM, L, K) picks the filter
++    //     (MMAG or MMIN) and, for MMIN's mipmap modes, the mip level
++    //     (MIPTBP1/2, up to MXL), nearest level; for S/T/Q textures. Without
++    //     a mipmap mode, MMAG alone decides the filter, as in paraLLEl-GS.
++    struct TextureRules
++    {
++        bool sixteenths = false;
++        bool mipmaps = false;
++    };
++    static void SetTextureRules(const TextureRules &rules);
++    static TextureRules GetTextureRules();
++
+ private:
+     bool rowInBand(int y) const noexcept
+     {
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -390,6 +390,40 @@
+     }
+ #endif
+ 
++    // Bilinear filtering with weights in sixteenths of a texel (fx, fy 0-15),
++    // the GS's 4-bit sub-texel precision, for GSCpuBackend::TextureRules
++    // sixteenths: per channel
++    //   N = c00 (16 - fx)(16 - fy) + c10 fx (16 - fy) + c01 (16 - fx) fy + c11 fx fy
++    // and N / 256 rounded to nearest, ties to even (paraLLEl-GS:
++    // roundEven(255 * filtered)). N is at most 255 * 256: 16 bits.
++    inline uint32_t bilinearFilterSixteenths(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, uint32_t fx,
++                                             uint32_t fy)
++    {
++        const uint32_t w00 = (16u - fx) * (16u - fy), w10 = fx * (16u - fy), w01 = (16u - fx) * fy, w11 = fx * fy;
++#if PS2_GS_BILINEAR_SIMD
++        const __m128i zero = _mm_setzero_si128();
++        auto widen = [&](uint32_t c) { return _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(c)), zero); };
++        const __m128i n = _mm_add_epi16(
++            _mm_add_epi16(_mm_mullo_epi16(widen(c00), _mm_set1_epi16(static_cast<short>(w00))),
++                          _mm_mullo_epi16(widen(c10), _mm_set1_epi16(static_cast<short>(w10)))),
++            _mm_add_epi16(_mm_mullo_epi16(widen(c01), _mm_set1_epi16(static_cast<short>(w01))),
++                          _mm_mullo_epi16(widen(c11), _mm_set1_epi16(static_cast<short>(w11)))));
++        // (n + 127 + odd(n >> 8)) >> 8: n / 256 rounded half to even.
++        const __m128i odd = _mm_and_si128(_mm_srli_epi16(n, 8), _mm_set1_epi16(1));
++        const __m128i rounded = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(n, _mm_set1_epi16(127)), odd), 8);
++        return static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(rounded, zero)));
++#else
++        uint32_t out = 0u;
++        for (uint32_t shift = 0u; shift < 32u; shift += 8u)
++        {
++            const uint32_t n = ((c00 >> shift) & 0xFFu) * w00 + ((c10 >> shift) & 0xFFu) * w10 +
++                               ((c01 >> shift) & 0xFFu) * w01 + ((c11 >> shift) & 0xFFu) * w11;
++            out |= ((n + 127u + ((n >> 8) & 1u)) >> 8) << shift;
++        }
++        return out;
++#endif
++    }
++
+     inline uint32_t bilinearFilter(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, float fx, float fy)
+     {
+ #if PS2_GS_BILINEAR_SIMD
+@@ -1387,6 +1421,23 @@
+     return 0xFFFF00FFu;
+ }
+ 
++namespace
++{
++    // GSCpuBackend::SetTextureRules: read by every sample, written before
++    // drawing starts.
++    GSCpuBackend::TextureRules g_textureRules{};
++}
++
++void GSCpuBackend::SetTextureRules(const TextureRules &rules)
++{
++    g_textureRules = rules;
++}
++
++GSCpuBackend::TextureRules GSCpuBackend::GetTextureRules()
++{
++    return g_textureRules;
++}
++
+ // The texture state SampleTexture decodes, once per primitive.
+ struct GSCpuBackend::SamplerSetup
+ {
+@@ -1461,14 +1512,14 @@
+     const auto &ctx = state.context;
+     const auto &tex = ctx.tex0;
+ 
+-    const int texW = setup.texW;
+-    const int texH = setup.texH;
++    int texW = setup.texW;
++    int texH = setup.texH;
+     const uint8_t wrapU = setup.wrapU;
+     const uint8_t wrapV = setup.wrapV;
+-    const uint16_t minU = setup.minU;
+-    const uint16_t maxU = setup.maxU;
+-    const uint16_t minV = setup.minV;
+-    const uint16_t maxV = setup.maxV;
++    uint16_t minU = setup.minU;
++    uint16_t maxU = setup.maxU;
++    uint16_t minV = setup.minV;
++    uint16_t maxV = setup.maxV;
+ 
+     float texUf, texVf;
+     if (state.prim.fst)
+@@ -1483,6 +1534,66 @@
+         texVf = t * invQ * static_cast<float>(texH);
+     }
+ 
++    // The level sampled and its place in GS memory (level 0: TEX0).
++    const TextureRules rules = g_textureRules;
++    bool linearFilter = state.linearFilter;
++    uint32_t levelTbp = tex.tbp0;
++    uint32_t levelTbw = tex.tbw;
++    if (rules.mipmaps && !state.prim.fst)
++    {
++        // TEX1 (GS manual): LCM bit 0, MXL bits 2-4, MMAG bit 5, MMIN bits
++        // 6-8, L bits 19-20, K bits 32-43 (signed, 1/16 units). As
++        // paraLLEl-GS (ubershader sample_texture): LOD from Q in 1/16
++        // steps rounded up, the filter by its sign, the nearest level.
++        const uint64_t tex1 = ctx.tex1;
++        const uint32_t mmag = static_cast<uint32_t>((tex1 >> 5) & 1u);
++        const uint32_t mmin = static_cast<uint32_t>((tex1 >> 6) & 7u);
++        const bool mipmapped = mmin >= 2u && mmin <= 5u;
++        const int maxLevel = mipmapped ? std::min<int>(static_cast<int>((tex1 >> 2) & 7u), 6) : 0;
++        linearFilter = mmag != 0u;
++        if (maxLevel > 0)
++        {
++            const bool minLinear = mmin == 4u || mmin == 5u; // LINEAR_MIPMAP_*
++            int k = static_cast<int>((tex1 >> 32) & 0xFFFu);
++            if (k & 0x800)
++                k -= 0x1000;
++            float lod = 0.0f;
++            bool minifying = false;
++            if ((tex1 & 1u) == 0u) // LCM 0: from Q
++            {
++                const int l = static_cast<int>((tex1 >> 19) & 3u);
++                float f = std::ldexp(-std::log2(fabsQ(q)), l + 4) + static_cast<float>(k);
++                if (!std::isfinite(f))
++                    f = 0.0f;
++                lod = std::ceil(f) * 0.0625f;
++                minifying = f > 0.0f;
++            }
++            else // LCM 1: K alone
++            {
++                lod = static_cast<float>(k >> 4);
++                minifying = lod > 0.0f;
++            }
++            linearFilter = minifying ? minLinear : (mmag != 0u);
++            const int level = static_cast<int>(std::clamp(lod, 0.0f, static_cast<float>(maxLevel)) + 0.5f);
++            if (level > 0)
++            {
++                // MIPTBP1: levels 1-3, MIPTBP2: 4-6; each TBP 14 bits, TBW 6.
++                const uint64_t mip = level <= 3 ? ctx.miptbp1 : ctx.miptbp2;
++                const int slot = (level - 1) % 3;
++                levelTbp = static_cast<uint32_t>((mip >> (20 * slot)) & 0x3FFFu);
++                levelTbw = static_cast<uint32_t>((mip >> (20 * slot + 14)) & 0x3Fu);
++                texW = std::max(1, texW >> level);
++                texH = std::max(1, texH >> level);
++                texUf = std::ldexp(texUf, -level);
++                texVf = std::ldexp(texVf, -level);
++                minU = static_cast<uint16_t>(minU >> level);
++                maxU = static_cast<uint16_t>(maxU >> level);
++                minV = static_cast<uint16_t>(minV >> level);
++                maxV = static_cast<uint16_t>(maxV >> level);
++            }
++        }
++    }
++
+     // What each raw value read from GS memory becomes, for `count` texels,
+     // with one format dispatch (the palette key was checked by
+     // BeginSampling).
+@@ -1519,23 +1630,49 @@
+         }
+     };
+ 
+-    if (!state.linearFilter)
++    if (!linearFilter)
+     {
+-        const int sampleU = wrapTextureCoordinate(static_cast<int>(texUf), texW, wrapU, minU, maxU);
+-        const int sampleV = wrapTextureCoordinate(static_cast<int>(texVf), texH, wrapV, minV, maxV);
+-        uint32_t texel = ReadTextureVramUnlocked(tex.psm, tex.tbp0, tex.tbw, sampleU, sampleV);
++        int nearU = static_cast<int>(texUf);
++        int nearV = static_cast<int>(texVf);
++        if (rules.sixteenths)
++        {
++            // Sixteenths of a texel after a 1/64 bias, floored (paraLLEl-GS:
++            // floor(uv * 16 + 1/64)); arithmetic shifts floor negatives.
++            nearU = static_cast<int>(std::floor(texUf * 16.0f + (1.0f / 64.0f))) >> 4;
++            nearV = static_cast<int>(std::floor(texVf * 16.0f + (1.0f / 64.0f))) >> 4;
++        }
++        const int sampleU = wrapTextureCoordinate(nearU, texW, wrapU, minU, maxU);
++        const int sampleV = wrapTextureCoordinate(nearV, texH, wrapV, minV, maxV);
++        uint32_t texel = ReadTextureVramUnlocked(tex.psm, levelTbp, levelTbw, sampleU, sampleV);
+         convertTexels(&texel, 1);
+         return texel;
+     }
+ 
+-    const float sampleU = texUf - 0.5f;
+-    const float sampleV = texVf - 0.5f;
+-    const int u0 = static_cast<int>(std::floor(sampleU));
+-    const int v0 = static_cast<int>(std::floor(sampleV));
++    int u0, v0;
++    float fx = 0.0f, fy = 0.0f;
++    uint32_t fx16 = 0u, fy16 = 0u;
++    if (rules.sixteenths)
++    {
++        // The point half a texel up and left, in sixteenths (snapped as
++        // for nearest); arithmetic shifts floor negatives.
++        const int sampleU16 = static_cast<int>(std::floor(texUf * 16.0f + (1.0f / 64.0f))) - 8;
++        const int sampleV16 = static_cast<int>(std::floor(texVf * 16.0f + (1.0f / 64.0f))) - 8;
++        u0 = sampleU16 >> 4;
++        v0 = sampleV16 >> 4;
++        fx16 = static_cast<uint32_t>(sampleU16 & 15);
++        fy16 = static_cast<uint32_t>(sampleV16 & 15);
++    }
++    else
++    {
++        const float sampleU = texUf - 0.5f;
++        const float sampleV = texVf - 0.5f;
++        u0 = static_cast<int>(std::floor(sampleU));
++        v0 = static_cast<int>(std::floor(sampleV));
++        fx = sampleU - static_cast<float>(u0);
++        fy = sampleV - static_cast<float>(v0);
++    }
+     const int u1 = u0 + 1;
+     const int v1 = v0 + 1;
+-    const float fx = sampleU - static_cast<float>(u0);
+-    const float fy = sampleV - static_cast<float>(v0);
+ 
+     // The four texels, read in the order the texture page cache saw them
+     // before (u0v0, u1v0, u0v1, u1v1), with one format dispatch for all four.
+@@ -1547,10 +1684,12 @@
+     {
+         // C32 and the indexed formats, most of the bilinear samples, are read
+         // inline (findings/20 s.37, s.39).
+-        if (!GSMem::ReadTextureQuadInline(m_texturePageCache, m_vram, tex.psm, tex.tbp0, tex.tbw, wu0, wu1, wv0, wv1, raw))
+-            GSMem::ReadTextureQuad(m_texturePageCache, m_vram, tex.psm, tex.tbp0, tex.tbw, wu0, wu1, wv0, wv1, raw);
++        if (!GSMem::ReadTextureQuadInline(m_texturePageCache, m_vram, tex.psm, levelTbp, levelTbw, wu0, wu1, wv0, wv1, raw))
++            GSMem::ReadTextureQuad(m_texturePageCache, m_vram, tex.psm, levelTbp, levelTbw, wu0, wu1, wv0, wv1, raw);
+     }
+     convertTexels(raw, 4);
++    if (rules.sixteenths)
++        return bilinearFilterSixteenths(raw[0], raw[1], raw[2], raw[3], fx16, fy16);
+     return bilinearFilter(raw[0], raw[1], raw[2], raw[3], fx, fy);
+ }
+ 
+diff --git a/ps2xTest/src/ps2_gs_tests.cpp b/ps2xTest/src/ps2_gs_tests.cpp
+--- a/ps2xTest/src/ps2_gs_tests.cpp
++++ b/ps2xTest/src/ps2_gs_tests.cpp
+@@ -1049,6 +1049,93 @@
+                 t.Equals(px(12u + i, 12u), texels[i], "a half-texel UV offset reads each texel unfiltered");
+         });
+ 
++        tc.Run("texture rules: sixteenths round bilinear halves to even, mipmaps pick the MIPTBP level", [](TestCase &t)
++        {
++            // GSCpuBackend::TextureRules (findings/30 of Protector of Earth
++            // Recomp), both off by default. The values follow paraLLEl-GS's
++            // rules: bilinear weights in sixteenths with N / 256 rounded to
++            // even; LOD with LCM 1 = K >> 4, the nearest mip level.
++            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
++            GS gs;
++            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
++            gs.writeRegister(GS_REG_FRAME_1, (1ull << 16) | (static_cast<uint64_t>(GS_PSM_CT32) << 24));
++            gs.writeRegister(GS_REG_ZBUF_1, (1ull) << 32);
++            gs.writeRegister(GS_REG_SCISSOR_1, (63ull << 16) | (63ull << 48));
++            gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
++            gs.writeRegister(GS_REG_TEST_1, 0x30000ull);
++            auto xy = [](uint32_t x16, uint32_t y16) { return static_cast<uint64_t>(x16) | (static_cast<uint64_t>(y16) << 16); };
++            auto red = [&](uint32_t x, uint32_t y) { return gs.ReadVram(GS_PSM_CT32, 0u, 1u, x, y) & 0xFFu; };
++            auto rgb = [&](uint32_t x, uint32_t y) { return gs.ReadVram(GS_PSM_CT32, 0u, 1u, x, y) & 0x00FFFFFFu; };
++            const GSCpuBackend::TextureRules defaults = GSCpuBackend::GetTextureRules();
++
++            // 1. A 4x1 texture with R = 0, 1, 2, 3; a bilinear FST sprite whose
++            //    pixel 12 + i samples u = i + 1, filtered at i + 0.5: halfway
++            //    between texels i and i + 1 (CLAMP: texel 3 repeats).
++            constexpr uint32_t kTexTbp = 64u;
++            for (uint32_t i = 0; i < 4; ++i)
++                writeReferencePSMCT32Pixel(vram, kTexTbp, 1u, i, 0u, 0x80000000u | i);
++            gs.writeRegister(GS_REG_TEX0_1, static_cast<uint64_t>(kTexTbp) | (1ull << 14) |
++                                                (static_cast<uint64_t>(GS_PSM_CT32) << 20) | (2ull << 26) |
++                                                (1ull << 34) | (1ull << 35)); // 4x1, TCC, DECAL
++            gs.writeRegister(GS_REG_TEX1_1, (1ull << 5) | (1ull << 6)); // MMAG, MMIN linear
++            gs.writeRegister(GS_REG_CLAMP_1, 1ull | (1ull << 2));
++            auto drawRamp = [&]()
++            {
++                gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_SPRITE) | (1ull << 4) | (1ull << 8)); // TME, FST
++                gs.writeRegister(GS_REG_UV, 16ull | (8ull << 16));
++                gs.writeRegister(GS_REG_XYZ2, xy(192, 192));
++                gs.writeRegister(GS_REG_UV, 80ull | (24ull << 16));
++                gs.writeRegister(GS_REG_XYZ2, xy(256, 208));
++            };
++            GSCpuBackend::SetTextureRules({});
++            drawRamp();
++            t.Equals(red(12, 12), 1u, "default: 0.5 rounds half away from zero to 1");
++            t.Equals(red(13, 12), 2u, "default: 1.5 rounds to 2");
++            t.Equals(red(14, 12), 3u, "default: 2.5 rounds to 3");
++            t.Equals(red(15, 12), 3u, "default: texel 3 against itself (CLAMP)");
++            GSCpuBackend::SetTextureRules({true, false});
++            drawRamp();
++            t.Equals(red(12, 12), 0u, "sixteenths: 0.5 rounds to even, 0");
++            t.Equals(red(13, 12), 2u, "sixteenths: 1.5 rounds to even, 2");
++            t.Equals(red(14, 12), 2u, "sixteenths: 2.5 rounds to even, 2");
++            t.Equals(red(15, 12), 3u, "sixteenths: texel 3 against itself (CLAMP)");
++
++            // 2. A 4x4 red texture with a 2x2 green level 1 (MIPTBP1); an S/T/Q
++            //    sprite, NEAREST_MIPMAP_NEAREST, MXL 1, LCM 1 with K = 1.0
++            //    (16 in 1/16 units): level 1 with the mipmaps rule.
++            constexpr uint32_t kLevel1Tbp = 128u;
++            for (uint32_t y = 0; y < 4; ++y)
++                for (uint32_t x = 0; x < 4; ++x)
++                    writeReferencePSMCT32Pixel(vram, kTexTbp, 1u, x, y, 0x800000FFu);
++            for (uint32_t y = 0; y < 2; ++y)
++                for (uint32_t x = 0; x < 2; ++x)
++                    writeReferencePSMCT32Pixel(vram, kLevel1Tbp, 1u, x, y, 0x8000FF00u);
++            gs.writeRegister(GS_REG_TEXFLUSH, 0ull); // GS memory was written behind the texture cache's back
++            gs.writeRegister(GS_REG_TEX0_1, static_cast<uint64_t>(kTexTbp) | (1ull << 14) |
++                                                (static_cast<uint64_t>(GS_PSM_CT32) << 20) | (2ull << 26) |
++                                                (2ull << 30) | (1ull << 34) | (1ull << 35)); // 4x4, TCC, DECAL
++            gs.writeRegister(GS_REG_MIPTBP1_1, static_cast<uint64_t>(kLevel1Tbp) | (1ull << 14));
++            auto drawMip = [&](int k)
++            {
++                gs.writeRegister(GS_REG_TEX1_1, 1ull | (1ull << 2) | (2ull << 6) |
++                                                    (static_cast<uint64_t>(static_cast<uint32_t>(k) & 0xFFFu) << 32));
++                gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_SPRITE) | (1ull << 4)); // TME, S/T/Q
++                gs.writeRegister(GS_REG_ST, 0x3F0000003F000000ull);                               // S = T = 0.5
++                gs.writeRegister(GS_REG_RGBAQ, 0x3F80000080808080ull);                            // Q = 1.0
++                gs.writeRegister(GS_REG_XYZ2, xy(192, 320));
++                gs.writeRegister(GS_REG_XYZ2, xy(256, 336));
++            };
++            GSCpuBackend::SetTextureRules({});
++            drawMip(16);
++            t.Equals(rgb(12, 20), 0x0000FFu, "default: level 0 (red) whatever the LOD");
++            GSCpuBackend::SetTextureRules({false, true});
++            drawMip(16);
++            t.Equals(rgb(12, 20), 0x00FF00u, "mipmaps: LOD 1 reads level 1 (green)");
++            drawMip(-16);
++            t.Equals(rgb(13, 20), 0x0000FFu, "mipmaps: LOD -1 clamps to level 0 (red)");
++            GSCpuBackend::SetTextureRules(defaults);
++        });
++
+         tc.Run("DTHE dithers 16-bit frame writes with the DIMX matrix", [](TestCase &t)
+         {
+             // The PS2's usual matrix (written by Ben 10: Protector of Earth):

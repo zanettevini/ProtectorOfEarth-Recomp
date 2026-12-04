@@ -69,7 +69,13 @@
    `wait`); the mirror still finds 12-17% of the level's pixels differing,
    paraLLEl-GS mostly one step darker over textured surfaces. **Next:**
    repeat the bilinear-rule experiment of findings/30 s.6 against the
-   real GPU (an A/B switch in the CPU GS), then D4 step 3. **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
+   real GPU (an A/B switch in the CPU GS), then D4 step 3.
+   The switch exists (patch 0095, `BEN10_GS_TEX_RULES`, findings/30 s.8;
+   on lavapipe mipmapping removes the large differences). **Now
+   (Windows, full rebuild):** the mirror through the first level four
+   times, with `BEN10_GS_TEX_RULES` unset, `sixteenths`, `mipmaps` and
+   `all`; compare the `check` lines; make the rules that win the CPU GS's
+   default (a patch that turns them on and updates the tests). **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
    events; the CPU GS off).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).

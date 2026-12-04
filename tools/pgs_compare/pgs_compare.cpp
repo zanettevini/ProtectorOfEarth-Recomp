@@ -35,6 +35,8 @@
 //                    the two GS draw differently from the same start, and
 //                    paraLLEl-GS's memory stays bounded (on lavapipe it
 //                    grows past 6 GB over a long replay; findings/30 s.7)
+//     --tex-rules L  CPU GS texture rules, as BEN10_GS_TEX_RULES (sixteenths,
+//                    mipmaps, all; src/gs/gs_texture_rules.cpp)
 //     --window N     with --every E: paraLLEl-GS runs only for the N VBlanks
 //                    before each compared VBlank (multiples of E, from
 //                    --from on): started and seeded N VBlanks before, closed
@@ -58,6 +60,7 @@
 #include "gs/pgs_device.h"
 #include "gs/pgs_view.h"
 
+#include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 
@@ -87,6 +90,7 @@ namespace
         uint64_t gpuFrom = 0;
         uint64_t restartEvery = 0;
         uint64_t window = 0;
+        std::string texRules;
     };
 
     bool parse(int argc, char **argv, Options &o)
@@ -114,6 +118,11 @@ namespace
                 continue;
             if (a == "--window" && next(o.window))
                 continue;
+            if (a == "--tex-rules" && i + 1 < argc)
+            {
+                o.texRules = argv[++i];
+                continue;
+            }
             if (a == "--dump" && i + 1 < argc)
             {
                 o.dumpDir = argv[++i];
@@ -392,6 +401,17 @@ int main(int argc, char **argv)
     {
         std::fprintf(stderr, "%s is not a GS input recording (pgs_view.h)\n", o.file.c_str());
         return 1;
+    }
+
+    if (!o.texRules.empty())
+    {
+        GSCpuBackend::TextureRules rules;
+        const bool all = o.texRules.find("all") != std::string::npos;
+        rules.sixteenths = all || o.texRules.find("sixteenths") != std::string::npos;
+        rules.mipmaps = all || o.texRules.find("mipmaps") != std::string::npos;
+        GSCpuBackend::SetTextureRules(rules);
+        std::printf("CPU GS texture rules: sixteenths %s, mipmaps %s\n", rules.sixteenths ? "on" : "off",
+                    rules.mipmaps ? "on" : "off");
     }
 
     // The CPU GS: PS2Recomp's GS with its default, synchronous backend.

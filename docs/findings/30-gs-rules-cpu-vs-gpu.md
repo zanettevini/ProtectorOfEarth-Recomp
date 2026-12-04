@@ -161,10 +161,48 @@ reference paraLLEl-GS was tuned on, so the bilinear experiment of s.6 is
 worth repeating there (an A/B switch in the CPU GS, or `ben10_pgs_compare`
 built on Windows).
 
+## 8. Texture rules as switches (patch 0095)
+
+PS2Recomp patch 0095 makes two of paraLLEl-GS's texture rules switchable
+in the CPU GS (`GSCpuBackend::TextureRules`, off by default), set by
+`BEN10_GS_TEX_RULES` in the game (`src/gs/gs_texture_rules.cpp`) and by
+`--tex-rules` in `ben10_pgs_compare`:
+
+- `sixteenths`: the s.6 experiment (coordinates snapped to sixteenths,
+  bilinear weights in sixteenths, halves rounded to even).
+- `mipmaps`: TEX1's level of detail. The CPU GS never read MIPTBP: it
+  always sampled level 0, and chose bilinear whenever MMAG or a linear
+  MMIN was set. With the switch, for S/T/Q textures: LCM 0 gives
+  `ceil(-log2|Q| * 2^(L+4) + K) / 16`, LCM 1 gives `K >> 4`; a positive
+  LOD uses MMIN's filter, otherwise MMAG's; MMIN's mipmap modes read the
+  nearest level up to MXL from MIPTBP1/MIPTBP2. Without a mipmap mode MMAG
+  alone decides, as in paraLLEl-GS. Not done: trilinear blending, MTBA,
+  FST textures. The level's draws use TEX1 with MXL 2, LINEAR_MIPMAP_NEAREST
+  and K = -4.19 (s.7).
+
+The level frames of the recording (VBlanks 3600-4500, `--window 6`), on
+lavapipe:
+
+| CPU GS rules | Pixels differing | More than 8 | Worst | Mean (R) |
+|---|---|---|---|---|
+| default | 12.0-12.5% | 1.00-1.18% | 128 | 0.64-0.76 |
+| sixteenths | 12.8-14.1% | 0.83-1.16% | 120 | 0.61-0.78 |
+| mipmaps | 10.7-11.0% | 0.01-0.17% | 16-24 | 0.39 |
+| both | 10.9-11.8% | 0.000% | 8 | 0.35-0.38 |
+
+Mipmapping is what the game's 3D was missing: with it the differences
+larger than one 5-bit step almost disappear and the mean halves, on any
+sampler (choosing a level does not depend on the sampler's precision).
+What remains is one step on about 11% of the pixels, the bilinear
+rounding of s.6, which lavapipe cannot settle; with both switches no
+pixel differs by more than one step. Next: the same table from the mirror
+on a real GPU (Windows), to decide the defaults.
+
 ## 8. Open
 
-- Fog (s.5) and texture sampling and filtering (s.6): need a reference
-  that is not lavapipe.
+- Fog (s.5) and bilinear rounding (s.6, s.8): need a reference that is
+  not lavapipe. Mipmapping (s.8) is very likely needed; it stays behind
+  the switch until the real-GPU numbers are in.
 - The game's 3D compared after patch 0094 on a real GPU (the Windows
   mirror, `BEN10_GS_GPU=mirror`): the 12-16% measured before (findings/27
   s.8) against the same numbers after.
