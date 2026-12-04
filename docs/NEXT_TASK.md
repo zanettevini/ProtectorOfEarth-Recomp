@@ -46,8 +46,16 @@
    maintainer played the first level on
    Windows: the cutscenes run well but had colour stripes, fixed by patch
    0086 (PINTH/PINTEH, findings/25 s.9); to check in the next Windows
-   build (full rebuild: the patch set changed). **Then:** D4 step 2 (the window shows
-   paraLLEl-GS's picture).
+   build (full rebuild: the patch set changed). D4 step 2 built on
+   Linux ([findings/29](findings/29-parallel-gs-show.md)): with
+   `BEN10_GS_GPU=show` the window shows paraLLEl-GS's picture (patch 0090,
+   a host frame source in the runtime); the CPU GS stays the default.
+   **Now (Windows, full rebuild: the patch set changed):** run with
+   `BEN10_GS_GPU=show` on the AMD GPU through the menus and the first
+   level; check the picture (3D, text, cutscenes, no line jump), the
+   frame rate and the `[gs-gpu]` lines (`shown: ... uploaded by the
+   window`). **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
+   events; the CPU GS off).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).
 

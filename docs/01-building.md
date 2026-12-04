@@ -186,7 +186,11 @@ Run with `BEN10_GS_GPU=mirror`: the game still shows the CPU GS's picture,
 and every 5 seconds the log compares the two (`[gs-gpu] check ...`);
 `BEN10_GS_GPU_DUMP=<folder>` also saves the pictures, and
 `BEN10_GS_GPU_CHECK_EVERY=<VBlanks>` changes the interval
-(findings/27).
+(findings/27). Run with `BEN10_GS_GPU=show` to see paraLLEl-GS's picture
+in the window instead (the CPU GS still runs for the game's readbacks;
+no comparisons unless `BEN10_GS_GPU_CHECK_EVERY` is set; findings/29).
+Without the variable, or when no Vulkan device works, the window shows
+the CPU GS's picture.
 
 ## 7. Tests
 

@@ -1,0 +1,171 @@
+PS2Recomp patch 0090: a host frame source lets the port supply the window's picture
+
+What it is for: decision D4 step 2 of Protector of Earth Recomp (findings/29).
+The port can run paraLLEl-GS (the GS on the GPU) beside the CPU GS; to show
+the GPU's picture, the window has to take its frame from somewhere other
+than the CPU GS's latched presentation frame.
+
+The change: PS2Runtime::setHostFrameSource(source, userData). When a source
+is set, UploadFrame (the window thread, once per host frame) calls it
+instead of latching and copying the CPU GS's frame. The source returns true
+with a new R8G8B8A8 picture (width, height, top row first), or false to
+keep the last picture on screen. The picture goes through the same upload
+and scaling as the CPU GS's frame (clipped to the 640x512 texture, drawn
+with the window's aspect ratio). With no source set (the default),
+UploadFrame does exactly what it did before; the block that latches the
+CPU frame is only re-indented inside an else branch.
+
+Why a callback and not a second GS backend: the CPU GS keeps answering the
+game's readbacks, CSR events and the runtime's GIF shortcuts until the GPU
+GS can do all of that (D4 step 3). Only the picture changes source.
+
+Test: no PS2Recomp unit test (the window loop needs raylib and a display).
+Checked in the port: with BEN10_GS_GPU=show the window shows paraLLEl-GS's
+scanout; without it, the CPU GS's picture as before (findings/29 s.5).
+ps2x_tests 457/457, the port's ctest 123/123.
+
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -314,6 +314,20 @@
+                              DebugUiCallback shutdownCallback,
+                              void *userData);
+ 
++    // Host frame source: lets a port show a picture made somewhere else
++    // (e.g. a GPU GS renderer) instead of the CPU GS's latched frame.
++    // Called on the window thread once per host frame. Return true and
++    // fill `rgba` (width*height*4 bytes, R,G,B,A, top row first) when a
++    // new frame is ready; return false to keep showing the last one.
++    // Pass nullptr to go back to the CPU GS's frame.
++    using HostFrameSource = bool (*)(std::vector<uint8_t> &rgba,
++                                     uint32_t &width,
++                                     uint32_t &height,
++                                     void *userData);
++    void setHostFrameSource(HostFrameSource source, void *userData);
++    [[nodiscard]] HostFrameSource hostFrameSource() const { return m_hostFrameSource; }
++    [[nodiscard]] void *hostFrameSourceUserData() const { return m_hostFrameSourceUserData; }
++
+     using RecompiledFunction = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
+ 
+     enum class GuestBranchKind
+@@ -541,6 +555,9 @@
+     DebugUiCallback m_debugUiShutdownCallback = nullptr;
+     void *m_debugUiUserData = nullptr;
+     bool m_debugUiInitialized = false;
++    // Set before run() starts; read only by the window thread.
++    HostFrameSource m_hostFrameSource = nullptr;
++    void *m_hostFrameSourceUserData = nullptr;
+ 
+ public:
+     std::atomic<uint32_t> m_debugPc{0};
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -386,43 +386,63 @@
+     static std::vector<uint8_t> s_scratch;
+     static std::vector<uint8_t> s_uploadBuffer(DEFAULT_FB_SIZE, 0u);
+ 
+-    const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
+-    const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
+-    if (needsLatch)
+-    {
+-        rt->gs().latchHostPresentationFrame();
+-        s_lastPresentationTick = currentTick;
+-        s_hasLatchedInitialFrame = true;
+-    }
+-    else if (s_hasUploadedFrame)
+-    {
+-        outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
+-        outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
+-        return;
+-    }
+-
+     s_scratch.clear();
+     uint32_t width = 0u;
+     uint32_t height = 0u;
+     uint32_t displayFbp = 0u;
+     uint32_t sourceFbp = 0u;
+     bool usedPreferredDisplaySource = false;
+-    if (!rt->gs().copyLatchedHostPresentationFrame(s_scratch,
+-                                                   width,
+-                                                   height,
+-                                                   &displayFbp,
+-                                                   &sourceFbp,
+-                                                   &usedPreferredDisplaySource))
++
++    // A port-supplied picture (setHostFrameSource) replaces the CPU GS's
++    // latched frame. The source says when it has a new one; otherwise
++    // the texture keeps the last frame it was given.
++    const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
++    if (PS2Runtime::HostFrameSource source = rt->hostFrameSource())
++    {
++        if (!source(s_scratch, width, height, rt->hostFrameSourceUserData()) ||
++            width == 0u || height == 0u ||
++            s_scratch.size() < static_cast<size_t>(width) * height * 4u)
++        {
++            outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
++            outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
++            return;
++        }
++        s_lastPresentationTick = currentTick;
++        s_hasLatchedInitialFrame = true;
++    }
++    else
+     {
+-        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
+-        UpdateTexture(tex, blank.data);
+-        UnloadImage(blank);
+-        outWidth = FB_WIDTH;
+-        outHeight = DEFAULT_DISPLAY_HEIGHT;
+-        s_lastWidth = outWidth;
+-        s_lastHeight = outHeight;
+-        s_hasUploadedFrame = true;
+-        return;
++        const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
++        if (needsLatch)
++        {
++            rt->gs().latchHostPresentationFrame();
++            s_lastPresentationTick = currentTick;
++            s_hasLatchedInitialFrame = true;
++        }
++        else if (s_hasUploadedFrame)
++        {
++            outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
++            outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
++            return;
++        }
++
++        if (!rt->gs().copyLatchedHostPresentationFrame(s_scratch,
++                                                       width,
++                                                       height,
++                                                       &displayFbp,
++                                                       &sourceFbp,
++                                                       &usedPreferredDisplaySource))
++        {
++            Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
++            UpdateTexture(tex, blank.data);
++            UnloadImage(blank);
++            outWidth = FB_WIDTH;
++            outHeight = DEFAULT_DISPLAY_HEIGHT;
++            s_lastWidth = outWidth;
++            s_lastHeight = outHeight;
++            s_hasUploadedFrame = true;
++            return;
++        }
+     }
+ 
+     PS2_IF_AGRESSIVE_LOGS({
+@@ -510,6 +530,13 @@
+     m_asyncCallbackStackTop = ps2_kernel_ram::kCallbackStackTop;
+ }
+ 
++void PS2Runtime::setHostFrameSource(HostFrameSource source, void *userData)
++{
++    // Meant to be set before run(); the window thread reads it each frame.
++    m_hostFrameSource = source;
++    m_hostFrameSourceUserData = userData;
++}
++
+ void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
+                                      DebugUiCallback drawCallback,
+                                      DebugUiCallback shutdownCallback,

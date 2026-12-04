@@ -1,4 +1,4 @@
-// pgs_mirror.cpp: paraLLEl-GS (the GS on the GPU) run beside the CPU GS, for comparison (decision D4 step 1, findings/27).
+// pgs_mirror.cpp: paraLLEl-GS (the GS on the GPU) run beside the CPU GS, to compare (D4 step 1) or to show its picture (D4 step 2); findings/27, findings/29.
 //
 // WHAT IT IS FOR
 //   Before the GPU GS can draw the game, it has to draw it like the CPU GS
@@ -10,8 +10,16 @@
 //   share of pixels that differ) and all of GS memory by 8 KB page. With
 //   BEN10_GS_GPU_DUMP=<folder>, each check also writes three pictures
 //   (.bmp): the GPU's scanout, and the displayed frame buffer as each GS
-//   left it. The game still shows the CPU GS's picture and still reads the
-//   CPU GS's memory: the mirror only watches.
+//   left it. In this mode the game still shows the CPU GS's picture and
+//   still reads the CPU GS's memory: the mirror only watches.
+//
+//   With BEN10_GS_GPU=show (D4 step 2, findings/29), the same mirror also
+//   reads paraLLEl-GS's scanout back at every VBlank, and the window shows
+//   that picture instead of the CPU GS's (PS2Runtime::setHostFrameSource,
+//   PS2Recomp patch 0090). The CPU GS still runs and still answers the
+//   game's readbacks and events (D4 step 3 takes that over); checks are off
+//   unless BEN10_GS_GPU_CHECK_EVERY asks for them. When no Vulkan device can
+//   be used, the window keeps the CPU GS's picture.
 //
 // HOW IT HOOKS IN
 //   - The GIF arbiter's output (PS2Runtime::gifArbiter(), set when the
@@ -36,11 +44,13 @@
 //   hook (game thread) only queue copies. The queue holds at most 64 MB:
 //   when the GPU falls further behind, the game waits (logged). A check
 //   takes the feed lock, so its CPU snapshot and the GPU queue end at the
-//   same packet. The mirror is never torn down (process exit ends it), so
+//   same packet. In show mode the GPU thread publishes each scanout under a
+//   small lock; the window thread takes the newest one (and skips any it
+//   missed). The mirror is never torn down (process exit ends it), so
 //   no Vulkan teardown runs at exit.
 //
 // BUILT ONLY WITH BEN10_PARALLEL_GS=ON (CMakeLists.txt); off at run time
-// unless BEN10_GS_GPU=mirror.
+// unless BEN10_GS_GPU=mirror or BEN10_GS_GPU=show.
 
 #include "ps2_runtime.h"
 #include "game_overrides.h"
@@ -58,6 +68,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -94,16 +105,41 @@ namespace ben10::pgs_mirror
         std::atomic<uint64_t> scanouts{0};
         std::atomic<uint64_t> emptyScanouts{0};
         std::atomic<uint64_t> producerWaits{0};
+        std::atomic<uint64_t> shownFrames{0};  // show mode: scanouts handed to the window
+        std::atomic<uint64_t> takenFrames{0};  // show mode: frames the window uploaded
     };
 
     class Mirror
     {
     public:
-        Mirror(PS2Runtime &runtime, uint32_t checkEvery, std::string dumpDir)
-            : m_runtime(runtime), m_checkEvery(checkEvery), m_dumpDir(std::move(dumpDir))
+        Mirror(PS2Runtime &runtime, bool show, uint32_t checkEvery, std::string dumpDir)
+            : m_runtime(runtime), m_show(show), m_checkEvery(checkEvery), m_dumpDir(std::move(dumpDir))
         {
+            m_readyFuture = m_ready.get_future();
             m_thread = std::thread([this] { run(); });
             m_thread.detach(); // lives until the process exits (see THREADS)
+        }
+
+        // Waits until the GPU thread has created (or failed to create) its
+        // Vulkan device; true when paraLLEl-GS is running.
+        bool waitReady() { return m_readyFuture.get(); }
+
+        // Show mode, on the window thread (PS2Runtime::HostFrameSource):
+        // the newest scanout as R,G,B,A bytes, or false when there is none
+        // newer than the last one taken.
+        bool takeFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height)
+        {
+            std::lock_guard<std::mutex> lock(m_frameLock);
+            if (m_frameSerial == m_takenSerial || m_frame.width == 0 || m_frame.height == 0)
+                return false;
+            m_takenSerial = m_frameSerial;
+            width = m_frame.width;
+            height = m_frame.height;
+            const size_t bytes = size_t(width) * height * 4u;
+            rgba.resize(bytes);
+            std::memcpy(rgba.data(), m_frame.rgba.data(), bytes); // R8G8B8A8 words, little-endian: R,G,B,A bytes
+            m_stats.takenFrames.fetch_add(1, std::memory_order_relaxed);
+            return true;
         }
 
         // The tap, inside the feed lock (see install()).
@@ -222,15 +258,19 @@ namespace ben10::pgs_mirror
             auto device = pgs::Device::create(error);
             if (!device)
             {
-                std::fprintf(stderr, "[gs-gpu] mirror off: %s\n", error.c_str());
+                std::fprintf(stderr, "[gs-gpu] paraLLEl-GS off: %s\n", error.c_str());
                 m_failed.store(true);
-                std::lock_guard<std::mutex> lock(m_queueLock);
-                m_queue.clear();
-                m_queuedBytes = 0;
-                m_spaceFree.notify_all();
+                {
+                    std::lock_guard<std::mutex> lock(m_queueLock);
+                    m_queue.clear();
+                    m_queuedBytes = 0;
+                    m_spaceFree.notify_all();
+                }
+                m_ready.set_value(false);
                 return;
             }
-            std::fprintf(stderr, "[gs-gpu] paraLLEl-GS mirror running on %s\n", device->description().c_str());
+            std::fprintf(stderr, "[gs-gpu] paraLLEl-GS running on %s\n", device->description().c_str());
+            m_ready.set_value(true);
 
             std::vector<uint8_t> gpuVram;
             for (;;)
@@ -252,16 +292,47 @@ namespace ben10::pgs_mirror
                 device->privileged(item.regs);
                 pgs::Frame frame;
                 const bool dump = item.check && !m_dumpDir.empty();
-                const bool shown = device->scanout(item.field, dump, frame);
+                const bool shown = device->scanout(item.field, dump || m_show, frame);
                 m_stats.scanouts.fetch_add(1, std::memory_order_relaxed);
                 if (!shown)
                     m_stats.emptyScanouts.fetch_add(1, std::memory_order_relaxed);
+                if (m_show)
+                    publish(shown ? &frame : nullptr);
                 if (item.check)
                 {
                     device->readVram(gpuVram);
                     compare(item, item.data, gpuVram, shown && dump ? &frame : nullptr);
                 }
             }
+        }
+
+        // Show mode, on the GPU thread: hands a scanout to the window. With
+        // nothing displayed (both CRT circuits off), a TV shows black: so
+        // does the window, at the last size shown.
+        void publish(const pgs::Frame *frame)
+        {
+            std::lock_guard<std::mutex> lock(m_frameLock);
+            if (frame)
+            {
+                m_frame.width = frame->width;
+                m_frame.height = frame->height;
+                m_frame.rgba = frame->rgba;
+                // The window draws the texture with alpha blending; the PS2's
+                // CRT output has no alpha, so every pixel is made opaque.
+                for (uint32_t &p : m_frame.rgba)
+                    p |= 0xFF000000u;
+            }
+            else
+            {
+                if (m_frame.width == 0 || m_frame.height == 0)
+                {
+                    m_frame.width = 640;  // the game's display size (findings/28)
+                    m_frame.height = 448;
+                }
+                m_frame.rgba.assign(size_t(m_frame.width) * m_frame.height, 0xFF000000u);
+            }
+            ++m_frameSerial;
+            m_stats.shownFrames.fetch_add(1, std::memory_order_relaxed);
         }
 
         // The displayed frame buffer (the first enabled circuit's DISPFB and
@@ -426,7 +497,7 @@ namespace ben10::pgs_mirror
             std::fprintf(stderr,
                          "[gs-gpu] %llu packets (%.1f MB), %llu ending inside a GIFtag; %llu scanouts (%llu with "
                          "nothing displayed); queue %.1f MB, the game waited for the GPU %llu times; runtime "
-                         "shortcuts not mirrored: %llu image uploads, %llu packed packets\n",
+                         "shortcuts not mirrored: %llu image uploads, %llu packed packets%s\n",
                          static_cast<unsigned long long>(m_stats.packets.load()),
                          double(m_stats.bytes.load()) / (1024.0 * 1024.0),
                          static_cast<unsigned long long>(m_stats.partialPackets.load()),
@@ -435,10 +506,21 @@ namespace ben10::pgs_mirror
                          double(queued) / (1024.0 * 1024.0),
                          static_cast<unsigned long long>(m_stats.producerWaits.load()),
                          static_cast<unsigned long long>(m_runtime.gs().nativeImageUploadCount()),
-                         static_cast<unsigned long long>(m_runtime.gs().nativePackedGIFPacketCount()));
+                         static_cast<unsigned long long>(m_runtime.gs().nativePackedGIFPacketCount()),
+                         m_show ? showSummary().c_str() : "");
+        }
+
+        std::string showSummary() const
+        {
+            char text[128];
+            std::snprintf(text, sizeof(text), "; shown: %llu frames scanned out, %llu uploaded by the window",
+                          static_cast<unsigned long long>(m_stats.shownFrames.load()),
+                          static_cast<unsigned long long>(m_stats.takenFrames.load()));
+            return text;
         }
 
         PS2Runtime &m_runtime;
+        const bool m_show;
         const uint32_t m_checkEvery;
         const std::string m_dumpDir;
         std::thread m_thread;
@@ -451,6 +533,14 @@ namespace ben10::pgs_mirror
         std::atomic<bool> m_failed{false};
         uint64_t m_vblanks = 0; // game thread only
         Stats m_stats;
+        std::promise<bool> m_ready;
+        std::future<bool> m_readyFuture;
+        // Show mode: the newest scanout and its number (GPU thread writes,
+        // window thread reads, both under m_frameLock).
+        std::mutex m_frameLock;
+        pgs::Frame m_frame;
+        uint64_t m_frameSerial = 0;
+        uint64_t m_takenSerial = 0;
     };
 
     Mirror *g_mirror = nullptr; // never freed (see THREADS)
@@ -462,15 +552,28 @@ namespace ben10::pgs_mirror
         g_mirror->onVBlank();
     }
 
+    // PS2Runtime::HostFrameSource for show mode.
+    bool takeFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, void *userData)
+    {
+        return static_cast<Mirror *>(userData)->takeFrame(rgba, width, height);
+    }
+
     void apply(PS2Runtime &runtime)
     {
+        // Off (the CPU GS draws the window, the default), mirror (D4 step 1)
+        // or show (D4 step 2).
         const char *mode = std::getenv("BEN10_GS_GPU");
-        if (!mode || std::strcmp(mode, "mirror") != 0)
+        const bool mirror = mode && std::strcmp(mode, "mirror") == 0;
+        const bool show = mode && std::strcmp(mode, "show") == 0;
+        if (!mirror && !show)
         {
-            std::fprintf(stderr, "[gs-gpu] built with paraLLEl-GS; BEN10_GS_GPU=mirror runs it beside the CPU GS\n");
+            std::fprintf(stderr, "[gs-gpu] built with paraLLEl-GS; BEN10_GS_GPU=mirror runs it beside the CPU GS, "
+                                 "BEN10_GS_GPU=show also shows its picture\n");
             return;
         }
-        uint32_t checkEvery = 300;
+        // Checks wait for the GPU and copy both GS memories: on by default
+        // only when comparing.
+        uint32_t checkEvery = mirror ? 300u : 0u;
         if (const char *every = std::getenv("BEN10_GS_GPU_CHECK_EVERY"); every && *every)
             checkEvery = static_cast<uint32_t>(std::strtoul(every, nullptr, 10));
         std::string dumpDir;
@@ -483,8 +586,17 @@ namespace ben10::pgs_mirror
             std::fprintf(stderr, "[gs-gpu] VBlank handler not found, mirror not installed\n");
             return;
         }
-        g_mirror = new Mirror(runtime, checkEvery, dumpDir);
+        g_mirror = new Mirror(runtime, show, checkEvery, dumpDir);
+        // Waits for the Vulkan device (well under a second) so that the
+        // window is only switched to a GPU that works.
+        if (!g_mirror->waitReady())
+        {
+            std::fprintf(stderr, "[gs-gpu] the CPU GS keeps drawing the window\n");
+            return;
+        }
         runtime.replaceFunction(kVBlankHandler, &vblank);
+        if (show)
+            runtime.setHostFrameSource(&takeFrame, g_mirror);
 
         // The tap: the same packets, in the same order, to both GS.
         GS &gs = runtime.gs();
@@ -493,13 +605,13 @@ namespace ben10::pgs_mirror
             g_mirror->pushGif(data, sizeBytes);
             gs.processGIFPacket(data, sizeBytes);
         });
-        std::fprintf(stderr,
-                     "[gs-gpu] paraLLEl-GS mirror on: a check every %u VBlanks (BEN10_GS_GPU_CHECK_EVERY)%s%s\n",
+        std::fprintf(stderr, "[gs-gpu] paraLLEl-GS %s; a check every %u VBlanks (BEN10_GS_GPU_CHECK_EVERY, 0 = none)%s%s\n",
+                     show ? "draws the window (the CPU GS still runs for the game's readbacks)" : "mirror on",
                      checkEvery, dumpDir.empty() ? "" : ", pictures in ", dumpDir.c_str());
     }
 }
 
-PS2_REGISTER_GAME_OVERRIDE("paraLLEl-GS mirror (BEN10_GS_GPU=mirror)", "SLUS_216.61", 0x00100008u, 0u,
+PS2_REGISTER_GAME_OVERRIDE("paraLLEl-GS mirror / show (BEN10_GS_GPU=mirror|show)", "SLUS_216.61", 0x00100008u, 0u,
                            &ben10::pgs_mirror::apply);
 
 // Referenced from the link line (CMakeLists.txt) so that the linker keeps

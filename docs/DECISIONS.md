@@ -55,7 +55,11 @@ Each decision: what, why, alternatives, and status
   the CPU GS does (reads of GS memory, local-to-host transfers, GS events)
   and the CPU GS is off. Step 1 done on Linux (2026-12-03,
   [findings/27](findings/27-parallel-gs-mirror.md)): licence LGPL-3.0+
-  confirmed, pinned at commit `cc6184af`.
+  confirmed, pinned at commit `cc6184af`. Step 2 built (2026-12-04,
+  [findings/29](findings/29-parallel-gs-show.md)): `BEN10_GS_GPU=show`
+  draws the window with paraLLEl-GS's scanout through the runtime's host
+  frame source (patch 0090); the CPU GS stays the default and still
+  answers the game's readbacks and events.
 - **Why**: Vulkan, LGPL-3.0, already integrated in a Windows port.
 - **Risk**: AMD drivers. See [KNOWN_ISSUES](KNOWN_ISSUES.md).
 - See [findings/05](findings/05-vulkan-renderer.md).
