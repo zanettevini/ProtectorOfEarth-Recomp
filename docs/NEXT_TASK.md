@@ -60,7 +60,10 @@
    frame rate, the sound (ALASD.IRX is no longer loaded) and the
    `[gs-gpu]` lines (`shown: ... uploaded by the window`, `readback
    (wait): mean wait ...`); then once more with
-   `BEN10_GS_GPU_READBACK=async` to compare the waits and the feel. **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
+   `BEN10_GS_GPU_READBACK=async` to compare the waits and the feel; and
+   the mirror (`run-mirror.bat`) through the first level's fights, to
+   compare the `check` lines with findings/27 s.8 (12-16% differing in
+   3D before patch 0094; findings/30 has the offline numbers). **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
    events; the CPU GS off).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).

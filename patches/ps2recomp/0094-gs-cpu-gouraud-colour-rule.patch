@@ -1,0 +1,172 @@
+PS2Recomp patch 0094: CPU GS: Gouraud colour is floor(value + 1/256), computed exactly
+
+What was wrong: the CPU GS interpolated Gouraud colour with float weights
+and truncated it. Two problems: the float weights lose a little, so a
+value such as 128 could come out as 127.99998 and drop a step; and
+paraLLEl-GS, whose rasterisation rules its author matched against the
+GS, takes floor(value + 1/256) ("interpolated RGBA seems to require a
+floor", ubershader compute_combined_color), so values within 1/256 below
+an integer go up. On random Gouraud triangles 1.1% of the pixels came out
+one step lower than paraLLEl-GS's, never higher.
+
+The change: the colour of each covered pixel is computed from the exact
+integer edge values of the rasteriser (patch 0088): with
+N = c0 e0 + c1 e1 + c2 e2 and e0 + e1 + e2 = |D|, the channel is
+floor((256 N + |D|) / (256 |D|)), in 64-bit integers. The SIMD float
+colour path (interpolateBytes4 and its per-vertex vectors) is removed; S,
+T, Q keep their float path.
+
+How it was found: Protector of Earth Recomp's offline comparison of the
+two GS on synthetic recordings (tools/pgs_compare, findings/30 s.4): flat
+triangles matched exactly, Gouraud ones differed by one in 1.1% of the
+pixels, always paraLLEl-GS higher; with an exact floor alone the share
+stayed the same, with the 1/256 it fell to 0.002% (7 pixels, paraLLEl-GS's
+own float rounding).
+
+Not changed: fog. paraLLEl-GS rounds the fog coefficient and computes
+floor(FOGCOL + (C - FOGCOL) F / 256 + 0.5), citing evidence that F 255,
+FOGCOL 128, C 128 gives 128; the CPU GS follows the GS manual's
+(F C + (255 - F) FOGCOL) >> 8, which the existing fog test checks. The
+two disagree by up to 3; which one the GS does is left open
+(findings/30 s.5).
+
+Test: new "Gouraud colour is the floor of the interpolated value plus
+1/256" (a ramp where 255/256 must give 1; the old code gave 0). No other
+test changed. ps2x_tests 461/461.
+
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -383,16 +383,7 @@
+                           _mm_mul_ps(a2, _mm_set1_ps(w2)));
+     }
+ 
+-    // clampU8(int(...)) of each lane, packed as RGBA bytes: the truncating
+-    // conversion gives INT_MIN for NaN and out-of-range values, like the
+-    // scalar cast on x86, and the saturating packs clamp to 0-255.
+-    inline uint32_t interpolateBytes4(__m128 a0, __m128 a1, __m128 a2, float w0, float w1, float w2)
+-    {
+-        const __m128i v = _mm_cvttps_epi32(interpolate4(a0, a1, a2, w0, w1, w2));
+-        const __m128i zero = _mm_setzero_si128();
+-        return static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(_mm_packs_epi32(v, zero), zero)));
+-    }
+-
++    // The four interpolated lanes as floats (S, T, Q and an unused lane).
+     inline void interpolateFloats4(__m128 a0, __m128 a1, __m128 a2, float w0, float w1, float w2, float (&out)[4])
+     {
+         _mm_storeu_ps(out, interpolate4(a0, a1, a2, w0, w1, w2));
+@@ -1869,38 +1860,41 @@
+     const double invAbsD = 1.0 / static_cast<double>(absD);
+ 
+ #if PS2_GS_BILINEAR_SIMD
+-    // Per-vertex colour (the bytes as four floats) and S, T, Q.
+-    const __m128 colour0 = _mm_setr_ps(v0.r, v0.g, v0.b, v0.a);
+-    const __m128 colour1 = _mm_setr_ps(v1.r, v1.g, v1.b, v1.a);
+-    const __m128 colour2 = _mm_setr_ps(v2.r, v2.g, v2.b, v2.a);
++    // Per-vertex S, T, Q.
+     const __m128 stqf0 = _mm_setr_ps(v0.s, v0.t, v0.q, 0.0f);
+     const __m128 stqf1 = _mm_setr_ps(v1.s, v1.t, v1.q, 0.0f);
+     const __m128 stqf2 = _mm_setr_ps(v2.s, v2.t, v2.q, 0.0f);
+ #endif
+ 
+-    // One covered pixel: interpolation, texturing, WritePixel. The scalar
+-    // code is the reference; with SSE2 the four colour channels and S, T,
+-    // Q and fog are interpolated as two vectors with the same
+-    // single-precision operations in the same order (same results).
+-    auto shadePixel = [&](int x, int y, float w0, float w1, float w2)
++    // One covered pixel: interpolation, texturing, WritePixel. Colour is
++    // interpolated exactly from the integer edge values; S, T and Q in
++    // single precision (the scalar code is the reference; with SSE2 they
++    // are one vector with the same operations in the same order).
++    auto shadePixel = [&](int x, int y, float w0, float w1, float w2, int64_t e0, int64_t e1, int64_t e2)
+     {
+         double z = v0.z * w0 + v1.z * w1 + v2.z * w2;
+ 
+         uint8_t r, g, b, a;
+         if (state.prim.iip)
+         {
+-#if PS2_GS_BILINEAR_SIMD
+-            const uint32_t rgba = interpolateBytes4(colour0, colour1, colour2, w0, w1, w2);
+-            r = static_cast<uint8_t>(rgba);
+-            g = static_cast<uint8_t>(rgba >> 8);
+-            b = static_cast<uint8_t>(rgba >> 16);
+-            a = static_cast<uint8_t>(rgba >> 24);
+-#else
+-            r = clampU8(static_cast<int>(v0.r * w0 + v1.r * w1 + v2.r * w2));
+-            g = clampU8(static_cast<int>(v0.g * w0 + v1.g * w1 + v2.g * w2));
+-            b = clampU8(static_cast<int>(v0.b * w0 + v1.b * w1 + v2.b * w2));
+-            a = clampU8(static_cast<int>(v0.a * w0 + v1.a * w1 + v2.a * w2));
+-#endif
++            // Gouraud colour: floor(c + 1/256), c the interpolated value,
++            // the rule paraLLEl-GS uses ("interpolated RGBA seems to require
++            // a floor", plus 1/256), which it matched against the GS. The
++            // edge values are exact integers (e0 + e1 + e2 = |D|), so
++            // c = (c0 e0 + c1 e1 + c2 e2) / |D| and the floor are computed
++            // exactly: floor((256 N + |D|) / (256 |D|)). The float weights
++            // used before truncated values such as 127.996 to 127, where
++            // paraLLEl-GS gives 128 (1.1% of the pixels of random Gouraud
++            // triangles differed by one; findings/30 s.4).
++            auto lerpColour = [&](uint8_t c0, uint8_t c1, uint8_t c2) -> uint8_t
++            {
++                const int64_t n = int64_t(c0) * e0 + int64_t(c1) * e1 + int64_t(c2) * e2;
++                return static_cast<uint8_t>(std::min<int64_t>((n * 256 + absD) / (absD * 256), 255));
++            };
++            r = lerpColour(v0.r, v1.r, v2.r);
++            g = lerpColour(v0.g, v1.g, v2.g);
++            b = lerpColour(v0.b, v1.b, v2.b);
++            a = lerpColour(v0.a, v1.a, v2.a);
+         }
+         else
+         {
+@@ -1986,7 +1980,7 @@
+             const float w0 = static_cast<float>(static_cast<double>(e0) * invAbsD);
+             const float w1 = static_cast<float>(static_cast<double>(e1) * invAbsD);
+             const float w2 = 1.0f - w0 - w1;
+-            shadePixel(x, y, w0, w1, w2);
++            shadePixel(x, y, w0, w1, w2, e0, e1, e2);
+         }
+     }
+ }
+diff --git a/ps2xTest/src/ps2_gs_tests.cpp b/ps2xTest/src/ps2_gs_tests.cpp
+--- a/ps2xTest/src/ps2_gs_tests.cpp
++++ b/ps2xTest/src/ps2_gs_tests.cpp
+@@ -1098,6 +1098,39 @@
+             t.Equals(gs.ReadVram(GS_PSM_CT32, 0u, 1u, 0u, 0u), 0x00404040u, "a CT32 frame is not dithered");
+         });
+ 
++        tc.Run("Gouraud colour is the floor of the interpolated value plus 1/256", [](TestCase &t)
++        {
++            // paraLLEl-GS's rule (ubershader compute_combined_color: floor of
++            // the interpolated colour plus 1/256, matched against the GS by
++            // its author). A triangle (0,0) G 0, (256,0) G 255, (0,256) G 0:
++            // along y = 0, G = 255 x / 256 = x - x/256. At x = 1 that is
++            // 0.996 (255/256): 1 with the rule, 0 with a plain floor; at x = 2
++            // 1.992: 1 either way; at x = 3 2.988: 2.
++            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
++            GS gs;
++            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
++            gs.writeRegister(GS_REG_FRAME_1, (4ull << 16) | (static_cast<uint64_t>(GS_PSM_CT32) << 24));
++            gs.writeRegister(GS_REG_ZBUF_1, (1ull) << 32);
++            gs.writeRegister(GS_REG_SCISSOR_1, (255ull << 16) | (255ull << 48));
++            gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
++            gs.writeRegister(GS_REG_TEST_1, 0x30000ull);
++            gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_TRIANGLE) | (1ull << 3)); // IIP
++            auto vertex = [&](uint32_t x, uint32_t y, uint32_t green)
++            {
++                gs.writeRegister(GS_REG_RGBAQ, (static_cast<uint64_t>(green) << 8) | 0x80000000ull);
++                gs.writeRegister(GS_REG_XYZ2, static_cast<uint64_t>(x << 4) | (static_cast<uint64_t>(y << 4) << 16));
++            };
++            vertex(0, 0, 0);
++            vertex(256, 0, 255);
++            vertex(0, 256, 0);
++            auto green = [&](uint32_t x) { return (gs.ReadVram(GS_PSM_CT32, 0u, 4u, x, 0u) >> 8) & 0xFFu; };
++            t.Equals(green(0), 0u, "x = 0: G 0");
++            t.Equals(green(1), 1u, "x = 1: G 255/256 plus 1/256 floors to 1");
++            t.Equals(green(2), 1u, "x = 2: G 1.992 floors to 1");
++            t.Equals(green(3), 2u, "x = 3: G 2.988 floors to 2");
++            t.Equals(green(128), 127u, "x = 128: G 127.5 floors to 127");
++        });
++
+         tc.Run("COLCLAMP 1 saturates the blended colour, COLCLAMP 0 wraps it", [](TestCase &t)
+         {
+             // GS manual, COLCLAMP: CLAMP 0 = the low 8 bits of the result

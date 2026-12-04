@@ -24,6 +24,12 @@
 //   it one VBlank later instead, without waiting (the status line reports
 //   the waits).
 //
+//   With BEN10_GS_GPU=record and BEN10_GS_GPU_RECORD=<file> (findings/30),
+//   paraLLEl-GS is not run: the same packets and VBlanks go to a file
+//   (format in pgs_view.h), with the CPU GS's memory every
+//   BEN10_GS_GPU_CHECK_EVERY VBlanks (default 600), for tools/pgs_compare
+//   to replay into both GS without the game. The file is game data.
+//
 // HOW IT HOOKS IN
 //   - The GIF arbiter's output (PS2Runtime::gifArbiter(), set when the
 //     runtime starts, before the game overrides): the function that hands
@@ -53,14 +59,13 @@
 //   no Vulkan teardown runs at exit.
 //
 // BUILT ONLY WITH BEN10_PARALLEL_GS=ON (CMakeLists.txt); off at run time
-// unless BEN10_GS_GPU=mirror or BEN10_GS_GPU=show.
+// unless BEN10_GS_GPU=mirror, show or record.
 
 #include "ps2_runtime.h"
 #include "game_overrides.h"
-#include "runtime/gs/ps2_gs_psmct16.h"
-#include "runtime/gs/ps2_gs_psmct32.h"
 
 #include "gs/pgs_device.h"
+#include "gs/pgs_view.h"
 
 #include <algorithm>
 #include <atomic>
@@ -118,9 +123,10 @@ namespace ben10::pgs_mirror
     class Mirror
     {
     public:
-        Mirror(PS2Runtime &runtime, bool show, bool asyncReadback, uint32_t checkEvery, std::string dumpDir)
+        Mirror(PS2Runtime &runtime, bool show, bool asyncReadback, uint32_t checkEvery, std::string dumpDir,
+               std::string recordPath)
             : m_runtime(runtime), m_show(show), m_asyncReadback(asyncReadback), m_checkEvery(checkEvery),
-              m_dumpDir(std::move(dumpDir))
+              m_dumpDir(std::move(dumpDir)), m_recordPath(std::move(recordPath))
         {
             m_readyFuture = m_ready.get_future();
             m_thread = std::thread([this] { run(); });
@@ -260,8 +266,66 @@ namespace ben10::pgs_mirror
             m_workReady.notify_one();
         }
 
+        // Record mode (BEN10_GS_GPU=record): the queue goes to a file in the
+        // format of pgs_view.h instead of to paraLLEl-GS; no Vulkan at all.
+        void runRecorder()
+        {
+            FILE *file = std::fopen(m_recordPath.c_str(), "wb");
+            if (!file)
+            {
+                std::fprintf(stderr, "[gs-gpu] cannot write the recording %s\n", m_recordPath.c_str());
+                m_failed.store(true);
+                {
+                    std::lock_guard<std::mutex> lock(m_queueLock);
+                    m_queue.clear();
+                    m_queuedBytes = 0;
+                    m_spaceFree.notify_all();
+                }
+                m_ready.set_value(false);
+                return;
+            }
+            std::fwrite(pgs::kRecordMagic, 1, sizeof(pgs::kRecordMagic), file);
+            m_ready.set_value(true);
+            for (;;)
+            {
+                Item item;
+                {
+                    std::unique_lock<std::mutex> lock(m_queueLock);
+                    m_workReady.wait(lock, [&] { return !m_queue.empty(); });
+                    item = std::move(m_queue.front());
+                    m_queue.pop_front();
+                    m_queuedBytes -= std::min(m_queuedBytes, item.data.size() + sizeof(Item));
+                    m_spaceFree.notify_all();
+                }
+                if (item.kind == Item::Kind::Gif)
+                {
+                    const uint32_t size = static_cast<uint32_t>(item.data.size());
+                    std::fwrite(&pgs::kRecordGif, 1, 1, file);
+                    std::fwrite(&size, 4, 1, file);
+                    std::fwrite(item.data.data(), 1, item.data.size(), file);
+                    continue;
+                }
+                const uint8_t hasVram = item.check && item.data.size() == kVramBytes ? 1u : 0u;
+                std::fwrite(&pgs::kRecordVBlank, 1, 1, file);
+                std::fwrite(&item.number, 8, 1, file);
+                std::fwrite(&item.field, 4, 1, file);
+                std::fwrite(item.regs, 8, pgs::kPrivilegedCount, file);
+                std::fwrite(&hasVram, 1, 1, file);
+                if (hasVram)
+                    std::fwrite(item.data.data(), 1, item.data.size(), file);
+                m_stats.scanouts.fetch_add(1, std::memory_order_relaxed);
+                if (item.number % 60u == 0u)
+                    std::fflush(file); // whole seconds survive a stopped run
+            }
+        }
+
         void run()
         {
+            if (!m_recordPath.empty())
+            {
+                runRecorder();
+                return;
+            }
             std::string error;
             auto device = pgs::Device::create(error);
             if (!device)
@@ -377,156 +441,30 @@ namespace ben10::pgs_mirror
             m_stats.shownFrames.fetch_add(1, std::memory_order_relaxed);
         }
 
-        // The displayed frame buffer (the first enabled circuit's DISPFB and
-        // DISPLAY), read from a copy of GS memory.
-        struct View
-        {
-            uint32_t width = 0;
-            uint32_t height = 0;
-            uint32_t psm = 0;
-            uint32_t fbp = 0;
-            std::vector<uint32_t> rgba;
-        };
-
-        static View displayedBuffer(const uint64_t (&regs)[pgs::kPrivilegedCount], const std::vector<uint8_t> &vram)
-        {
-            View view;
-            const uint64_t pmode = regs[0];
-            const bool circuit2 = (pmode & 1u) == 0 && (pmode & 2u) != 0; // EN1 off, EN2 on
-            const uint64_t dispfb = regs[circuit2 ? 9 : 7];
-            const uint64_t display = regs[circuit2 ? 10 : 8];
-            view.fbp = uint32_t(dispfb & 0x1FFu);          // FBP, in 2048-word pages
-            const uint32_t fbw = uint32_t(dispfb >> 9) & 0x3Fu;  // FBW, in 64-pixel units
-            view.psm = uint32_t(dispfb >> 15) & 0x1Fu;
-            const uint32_t dbx = uint32_t(dispfb >> 32) & 0x7FFu;
-            const uint32_t dby = uint32_t(dispfb >> 43) & 0x7FFu;
-            const uint32_t magh = uint32_t(display >> 23) & 0xFu;
-            const uint32_t magv = uint32_t(display >> 27) & 0x3u;
-            const uint32_t dw = uint32_t(display >> 32) & 0xFFFu;
-            const uint32_t dh = uint32_t(display >> 44) & 0x7FFu;
-            view.width = std::min<uint32_t>((dw + 1u) / (magh + 1u), 2048u);
-            view.height = std::min<uint32_t>((dh + 1u) / (magv + 1u), 2048u);
-            if (fbw == 0 || view.width == 0 || view.height == 0)
-            {
-                view.width = view.height = 0;
-                return view;
-            }
-            const uint32_t block = view.fbp * 32u; // 32 blocks of 256 bytes per page
-            view.rgba.resize(size_t(view.width) * view.height);
-            for (uint32_t y = 0; y < view.height; ++y)
-            {
-                for (uint32_t x = 0; x < view.width; ++x)
-                {
-                    const uint32_t px = x + dbx;
-                    const uint32_t py = y + dby;
-                    uint32_t rgba = 0;
-                    if (view.psm == 0x00u || view.psm == 0x01u) // PSMCT32, PSMCT24
-                    {
-                        const uint32_t addr = GSPSMCT32::addrPSMCT32(block, fbw, px, py) & (kVramBytes - 1u);
-                        std::memcpy(&rgba, vram.data() + addr, 4);
-                        if (view.psm == 0x01u)
-                            rgba |= 0xFF000000u;
-                    }
-                    else if (view.psm == 0x02u || view.psm == 0x0Au) // PSMCT16, PSMCT16S
-                    {
-                        const uint32_t addr = (view.psm == 0x02u ? GSPSMCT16::addrPSMCT16(block, fbw, px, py)
-                                                                 : GSPSMCT16::addrPSMCT16S(block, fbw, px, py)) &
-                                              (kVramBytes - 1u);
-                        uint16_t c = 0;
-                        std::memcpy(&c, vram.data() + addr, 2);
-                        const uint32_t r = (c & 0x1Fu) << 3, g = ((c >> 5) & 0x1Fu) << 3, b = ((c >> 10) & 0x1Fu) << 3;
-                        rgba = r | (g << 8) | (b << 16) | ((c & 0x8000u) ? 0xFF000000u : 0u);
-                    }
-                    view.rgba[size_t(y) * view.width + x] = rgba;
-                }
-            }
-            return view;
-        }
-
         void compare(const Item &item, const std::vector<uint8_t> &cpuVram, const std::vector<uint8_t> &gpuVram,
                      const pgs::Frame *scanout)
         {
-            // All of GS memory, by 8 KB page.
-            uint32_t differentPages = 0;
-            for (size_t page = 0; page < kVramBytes / 8192u; ++page)
-            {
-                if (std::memcmp(cpuVram.data() + page * 8192u, gpuVram.data() + page * 8192u, 8192u) != 0)
-                    ++differentPages;
-            }
-            const View cpu = displayedBuffer(item.regs, cpuVram);
-            const View gpu = displayedBuffer(item.regs, gpuVram);
-            double sum[3] = {};
-            uint64_t differing = 0;
-            uint64_t differingMore = 0;
-            const size_t count = cpu.rgba.size();
-            for (size_t i = 0; i < count; ++i)
-            {
-                const uint32_t a = cpu.rgba[i];
-                const uint32_t b = gpu.rgba[i];
-                int worst = 0;
-                for (int c = 0; c < 3; ++c)
-                {
-                    const int d = std::abs(int((a >> (8 * c)) & 0xFFu) - int((b >> (8 * c)) & 0xFFu));
-                    sum[c] += d;
-                    worst = std::max(worst, d);
-                }
-                differing += worst > 0;
-                differingMore += worst > 8;
-            }
-            const double n = count ? double(count) : 1.0;
+            const pgs::View cpu = pgs::displayedBuffer(item.regs, cpuVram);
+            const pgs::View gpu = pgs::displayedBuffer(item.regs, gpuVram);
+            const pgs::Difference d = pgs::compare(cpu, gpu);
+            const double n = d.pixels ? double(d.pixels) : 1.0;
             std::fprintf(stderr,
                          "[gs-gpu] check at VBlank %llu: displayed buffer FBP %u PSM 0x%X %ux%u: mean difference "
                          "R %.2f G %.2f B %.2f, pixels differing %.2f%% (by more than 8: %.2f%%); GS memory: %u of "
                          "512 pages differ\n",
                          static_cast<unsigned long long>(item.number), cpu.fbp, cpu.psm, cpu.width, cpu.height,
-                         sum[0] / n, sum[1] / n, sum[2] / n, 100.0 * double(differing) / n,
-                         100.0 * double(differingMore) / n, differentPages);
+                         d.meanPerChannel[0], d.meanPerChannel[1], d.meanPerChannel[2],
+                         100.0 * double(d.differing) / n, 100.0 * double(d.differingMore) / n,
+                         pgs::differentPages(cpuVram, gpuVram));
             if (m_dumpDir.empty())
                 return;
             std::error_code ec;
             std::filesystem::create_directories(m_dumpDir, ec);
             const std::string stem = m_dumpDir + "/vblank" + std::to_string(item.number);
-            writeBmp(stem + "_cpu_buffer.bmp", cpu.width, cpu.height, cpu.rgba);
-            writeBmp(stem + "_gpu_buffer.bmp", gpu.width, gpu.height, gpu.rgba);
+            pgs::writeBmp(stem + "_cpu_buffer.bmp", cpu.width, cpu.height, cpu.rgba);
+            pgs::writeBmp(stem + "_gpu_buffer.bmp", gpu.width, gpu.height, gpu.rgba);
             if (scanout)
-                writeBmp(stem + "_gpu_scanout.bmp", scanout->width, scanout->height, scanout->rgba);
-        }
-
-        // 32-bit uncompressed BMP (opens anywhere); alpha forced opaque.
-        static void writeBmp(const std::string &path, uint32_t width, uint32_t height, const std::vector<uint32_t> &rgba)
-        {
-            if (width == 0 || height == 0 || rgba.size() < size_t(width) * height)
-                return;
-            FILE *file = std::fopen(path.c_str(), "wb");
-            if (!file)
-                return;
-            const uint32_t imageBytes = width * height * 4u;
-            uint8_t header[54] = {'B', 'M'};
-            auto put32 = [&](size_t at, uint32_t v) { std::memcpy(header + at, &v, 4); };
-            auto put16 = [&](size_t at, uint16_t v) { std::memcpy(header + at, &v, 2); };
-            put32(2, 54u + imageBytes); // file size
-            put32(10, 54u);             // pixel data offset
-            put32(14, 40u);             // BITMAPINFOHEADER
-            put32(18, width);
-            put32(22, height);          // positive: bottom-up rows
-            put16(26, 1);               // planes
-            put16(28, 32);              // bits per pixel
-            put32(34, imageBytes);
-            std::fwrite(header, 1, sizeof(header), file);
-            std::vector<uint8_t> row(size_t(width) * 4u);
-            for (uint32_t y = height; y-- > 0;)
-            {
-                for (uint32_t x = 0; x < width; ++x)
-                {
-                    const uint32_t p = rgba[size_t(y) * width + x];
-                    row[x * 4 + 0] = uint8_t(p >> 16); // B
-                    row[x * 4 + 1] = uint8_t(p >> 8);  // G
-                    row[x * 4 + 2] = uint8_t(p);       // R
-                    row[x * 4 + 3] = 0xFF;
-                }
-                std::fwrite(row.data(), 1, row.size(), file);
-            }
-            std::fclose(file);
+                pgs::writeBmp(stem + "_gpu_scanout.bmp", scanout->width, scanout->height, scanout->rgba);
         }
 
         void report()
@@ -572,6 +510,7 @@ namespace ben10::pgs_mirror
         const bool m_asyncReadback; // show mode: BEN10_GS_GPU_READBACK=async
         const uint32_t m_checkEvery;
         const std::string m_dumpDir;
+        const std::string m_recordPath; // record mode: the file
         std::thread m_thread;
         std::mutex m_feedLock;
         std::mutex m_queueLock;
@@ -614,15 +553,30 @@ namespace ben10::pgs_mirror
         const char *mode = std::getenv("BEN10_GS_GPU");
         const bool mirror = mode && std::strcmp(mode, "mirror") == 0;
         const bool show = mode && std::strcmp(mode, "show") == 0;
-        if (!mirror && !show)
+        const bool record = mode && std::strcmp(mode, "record") == 0;
+        if (!mirror && !show && !record)
         {
             std::fprintf(stderr, "[gs-gpu] built with paraLLEl-GS; BEN10_GS_GPU=mirror runs it beside the CPU GS, "
                                  "BEN10_GS_GPU=show also shows its picture\n");
             return;
         }
+        std::string recordPath;
+        if (record)
+        {
+            // Record mode (findings/30): the GS's input to a file for
+            // tools/pgs_compare; the game's own GS memory every
+            // BEN10_GS_GPU_CHECK_EVERY VBlanks (default 600, 10 s).
+            if (const char *path = std::getenv("BEN10_GS_GPU_RECORD"); path && *path)
+                recordPath = path;
+            if (recordPath.empty())
+            {
+                std::fprintf(stderr, "[gs-gpu] BEN10_GS_GPU=record needs BEN10_GS_GPU_RECORD=<file>\n");
+                return;
+            }
+        }
         // Checks wait for the GPU and copy both GS memories: on by default
         // only when comparing.
-        uint32_t checkEvery = mirror ? 300u : 0u;
+        uint32_t checkEvery = mirror ? 300u : record ? 600u : 0u;
         if (const char *every = std::getenv("BEN10_GS_GPU_CHECK_EVERY"); every && *every)
             checkEvery = static_cast<uint32_t>(std::strtoul(every, nullptr, 10));
         std::string dumpDir;
@@ -642,7 +596,7 @@ namespace ben10::pgs_mirror
         bool asyncReadback = false;
         if (const char *readback = std::getenv("BEN10_GS_GPU_READBACK"); readback && std::strcmp(readback, "async") == 0)
             asyncReadback = true;
-        g_mirror = new Mirror(runtime, show, asyncReadback, checkEvery, dumpDir);
+        g_mirror = new Mirror(runtime, show, asyncReadback, checkEvery, dumpDir, recordPath);
         // Waits for the Vulkan device (well under a second) so that the
         // window is only switched to a GPU that works.
         if (!g_mirror->waitReady())
@@ -662,7 +616,9 @@ namespace ben10::pgs_mirror
             gs.processGIFPacket(data, sizeBytes);
         });
         std::fprintf(stderr, "[gs-gpu] paraLLEl-GS %s; a check every %u VBlanks (BEN10_GS_GPU_CHECK_EVERY, 0 = none)%s%s\n",
-                     show ? "draws the window (the CPU GS still runs for the game's readbacks)" : "mirror on",
+                     record ? "not run: recording the GS's input for tools/pgs_compare"
+                     : show ? "draws the window (the CPU GS still runs for the game's readbacks)"
+                            : "mirror on",
                      checkEvery, dumpDir.empty() ? "" : ", pictures in ", dumpDir.c_str());
     }
 }

@@ -190,7 +190,10 @@ and every 5 seconds the log compares the two (`[gs-gpu] check ...`);
 in the window instead (the CPU GS still runs for the game's readbacks;
 no comparisons unless `BEN10_GS_GPU_CHECK_EVERY` is set; findings/29).
 Without the variable, or when no Vulkan device works, the window shows
-the CPU GS's picture.
+the CPU GS's picture. `BEN10_GS_GPU=record` with
+`BEN10_GS_GPU_RECORD=<file>` writes the GS's input to a file instead, to
+compare the two GS offline with `ben10_pgs_compare` (tools/pgs_compare,
+findings/30); the file is game data and stays out of the repository.
 
 ## 7. Tests
 

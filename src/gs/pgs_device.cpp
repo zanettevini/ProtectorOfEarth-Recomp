@@ -168,6 +168,12 @@ namespace ben10::pgs
                 info.dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
                 info.force_progressive = true;
                 info.anti_blur = true;
+                // Submit the queued work first, as paraLLEl-GS's own dump
+                // player does (dump/gs_dump_parser.cpp: flush, then vsync):
+                // its vsync assumes everything before it was flushed.
+                // Without it, work was submitted only under pressure
+                // (findings/30 s.7).
+                m_gs.flush();
                 // The handle keeps the image alive while its copy is recorded.
                 return m_gs.vsync(info).image;
             }

@@ -371,14 +371,15 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
     if(BEN10_PARALLEL_GS)
         # The paraLLEl-GS side is a static library of its own, linking
         # paraLLEl-GS privately, so that Granite's include folders and
-        # definitions reach only its two files and not the 21,000 generated
+        # definitions reach only its own files and not the 21,000 generated
         # ones (whose flags, and so whose objects, stay the same with the
         # option on or off). The mirror file only registers a game override,
         # which nothing calls: the linker is told to keep it through one
         # symbol it defines (ben10_pgs_mirror_anchor).
         add_library(ben10_pgs STATIC
             "${CMAKE_SOURCE_DIR}/src/gs/pgs_device.cpp"
-            "${CMAKE_SOURCE_DIR}/src/gs/pgs_mirror.cpp")
+            "${CMAKE_SOURCE_DIR}/src/gs/pgs_mirror.cpp"
+            "${CMAKE_SOURCE_DIR}/src/gs/pgs_view.cpp")
         target_include_directories(ben10_pgs PRIVATE "${CMAKE_SOURCE_DIR}/src")
         target_link_libraries(ben10_pgs PRIVATE parallel-gs ps2_runtime)
         target_link_libraries(ben10_poe PRIVATE ben10_pgs)
@@ -387,6 +388,12 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         else()
             target_link_options(ben10_poe PRIVATE "-Wl,--undefined=ben10_pgs_mirror_anchor")
         endif()
+        # Offline replay of a BEN10_GS_GPU=record recording into the CPU GS
+        # and paraLLEl-GS, with comparisons (tools/pgs_compare, findings/30).
+        # Not part of "build all": --target ben10_pgs_compare.
+        add_executable(ben10_pgs_compare EXCLUDE_FROM_ALL tools/pgs_compare/pgs_compare.cpp)
+        target_include_directories(ben10_pgs_compare PRIVATE "${CMAKE_SOURCE_DIR}/src")
+        target_link_libraries(ben10_pgs_compare PRIVATE ben10_pgs ps2_runtime)
     endif()
 
     # Like ps2EntryRunner: merges ~32 generated files per compilation unit and
