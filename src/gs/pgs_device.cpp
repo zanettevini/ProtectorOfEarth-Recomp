@@ -44,7 +44,7 @@ namespace ben10::pgs
         class ParallelGsDevice final : public Device
         {
         public:
-            bool init(std::string &error)
+            bool init(std::string &error, const Options &requested)
             {
                 // The thread that creates the device is Granite's thread 0;
                 // every later call comes from it (pgs_mirror.cpp's thread).
@@ -68,12 +68,35 @@ namespace ben10::pgs
                 m_device->set_context(*m_context);
                 m_device->init_frame_contexts(4);
 
+                // Super-sampling: a power of two from 1 to 16; paraLLEl-GS
+                // clamps it to what the GPU supports
+                // (GSRenderer::get_max_supported_super_sampling).
+                uint32_t samples = 1;
+                while (samples < 16u && samples * 2u <= requested.superSampling)
+                    samples *= 2u;
                 ParallelGS::GSOptions options = {};
+                options.super_sampling = static_cast<ParallelGS::SuperSampling>(samples);
+                options.super_sampled_textures = requested.superSampledTextures && samples > 1u;
                 if (!m_gs.init(m_device.get(), options))
                 {
-                    error = "paraLLEl-GS refused the device (its minimum requirements are listed in its README)";
-                    return false;
+                    if (samples == 1u)
+                    {
+                        error = "paraLLEl-GS refused the device (its minimum requirements are listed in its README)";
+                        return false;
+                    }
+                    // Try once more without super-sampling.
+                    samples = 1u;
+                    options = {};
+                    if (!m_gs.init(m_device.get(), options))
+                    {
+                        error = "paraLLEl-GS refused the device (its minimum requirements are listed in its README)";
+                        return false;
+                    }
                 }
+                m_options.superSampling = samples;
+                m_options.superSampledTextures = options.super_sampled_textures;
+                // Twice the resolution needs at least 4 samples per pixel.
+                m_options.highResolution = requested.highResolution && samples >= 4u;
                 const auto &props = m_device->get_gpu_properties();
                 m_description = std::string(props.deviceName) + ", Vulkan " +
                                 std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." +
@@ -92,6 +115,7 @@ namespace ben10::pgs
             }
 
             std::string description() const override { return m_description; }
+            Options options() const override { return m_options; }
 
             void gif(const uint8_t *data, size_t sizeBytes) override
             {
@@ -166,8 +190,9 @@ namespace ben10::pgs
                 info.dst_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                 info.dst_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
                 info.dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
-                info.force_progressive = true;
+                info.force_progressive = true; // also needed by high_resolution_scanout
                 info.anti_blur = true;
+                info.high_resolution_scanout = m_options.highResolution;
                 // Submit the queued work first, as paraLLEl-GS's own dump
                 // player does (dump/gs_dump_parser.cpp: flush, then vsync):
                 // its vsync assumes everything before it was flushed.
@@ -221,15 +246,16 @@ namespace ben10::pgs
             std::unique_ptr<Vulkan::Device> m_device;
             ParallelGS::GSInterface m_gs;
             std::string m_description;
+            Options m_options;
             Readback m_pending;            // scanoutAsync's copy in flight
             uint64_t m_lastWaitMicros = 0;
         };
     }
 
-    std::unique_ptr<Device> Device::create(std::string &error)
+    std::unique_ptr<Device> Device::create(std::string &error, const Options &options)
     {
         auto device = std::make_unique<ParallelGsDevice>();
-        if (!device->init(error))
+        if (!device->init(error, options))
             return nullptr;
         return device;
     }

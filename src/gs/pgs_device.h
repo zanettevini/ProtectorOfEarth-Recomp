@@ -37,6 +37,23 @@ namespace ben10::pgs
     // EXTWRITE, BGCOLOR), one 64-bit value each.
     constexpr size_t kPrivilegedCount = 15;
 
+    // Picture quality (findings/32). The defaults are the PS2's own output.
+    struct Options
+    {
+        // Samples per pixel for every primitive (1, 2, 4, 8 or 16): super-
+        // sampling anti-aliasing, paraLLEl-GS's SSAA. Clamped to what the
+        // GPU supports.
+        uint32_t superSampling = 1;
+        // Scan out twice the resolution in each direction from the samples
+        // (paraLLEl-GS's high_resolution_scanout; needs superSampling >= 4,
+        // 8 and 16 add anti-aliasing on top). Works when the game draws its
+        // 3D into the frame buffer it displays.
+        bool highResolution = false;
+        // Textures the game rendered itself (render targets) keep their
+        // samples too (paraLLEl-GS's super_sampled_textures).
+        bool superSampledTextures = false;
+    };
+
     class Device
     {
     public:
@@ -45,7 +62,10 @@ namespace ben10::pgs
         // Creates the Vulkan device and paraLLEl-GS on the calling thread.
         // Returns null and fills `error` when no usable Vulkan device exists
         // or paraLLEl-GS refuses it (its minimum requirements, README).
-        static std::unique_ptr<Device> create(std::string &error);
+        static std::unique_ptr<Device> create(std::string &error, const Options &options = {});
+
+        // The options in effect after clamping to the GPU (for the log).
+        virtual Options options() const = 0;
 
         // The GPU's name and Vulkan driver, for the log.
         virtual std::string description() const = 0;

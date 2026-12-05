@@ -194,6 +194,19 @@ builds the CPU GS alone.
 | `show` | both; the window shows paraLLEl-GS's picture (findings/29) |
 | `record` | the CPU GS; with `BEN10_GS_GPU_RECORD=<file>` the GS's input goes to a file for `ben10_pgs_compare` (tools/pgs_compare, findings/30); the file is game data and stays out of the repository |
 
+Higher resolution and anti-aliasing (findings/32), with paraLLEl-GS
+drawing (`gpu` or `show`); off by default, the game keeps the PS2's
+640x448 picture:
+
+| Variable | Effect |
+|---|---|
+| `BEN10_GS_SSAA=8` | 8 samples per pixel: twice the resolution (1280x896) with anti-aliasing. `4` gives the resolution without anti-aliasing, `16` the smoothest edges (the most GPU work), `2` anti-aliasing at 640x448 |
+| `BEN10_GS_HIRES=0` | keeps 640x448 with 4 or more samples (anti-aliasing only) |
+| `BEN10_GS_SSAA_TEXTURES=0` | render textures keep one sample (the 3D is then pixel-doubled; for comparisons) |
+| `BEN10_WINDOW=1920x1080` | the window's size |
+| `BEN10_FULLSCREEN=1` | starts in borderless fullscreen; **F11** switches at any time |
+| `BEN10_PRESENT_FILTER=nearest` | sharp pixels when the picture is scaled to the window (default: bilinear with super-sampling, nearest without) |
+
 `BEN10_GS_GPU_READBACK=async` takes each picture one VBlank later without
 waiting for the GPU (findings/29). The CPU GS uses paraLLEl-GS's texture
 rules (mip levels, sixteenths of a texel) by default;

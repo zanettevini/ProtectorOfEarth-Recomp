@@ -1,0 +1,172 @@
+PS2Recomp patch 0096: host window presentation for higher-resolution pictures
+
+What it is for: Protector of Earth Recomp's higher resolution and anti-
+aliasing (findings/32). With paraLLEl-GS's high-resolution scanout the port's
+host frame source (patch 0090) supplies pictures larger than the PS2's
+(1280x896 instead of 640x448). The window clipped every picture to its
+640x512 texture, scaled it with nearest-pixel sampling and had no
+fullscreen mode.
+
+The change:
+- UploadFrame: when a host frame source supplies a picture larger than the
+  window texture, the texture (and its upload buffer) grows to that size
+  instead of clipping. The CPU GS path is unchanged (the texture never
+  grows without a host source; its blank picture now uses the texture's
+  size).
+- PS2Runtime::setPresentationFilter(linear): bilinear or nearest-pixel
+  (default, as before) scaling of the picture to the window.
+- PS2Runtime::setHostWindowSize(width, height) and
+  setHostFullscreen(on): requests the window thread applies at its next
+  frame (the window is centred on its monitor after a resize).
+- F11 toggles borderless fullscreen (raylib's ToggleBorderlessWindowed). No
+  keyboard mapping of the runtime uses F11.
+Without these calls the window behaves as before, except for F11.
+
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -328,6 +328,25 @@ public:
+     [[nodiscard]] HostFrameSource hostFrameSource() const { return m_hostFrameSource; }
+     [[nodiscard]] void *hostFrameSourceUserData() const { return m_hostFrameSourceUserData; }
+ 
++    // Host window presentation. Any thread may call these; the window
++    // thread applies them at its next frame.
++    // Bilinear (true) or nearest-pixel (false, the default) scaling of the
++    // picture to the window.
++    void setPresentationFilter(bool linear) { m_presentLinear.store(linear, std::memory_order_relaxed); }
++    // Resizes the window (client area, in screen pixels); ignored while
++    // the window is borderless fullscreen.
++    void setHostWindowSize(int width, int height)
++    {
++        m_requestedWindowSize.store((static_cast<uint64_t>(static_cast<uint32_t>(width)) << 32) |
++                                        static_cast<uint32_t>(height),
++                                    std::memory_order_relaxed);
++    }
++    // Borderless fullscreen on the window's monitor (F11 toggles it too).
++    void setHostFullscreen(bool fullscreen)
++    {
++        m_requestedFullscreen.store(fullscreen ? 1 : 0, std::memory_order_relaxed);
++    }
++
+     using RecompiledFunction = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
+ 
+     enum class GuestBranchKind
+@@ -558,6 +577,11 @@ private:
+     // Set before run() starts; read only by the window thread.
+     HostFrameSource m_hostFrameSource = nullptr;
+     void *m_hostFrameSourceUserData = nullptr;
++    // Window requests (setPresentationFilter, setHostWindowSize,
++    // setHostFullscreen): 0 / -1 mean "none pending".
++    std::atomic<bool> m_presentLinear{false};
++    std::atomic<uint64_t> m_requestedWindowSize{0};
++    std::atomic<int> m_requestedFullscreen{-1};
+ 
+ public:
+     std::atomic<uint32_t> m_debugPc{0};
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -373,6 +373,21 @@ namespace
+     }
+ }
+ 
++// The window texture starts at FB_WIDTH x FB_HEIGHT and grows when a host
++// frame source supplies a larger picture (a GPU GS at a higher resolution).
++static void GrowFrameTexture(Texture2D &tex, uint32_t width, uint32_t height, std::vector<uint8_t> &uploadBuffer)
++{
++    if (width <= static_cast<uint32_t>(tex.width) && height <= static_cast<uint32_t>(tex.height))
++        return;
++    const int newWidth = std::max<int>(tex.width, static_cast<int>(width));
++    const int newHeight = std::max<int>(tex.height, static_cast<int>(height));
++    UnloadTexture(tex); // a new texture: the caller sets its filter again
++    Image blank = GenImageColor(newWidth, newHeight, BLANK);
++    tex = LoadTextureFromImage(blank);
++    UnloadImage(blank);
++    uploadBuffer.assign(static_cast<size_t>(newWidth) * static_cast<size_t>(newHeight) * 4u, 0u);
++}
++
+ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
+ {
+     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
+@@ -433,7 +448,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+                                                        &sourceFbp,
+                                                        &usedPreferredDisplaySource))
+         {
+-            Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
++            Image blank = GenImageColor(tex.width, tex.height, MAGENTA);
+             UpdateTexture(tex, blank.data);
+             UnloadImage(blank);
+             outWidth = FB_WIDTH;
+@@ -470,13 +485,17 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+     s_lastWidth = width;
+     s_lastHeight = height;
+ 
++    if (rt->hostFrameSource())
++        GrowFrameTexture(tex, width, height, s_uploadBuffer);
++    const uint32_t texWidth = static_cast<uint32_t>(tex.width);
++    const uint32_t texHeight = static_cast<uint32_t>(tex.height);
+     std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
+     if (!s_scratch.empty() && width != 0u && height != 0u)
+     {
+-        const uint32_t copyWidth = std::min<uint32_t>(width, FB_WIDTH);
+-        const uint32_t copyHeight = std::min<uint32_t>(height, FB_HEIGHT);
++        const uint32_t copyWidth = std::min<uint32_t>(width, texWidth);
++        const uint32_t copyHeight = std::min<uint32_t>(height, texHeight);
+         const size_t srcRowBytes = static_cast<size_t>(width) * 4u;
+-        const size_t dstRowBytes = static_cast<size_t>(FB_WIDTH) * 4u;
++        const size_t dstRowBytes = static_cast<size_t>(texWidth) * 4u;
+         const size_t copyRowBytes = static_cast<size_t>(copyWidth) * 4u;
+         for (uint32_t y = 0; y < copyHeight; ++y)
+         {
+@@ -2476,6 +2495,7 @@ void PS2Runtime::run()
+         gameThreadFinished.store(true, std::memory_order_release); });
+ 
+     uint64_t tick = 0;
++    int appliedFilter = 0; // TEXTURE_FILTER_POINT, raylib's default
+     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
+     {
+         PS2_IF_AGRESSIVE_LOGS({
+@@ -2510,9 +2530,43 @@ void PS2Runtime::run()
+ 
+             }
+         });
++#if !defined(PLATFORM_VITA)
++        // Window requests from the port (setHostWindowSize,
++        // setHostFullscreen) and F11, which toggles borderless fullscreen.
++        {
++            const int fullscreen = m_requestedFullscreen.exchange(-1, std::memory_order_relaxed);
++            const bool borderless = IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE);
++            if ((fullscreen >= 0 && (fullscreen != 0) != borderless) || IsKeyPressed(KEY_F11))
++                ToggleBorderlessWindowed();
++            const uint64_t size = m_requestedWindowSize.exchange(0, std::memory_order_relaxed);
++            if (size != 0u && !IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE))
++            {
++                const int width = static_cast<int>(size >> 32);
++                const int height = static_cast<int>(size & 0xFFFFFFFFu);
++                if (width > 0 && height > 0)
++                {
++                    const int monitor = GetCurrentMonitor();
++                    SetWindowSize(width, height);
++                    SetWindowPosition(std::max(0, (GetMonitorWidth(monitor) - width) / 2),
++                                      std::max(0, (GetMonitorHeight(monitor) - height) / 2));
++                }
++            }
++        }
++#endif
+         uint32_t presentWidth = FB_WIDTH;
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
++        const unsigned int textureBefore = frameTex.id;
+         UploadFrame(frameTex, this, presentWidth, presentHeight);
++        {
++            // Nearest-pixel (raylib's default) or bilinear scaling
++            // (setPresentationFilter); a grown texture needs it again.
++            const int filter = m_presentLinear.load(std::memory_order_relaxed) ? 1 : 0;
++            if (filter != appliedFilter || frameTex.id != textureBefore)
++            {
++                SetTextureFilter(frameTex, filter ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
++                appliedFilter = filter;
++            }
++        }
+ 
+         BeginDrawing();
+         ClearBackground(BLACK);

@@ -35,6 +35,12 @@
 //   CPU GS's band threads; whichever of the two overrides runs first does
 //   the set-up, once.
 //
+//   In gpu and show modes the picture can be super-sampled and scanned out
+//   at twice the PS2's resolution (findings/32): BEN10_GS_SSAA (1-16, off
+//   by default), BEN10_GS_HIRES, BEN10_GS_SSAA_TEXTURES (see setUpOnce).
+//   GS memory keeps one sample per pixel, so the CPU side reads the same
+//   layout. Mirror and record keep the PS2's output so pictures compare.
+//
 //   With BEN10_GS_GPU=record and BEN10_GS_GPU_RECORD=<file> (findings/30),
 //   paraLLEl-GS is not run: the same packets and VBlanks go to a file
 //   (format in pgs_view.h), with the CPU GS's memory every
@@ -145,9 +151,9 @@ namespace ben10::pgs_mirror
     {
     public:
         Mirror(PS2Runtime &runtime, bool show, bool asyncReadback, uint32_t checkEvery, std::string dumpDir,
-               std::string recordPath)
+               std::string recordPath, const pgs::Options &quality)
             : m_runtime(runtime), m_show(show), m_asyncReadback(asyncReadback), m_checkEvery(checkEvery),
-              m_dumpDir(std::move(dumpDir)), m_recordPath(std::move(recordPath))
+              m_dumpDir(std::move(dumpDir)), m_recordPath(std::move(recordPath)), m_quality(quality)
         {
             m_readyFuture = m_ready.get_future();
             m_thread = std::thread([this] { run(); });
@@ -157,6 +163,9 @@ namespace ben10::pgs_mirror
         // Waits until the GPU thread has created (or failed to create) its
         // Vulkan device; true when paraLLEl-GS is running.
         bool waitReady() { return m_readyFuture.get(); }
+
+        // The picture quality in effect (after waitReady()).
+        pgs::Options quality() const { return m_quality; }
 
         // Show mode, on the window thread (PS2Runtime::HostFrameSource):
         // the newest scanout as R,G,B,A bytes, or false when there is none
@@ -372,7 +381,7 @@ namespace ben10::pgs_mirror
                 return;
             }
             std::string error;
-            auto device = pgs::Device::create(error);
+            auto device = pgs::Device::create(error, m_quality);
             if (!device)
             {
                 std::fprintf(stderr, "[gs-gpu] paraLLEl-GS off: %s\n", error.c_str());
@@ -387,6 +396,7 @@ namespace ben10::pgs_mirror
                 return;
             }
             std::fprintf(stderr, "[gs-gpu] paraLLEl-GS running on %s\n", device->description().c_str());
+            m_quality = device->options(); // what the GPU accepted; read after waitReady()
             m_ready.set_value(true);
 
             std::vector<uint8_t> gpuVram;
@@ -565,6 +575,7 @@ namespace ben10::pgs_mirror
         const uint32_t m_checkEvery;
         const std::string m_dumpDir;
         const std::string m_recordPath; // record mode: the file
+        pgs::Options m_quality;         // set before m_ready, read after it (findings/32)
         std::thread m_thread;
         std::mutex m_feedLock;
         std::mutex m_queueLock;
@@ -755,7 +766,34 @@ namespace ben10::pgs_mirror
         bool asyncReadback = false;
         if (const char *readback = std::getenv("BEN10_GS_GPU_READBACK"); readback && std::strcmp(readback, "async") == 0)
             asyncReadback = true;
-        g_mirror = new Mirror(runtime, show, asyncReadback, checkEvery, dumpDir, recordPath);
+        // Picture quality (findings/32), for the window only: mirror and
+        // record keep the PS2's own output so that pictures compare.
+        // The default is the PS2's own picture (AGENTS.md s.6: enhancements
+        // behind an option). BEN10_GS_SSAA=N (2-16) super-samples; with 4
+        // or more the resolution doubles (1280x896 from 640x448) unless
+        // BEN10_GS_HIRES=0, and 8 or 16 leave 2 or 4 samples per output
+        // pixel for anti-aliasing. Render textures keep their samples unless
+        // BEN10_GS_SSAA_TEXTURES=0: the game draws its 3D into a render
+        // target and copies it to the displayed buffer, and without them
+        // the copy is pixel-doubled (findings/32 s.3).
+        pgs::Options quality;
+        if (show)
+        {
+            if (const char *ssaa = std::getenv("BEN10_GS_SSAA"); ssaa && *ssaa)
+                quality.superSampling = static_cast<uint32_t>(std::strtoul(ssaa, nullptr, 10));
+            quality.highResolution = quality.superSampling >= 4u;
+            quality.superSampledTextures = quality.superSampling > 1u;
+            if (const char *hires = std::getenv("BEN10_GS_HIRES"); hires && *hires)
+                quality.highResolution = std::strcmp(hires, "0") != 0;
+            if (const char *tex = std::getenv("BEN10_GS_SSAA_TEXTURES"); tex && *tex)
+                quality.superSampledTextures = std::strcmp(tex, "0") != 0;
+            if (quality.highResolution && quality.superSampling < 4u)
+            {
+                std::fprintf(stderr, "[gs-gpu] BEN10_GS_HIRES needs BEN10_GS_SSAA=4 or more: using 4\n");
+                quality.superSampling = 4u;
+            }
+        }
+        g_mirror = new Mirror(runtime, show, asyncReadback, checkEvery, dumpDir, recordPath, quality);
         // Waits for the Vulkan device (well under a second) so that the
         // window is only switched to a GPU that works.
         if (!g_mirror->waitReady())
@@ -767,7 +805,24 @@ namespace ben10::pgs_mirror
         }
         runtime.replaceFunction(kVBlankHandler, &vblank);
         if (show)
+        {
             runtime.setHostFrameSource(&takeFrame, g_mirror);
+            const pgs::Options q = g_mirror->quality();
+            std::fprintf(stderr,
+                         "[gs-gpu] picture: %ux super-sampling (BEN10_GS_SSAA), %s resolution (BEN10_GS_HIRES)%s\n",
+                         q.superSampling, q.highResolution ? "twice the PS2's" : "the PS2's",
+                         q.superSampledTextures ? ", super-sampled render textures" : "");
+            // A picture larger than the PS2's, or smoothed by super-sampling,
+            // is scaled to the window bilinearly (BEN10_PRESENT_FILTER
+            // overrides it, gs_async_install.cpp).
+            if (q.highResolution || q.superSampling > 1u)
+                runtime.setPresentationFilter(true);
+            // The window starts at the PS2's 640x448; with twice the
+            // resolution it opens at the picture's size (BEN10_WINDOW and
+            // BEN10_FULLSCREEN override it, gs_async_install.cpp).
+            if (q.highResolution)
+                runtime.setHostWindowSize(1280, 896);
+        }
         if (gpuOnly)
         {
             // The CPU GS stops drawing (gs_async_install.cpp leaves its band

@@ -57,9 +57,50 @@ namespace ben10::gs_async
             const char *text = std::getenv(name);
             return (text && *text) ? std::atof(text) : fallback;
         }
+
+        // The window (patch 0096, findings/32): BEN10_WINDOW=<width>x<height>
+        // sizes it, BEN10_FULLSCREEN=1 starts in borderless fullscreen (F11
+        // toggles it), BEN10_PRESENT_FILTER=linear|nearest overrides how the
+        // picture is scaled to the window (pgs_mirror picks linear for
+        // super-sampled pictures).
+        void configureWindow(PS2Runtime &runtime)
+        {
+            if (const char *size = std::getenv("BEN10_WINDOW"); size && *size)
+            {
+                int width = 0, height = 0;
+                if (std::sscanf(size, "%dx%d", &width, &height) == 2 && width >= 320 && height >= 224)
+                {
+                    runtime.setHostWindowSize(width, height);
+                    std::fprintf(stderr, "[window] %dx%d (BEN10_WINDOW)\n", width, height);
+                }
+                else
+                {
+                    std::fprintf(stderr, "[window] BEN10_WINDOW=%s not understood: use <width>x<height>, e.g. 1920x1080\n", size);
+                }
+            }
+            if (const char *full = std::getenv("BEN10_FULLSCREEN"); full && *full && *full != '0')
+            {
+                runtime.setHostFullscreen(true);
+                std::fprintf(stderr, "[window] borderless fullscreen (BEN10_FULLSCREEN; F11 toggles)\n");
+            }
+            if (const char *filter = std::getenv("BEN10_PRESENT_FILTER"); filter && *filter)
+            {
+                const bool linear = std::strcmp(filter, "linear") == 0;
+                runtime.setPresentationFilter(linear);
+                std::fprintf(stderr, "[window] %s scaling (BEN10_PRESENT_FILTER)\n", linear ? "bilinear" : "nearest-pixel");
+            }
+        }
     }
 
+    static void installRasteriser(PS2Runtime &runtime);
+
     void apply(PS2Runtime &runtime)
+    {
+        installRasteriser(runtime);
+        configureWindow(runtime);
+    }
+
+    static void installRasteriser(PS2Runtime &runtime)
     {
         // When paraLLEl-GS draws alone (BEN10_GS_GPU=gpu, the default, and a
         // Vulkan device that works), pgs_mirror.cpp sets a backend that draws

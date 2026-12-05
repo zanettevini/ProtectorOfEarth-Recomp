@@ -143,6 +143,13 @@ game) and the [README](../README.md#-going-native) board.
   Windows (AMD RDNA2) 30 fps through the first level, a movie, a save and
   a load, picture right. Without a working Vulkan device, or with
   `BEN10_GS_GPU=cpu`, the CPU GS draws.
+- Higher resolution and anti-aliasing (findings/32), off by default:
+  `BEN10_GS_SSAA=8` draws 1280x896 (twice the PS2's) with anti-aliasing
+  through paraLLEl-GS's super-sampling, high-resolution scanout and
+  super-sampled render textures; the window grows with the picture,
+  scales it bilinearly, and has borderless fullscreen (F11,
+  `BEN10_FULLSCREEN`; patch 0096). Works on Linux (lavapipe); Windows
+  untested.
 - The runtime's `SetGsCrt` writes SMODE1 for NTSC and PAL as the BIOS
   does (patch 0091, findings/27 s.9); the CPU GS wraps colours when
   COLCLAMP is 0 (patch 0093, findings/27 s.10); with the native ALASD,

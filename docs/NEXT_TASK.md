@@ -97,8 +97,14 @@
    `run-clang.bat` (no GS variable): the log must say "paraLLEl-GS draws
    alone". **Next, in order:** ~~measure the CPU time saved~~ (findings/31 s.4c:
    0.6 cores against 4.3); a lighter GS
-   frontend when the GPU draws alone; options (higher resolution through
-   paraLLEl-GS's super-sampling, off by default); B18 (the third level);
+   frontend when the GPU draws alone; ~~options (higher resolution through
+   paraLLEl-GS's super-sampling, off by default)~~ built on Linux
+   ([findings/32](findings/32-higher-resolution.md), patch 0096):
+   **now (Windows, full rebuild: the patch set changed)** run with
+   `BEN10_GS_SSAA=8` (and 16) and `BEN10_FULLSCREEN=1`; check the frame
+   rate, the `[gs-gpu] picture:` line, and the menus, movies, HUD and the
+   first level for anything wrong at 1280x896; then 60 fps (how the game
+   paces its 30 fps); B18 (the third level);
    the IOP modules still interpreted (pad, multitap, SIO2, memory card). **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
    events; the CPU GS off).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,

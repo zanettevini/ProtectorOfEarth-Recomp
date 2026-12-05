@@ -38,6 +38,14 @@
 //     --tex-rules L  CPU GS texture rules, as BEN10_GS_TEX_RULES (none,
 //                    sixteenths, mipmaps, all; src/gs/gs_texture_rules.cpp);
 //                    default all, the game's default since findings/30 s.9
+//     --ssaa N       paraLLEl-GS super-samples N times per pixel (1, 2, 4,
+//                    8, 16; BEN10_GS_SSAA, findings/32). GS memory still
+//                    holds one sample per pixel, so comparisons still work
+//     --hires        with --ssaa 4 or more: twice the resolution in the
+//                    scanout (BEN10_GS_HIRES); with --dump, each comparison
+//                    also writes the scanout picture (_scanout.bmp)
+//     --ssaa-textures  with --ssaa: render textures keep their samples
+//                    (BEN10_GS_SSAA_TEXTURES)
 //     --window N     with --every E: paraLLEl-GS runs only for the N VBlanks
 //                    before each compared VBlank (multiples of E, from
 //                    --from on): started and seeded N VBlanks before, closed
@@ -92,6 +100,9 @@ namespace
         uint64_t restartEvery = 0;
         uint64_t window = 0;
         std::string texRules;
+        uint64_t ssaa = 1;
+        bool hires = false;
+        bool ssaaTextures = false;
     };
 
     bool parse(int argc, char **argv, Options &o)
@@ -119,6 +130,18 @@ namespace
                 continue;
             if (a == "--window" && next(o.window))
                 continue;
+            if (a == "--ssaa" && next(o.ssaa))
+                continue;
+            if (a == "--ssaa-textures")
+            {
+                o.ssaaTextures = true;
+                continue;
+            }
+            if (a == "--hires")
+            {
+                o.hires = true;
+                continue;
+            }
             if (a == "--tex-rules" && i + 1 < argc)
             {
                 o.texRules = argv[++i];
@@ -388,7 +411,8 @@ int main(int argc, char **argv)
     if (!parse(argc, argv, o))
     {
         std::fprintf(stderr, "usage: ben10_pgs_compare FILE [--every N] [--from V] [--to V] [--dump DIR] "
-                             "[--cpu-only] [--draws V]\n");
+                             "[--cpu-only] [--draws V] [--gpu-from V] [--restart N] [--window N] [--tex-rules L] "
+                             "[--ssaa N] [--ssaa-textures] [--hires]\n");
         return 2;
     }
     FILE *file = std::fopen(o.file.c_str(), "rb");
@@ -428,7 +452,11 @@ int main(int argc, char **argv)
     {
         gpu.reset();
         std::string error;
-        gpu = pgs::Device::create(error);
+        pgs::Options quality;
+        quality.superSampling = static_cast<uint32_t>(o.ssaa);
+        quality.highResolution = o.hires;
+        quality.superSampledTextures = o.ssaaTextures;
+        gpu = pgs::Device::create(error, quality);
         if (!gpu)
         {
             std::fprintf(stderr, "paraLLEl-GS: %s\n", error.c_str());
@@ -527,14 +555,18 @@ int main(int argc, char **argv)
         if (regs[1] == 0)
             regs[1] = 0x4504u; // before the game's SetGsCrt (pgs_mirror.cpp)
         pgs::Frame frame;
+        const bool everyHit = o.every != 0 && number % o.every == 0;
+        // The scanout picture is read back only when it will be written.
+        const bool wantScanout = !o.dumpDir.empty() && o.ssaa > 1 && number >= o.from && number <= o.to &&
+                                 (hasVram || everyHit);
+        bool scannedOut = false;
         if (gpu)
         {
             gpu->privileged(regs);
-            (void)gpu->scanout(field, false, frame);
+            scannedOut = gpu->scanout(field, wantScanout, frame);
         }
         if (number > o.to)
             break;
-        const bool everyHit = o.every != 0 && number % o.every == 0;
         if (number < o.from || (!hasVram && !everyHit))
             continue;
 
@@ -560,6 +592,11 @@ int main(int argc, char **argv)
                 pgs::writeBmp(stem + "_cpu.bmp", cpuView.width, cpuView.height, cpuView.rgba);
                 pgs::writeBmp(stem + "_gpu.bmp", gpuView.width, gpuView.height, gpuView.rgba);
                 pgs::writeBmp(stem + "_diff.bmp", cpuView.width, cpuView.height, pgs::differenceMap(cpuView, gpuView));
+                if (wantScanout && scannedOut && frame.width != 0)
+                {
+                    pgs::writeBmp(stem + "_scanout.bmp", frame.width, frame.height, frame.rgba);
+                    std::printf("  scanout: %ux%u\n", frame.width, frame.height);
+                }
             }
             if (o.window != 0)
                 gpu.reset(); // --window: closed until the next window
