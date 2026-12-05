@@ -458,6 +458,11 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         add_dependencies(ben10_native ben10_native_shaders)
         target_include_directories(ben10_native PRIVATE "${CMAKE_SOURCE_DIR}/src" "${BEN10_NATIVE_SHADER_OUT}")
         target_link_libraries(ben10_native PRIVATE granite-vulkan ps2_runtime)
+        if(WIN32)
+            # Granite's headers can bring in <windows.h>: without NOMINMAX
+            # its min/max macros would break std::min and std::max here.
+            target_compile_definitions(ben10_native PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
         # BEN10_GS_GPU=native is chosen in pgs_mirror.cpp's set-up.
         target_link_libraries(ben10_pgs PRIVATE ben10_native)
         target_compile_definitions(ben10_pgs PRIVATE BEN10_HAS_NATIVE_RENDERER=1)
