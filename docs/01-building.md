@@ -215,6 +215,8 @@ built and is off by default:
 |---|---|
 | `BEN10_GS_GPU=native` | the native renderer draws instead of paraLLEl-GS |
 | `BEN10_NATIVE_SCALE=3` | resolution as a multiple of the PS2's: `2.5` is 1600x1120, `3` is 1920x1344, `5` is 3200x2240 (default 1) |
+| `BEN10_NATIVE_SSAA=2` | anti-aliasing: drawn at 2 (or 3, 4) times the scale, averaged per pixel (4 times the GPU work at 2) |
+| `BEN10_NATIVE_MIP_BIAS=auto` | sharper textures at a higher scale (mip levels chosen as if at the PS2's pixel size) |
 | `BEN10_NATIVE_SHARP=1` | one CRT circuit instead of the game's two-line anti-flicker blend |
 | `BEN10_NATIVE_FULL_COLOUR=1` | the 16-bit display buffer keeps full colour (no dithering) |
 

@@ -50,9 +50,22 @@ namespace ben10::census
         void Submit(const GSPrimitiveBatch &batch) override
         {
             count(batch.state);
-            if (m_trace)
+            if (m_trace && covers(batch))
                 trace(batch.state, &batch);
             m_cpu->Submit(batch);
+            if (m_trace && m_pixelX >= 0 && batch.state.context.frame.fbp == 0x50u)
+            {
+                // --pixel: the pixel of frame buffer 0x50 after each draw that
+                // changes it.
+                m_cpu->Flush();
+                const uint32_t now = m_cpu->ReadVram(0, 0x50u * 32u, 10, uint32_t(m_pixelX), uint32_t(m_pixelY));
+                if (now != m_lastPixel)
+                {
+                    endRun();
+                    std::printf("    pixel %d,%d: %08X -> %08X\n", m_pixelX, m_pixelY, m_lastPixel, now);
+                    m_lastPixel = now;
+                }
+            }
         }
         void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override
         {
@@ -102,6 +115,13 @@ namespace ben10::census
         // Pass trace: while on, prints one line per run of primitives that
         // share a frame buffer, depth buffer, kind, blend, test and texture
         // (the passes of a frame), and one per transfer.
+        // Only primitives whose bounding box (screen pixels) holds (x, y).
+        void setTracePixel(int x, int y)
+        {
+            m_pixelX = x;
+            m_pixelY = y;
+        }
+
         void setTrace(bool on)
         {
             if (!on && m_trace)
@@ -178,6 +198,23 @@ namespace ben10::census
                 if (block >= r.first && block < r.end)
                     return &r;
             return nullptr;
+        }
+
+        bool covers(const GSPrimitiveBatch &batch) const
+        {
+            if (m_pixelX < 0)
+                return true;
+            const auto &c = batch.state.context;
+            const float ox = c.xyoffset.ofx / 16.0f, oy = c.xyoffset.ofy / 16.0f;
+            float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+            for (uint32_t i = 0; i < batch.vertexCount; ++i)
+            {
+                x0 = std::min(x0, batch.vertices[i].x - ox);
+                x1 = std::max(x1, batch.vertices[i].x - ox);
+                y0 = std::min(y0, batch.vertices[i].y - oy);
+                y1 = std::max(y1, batch.vertices[i].y - oy);
+            }
+            return m_pixelX >= x0 && m_pixelX <= x1 + 1 && m_pixelY >= y0 && m_pixelY <= y1 + 1;
         }
 
         void endRun()
@@ -288,6 +325,9 @@ namespace ben10::census
         std::map<std::string, std::map<std::string, uint64_t>> m_counts;
         std::vector<Region> m_drawn;
         bool m_trace = false;
+        int m_pixelX = -1;
+        int m_pixelY = -1;
+        uint32_t m_lastPixel = 0;
         std::string m_runKey;  // the state, plus the run's first vertex
         std::string m_runBase; // the state alone
         uint64_t m_runCount = 0;

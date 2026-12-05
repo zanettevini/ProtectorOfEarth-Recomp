@@ -48,6 +48,8 @@
 //                    textures, blending, tests, render targets read as
 //                    textures; gs_census.h, findings/33); with --cpu-only
 //                    it is a quick replay through the CPU GS
+//     --pixel X,Y    with --passes: only primitives whose bounding box
+//                    holds that pixel
 //     --passes V     with --census: list the passes (runs of primitives with
 //                    the same buffers and state) between VBlank V-1 and V
 //     --native       also replay into the native renderer (decision D19,
@@ -205,6 +207,8 @@ namespace
         bool ssaaTextures = false;
         bool census = false;
         uint64_t passesAt = 0;
+        int pixelX = -1;
+        int pixelY = -1;
         bool native = false;
         uint64_t nativeTrigger = 0x173;
         uint64_t nativePage = 0x50;
@@ -241,6 +245,12 @@ namespace
                 continue;
             if (a == "--ssaa" && next(o.ssaa))
                 continue;
+            if (a == "--pixel" && i + 1 < argc)
+            {
+                if (std::sscanf(argv[++i], "%d,%d", &o.pixelX, &o.pixelY) != 2)
+                    return false;
+                continue;
+            }
             if (a == "--passes" && next(o.passesAt))
             {
                 o.census = true;
@@ -642,6 +652,7 @@ int main(int argc, char **argv)
     {
         auto backend = std::make_unique<census::CensusBackend>();
         censusBackend = backend.get();
+        censusBackend->setTracePixel(o.pixelX, o.pixelY);
         cpu.setRasterBackend(std::move(backend));
     }
 

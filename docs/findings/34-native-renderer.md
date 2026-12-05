@@ -36,9 +36,11 @@ does.
 ### 2.2 Buffers (surfaces)
 
 One Vulkan image per GS buffer, found by address. A buffer whose address
-lies a whole number of page rows inside another of the same width is that
-one from a lower line (a row offset), unless it would not fit; a buffer
-starting exactly at the address is preferred. Colour surfaces are
+lies a whole number of page rows inside another of the same width, within
+the lines drawn into it so far, is that one from a lower line (a row
+offset), unless it would not fit; a buffer starting exactly at the
+address is preferred. A new surface takes over the surfaces of the same
+width that start inside it. Colour surfaces are
 R16G16B16A16_SFLOAT holding RGB / 255 and alpha / 128: alpha 128 is 1.0,
 so the GS blend factor As is the plain SRC_ALPHA factor and stored alpha
 keeps the GS value. Depth surfaces are D32_SFLOAT.
@@ -82,6 +84,12 @@ unchanged after an upload.
 - Texture functions MODULATE/DECAL/HIGHLIGHT/HIGHLIGHT2 in the GS's 128 =
   1.0 scale; REPEAT, CLAMP, REGION_CLAMP, REGION_REPEAT; bilinear when
   TEX1 MMAG is set.
+- Mipmaps as the GS picks them: LOD = K + 2^L · log2(1/Q) (or K with
+  LCM), in 1/16 steps rounded up, the filter by its sign (MMAG/MMIN), the
+  nearest level; levels from MIPTBP1/2, decoded into the texture's mip
+  levels. `BEN10_NATIVE_MIP_BIAS` adds levels (an option).
+- Anti-aliasing (an option, `BEN10_NATIVE_SSAA=N`): everything drawn at N
+  times the scale, N×N samples averaged per presented pixel.
 - 16-bit buffers keep 5 bits per channel, with DIMX dithering when DTHE
   is set, as on the PS2 (the game's display buffer). Option: full colour.
 
@@ -101,9 +109,9 @@ recording of findings/30:
 | What is compared | Where | Result |
 |---|---|---|
 | frame buffer 0x50 (the 3D) just before the game copies it | menus, logos (VBlanks 601-3003) | identical |
-| | first level (VBlanks 3301-4201) | mean difference about 1 per channel; 1.6-1.8% of pixels off by more than 8 (edges of the van's outline); alpha identical |
+| | first level (VBlanks 3301-4201) | mean difference 0.1-0.5 per channel; 0.009-0.08% of pixels off by more than 8, worst 30; alpha identical |
 | the presented picture (`--native-sharp`) against the CPU GS's display buffer | menus, logos | 0.04-32% of pixels off by one 5-bit step (dithering of colours that differ by one before quantisation), none by more |
-| | first level | 1-3% of pixels off by more than 8 |
+| | first level | 0.01-0.2% of pixels off by more than one step, worst 24 |
 
 At `--native-scale 3` the picture is 1920x1344 with geometry drawn at
 that resolution. The game itself (`BEN10_GS_GPU=native` under Xvfb)
@@ -122,14 +130,23 @@ skipped, no transfer other than uploads, no GS memory read by the game.
   at their own resolution.
 - Textures were decoded again after every CLUT load and every upload
   (s.2.3).
+- With the base level only, 1.6-1.8% of the 3D's pixels were off by more
+  than 8; with the GS's mipmap rule, 0.3%.
+- The last large differences (black patches of ground beside the park
+  sign, up to 255) were the ground texture at page 0x185 read from the
+  128x128 render target at page 0x169: 0x185 is 14 page rows into that
+  surface's 512-line capacity, below the 128 lines ever drawn. Found by
+  tracing one pixel through the frame on both sides (`--passes V --pixel
+  X,Y` lists the CPU GS's draws over a pixel and its value after each);
+  a texture's CLUT and GS memory were the same on both sides. Containing
+  surfaces now match only within their drawn lines: 0.08% off by more
+  than 8, worst 30.
 
 ## 5. Open
 
 - Windows (AMD): speed, the picture, the rest of the game.
-- Edge pixels of the van's outline differ more than elsewhere (worst 187
-  at 1x): the GS's rasterisation of thin geometry vs. Vulkan's.
-- Mipmaps (MXL 2 on 16% of textured primitives) use the base level only;
-  fog and points/lines are not drawn (not in the census).
+- Fog and points/lines are not drawn (not in the census).
 - The copy back to the window (a shared image instead, D19).
-- Improvements still to add as options: trilinear/anisotropic filtering,
-  widescreen.
+- Improvements: super-sampling anti-aliasing (`BEN10_NATIVE_SSAA`) and a
+  mip bias (`BEN10_NATIVE_MIP_BIAS`) are in; widescreen and anisotropic
+  filtering are not.

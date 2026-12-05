@@ -544,7 +544,10 @@ namespace ben10::native
             // and the PS2 line where the buffer starts in it.
             // `lines`: how many lines from `page` the caller needs; a
             // surface that cannot hold them from there does not match. A
-            // surface starting exactly at `page` is preferred.
+            // surface starting exactly at `page` is preferred; one that only
+            // contains it matches when `page` falls in the part drawn so far
+            // (a texture 14 page rows below a 128x128 render target is not
+            // that render target, findings/34 s.4).
             Surface *findSurface(uint32_t page, uint32_t fbw, uint32_t &rowOffset, uint32_t lines = 1u)
             {
                 Surface *best = nullptr;
@@ -560,6 +563,8 @@ namespace ben10::native
                     if (offset + lines > s->lines)
                         continue;
                     const bool exact = delta == 0u;
+                    if (!exact && offset >= s->usedLines)
+                        continue;
                     if (!best || (exact && !bestExact) || (exact == bestExact && s->lastUse > best->lastUse))
                     {
                         best = s.get();
@@ -585,8 +590,32 @@ namespace ben10::native
                     info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
                 s->image = m_device->create_image(info);
                 s->lastUse = m_frameNumber;
+                // Buffers of the same width starting inside the new one are
+                // parts of it now (the first frame's depth clear writes its
+                // lower half as a buffer of its own before the depth buffer
+                // exists).
+                const uint32_t first = s->base, end = s->base + s->pages();
+                const uint32_t fbwNew = s->fbw;
+                for (size_t i = 0; i < m_surfaces.size();)
+                {
+                    Surface &o = *m_surfaces[i];
+                    if (o.fbw == fbwNew && o.base > first && o.base < end)
+                    {
+                        removeSurface(&o);
+                        continue;
+                    }
+                    ++i;
+                }
                 m_surfaces.push_back(std::move(s));
                 return m_surfaces.back().get();
+            }
+
+            bool alive(const Surface *surface) const
+            {
+                for (const auto &s : m_surfaces)
+                    if (s.get() == surface)
+                        return true;
+                return false;
             }
 
             void removeSurface(Surface *surface)
@@ -771,9 +800,14 @@ namespace ben10::native
                 const bool sixteenBit = tex0.cpsm == 0x02u || tex0.cpsm == 0x0Au;
                 const uint32_t entries = fourBit ? 16u : 256u;
                 m_pageCache.Invalidate();
-                // CSA in units of 16 entries (32-bit CLUTs: 0-15).
+                // CSA in units of 16 entries (32-bit CLUTs: 0-15). As
+                // PS2Recomp's CPU GS (GSCpuBackend::LoadClutUnlocked): a
+                // 4-bit CLUT goes to entries CSA*16 on; an 8-bit 32-bit CSM1
+                // CLUT loads only its entries from CSA*16 up, each to its
+                // own index.
                 const uint32_t start = (uint32_t(tex0.csa) & (sixteenBit ? 0x1Fu : 0x0Fu)) * 16u;
-                for (uint32_t i = 0; i < entries; ++i)
+                const bool suffix = tex0.csm == 0u && !sixteenBit && !fourBit;
+                for (uint32_t i = suffix ? start : 0u; i < entries; ++i)
                 {
                     uint32_t x, y, width = 1u;
                     if (tex0.csm == 0u)
@@ -792,7 +826,7 @@ namespace ben10::native
                         y = texclut.cov;
                     }
                     const uint32_t raw = GSMem::ReadTexture(m_pageCache, m_vram.data(), tex0.cpsm, tex0.cbp, width, x, y);
-                    m_clut[(start + i) & 0x1FFu] = sixteenBit ? expand16(raw, 0u) : raw;
+                    m_clut[(suffix ? i : start + i) & 0x1FFu] = sixteenBit ? expand16(raw, 0u) : raw;
                     m_clutIsSixteen = sixteenBit;
                 }
                 m_pageCache.Invalidate();
@@ -1219,6 +1253,16 @@ namespace ben10::native
                         depth = createSurface(true, k.zbp, k.fbw, k.zpsm);
                         depthRow = 0;
                     }
+                    // Creating a surface can remove surfaces inside it.
+                    if (colour && !alive(colour))
+                    {
+                        colour = findSurface(k.fbp, k.fbw, colourRow, k.scissorY1 + 1u);
+                        if (!colour && writesColour)
+                        {
+                            colour = createSurface(false, k.fbp, k.fbw, k.fpsm);
+                            colourRow = 0;
+                        }
+                    }
                     depth->lastUse = m_frameNumber;
                     if (colour && (colourRow != depthRow || colour->width != depth->width ||
                                    colour->height != depth->height))
@@ -1490,7 +1534,7 @@ namespace ben10::native
             GSMem::TexturePageCache m_pageCache;
             uint32_t m_clut[512] = {};
             bool m_clutIsSixteen = false;
-            uint32_t m_clutCbp[2] = {UINT32_MAX, UINT32_MAX};
+            uint32_t m_clutCbp[2] = {0u, 0u}; // as PS2Recomp's CPU GS
             uint64_t m_clutHash = 0;
             std::unordered_map<uint64_t, DecodedTexture> m_textures;
 
