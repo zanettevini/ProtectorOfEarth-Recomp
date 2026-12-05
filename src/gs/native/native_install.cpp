@@ -160,7 +160,23 @@ namespace ben10::native
                         m_queue.pop_front();
                     }
                     m_spaceFree.notify_all();
+                    // A VBlank with no new work and the same CRT registers
+                    // shows the same picture: no presentation (or copy
+                    // back) for it. The game draws at 30 fps, so about every
+                    // other VBlank.
+                    const bool changed = !job.frame->empty() || !m_havePresented ||
+                                         std::memcmp(job.regs, m_presentedRegs, sizeof(m_presentedRegs)) != 0;
                     renderer->execute(*job.frame);
+                    if (job.number % kReportEvery == 0u)
+                        m_reportPending = true; // printed with the next picture
+                    if (!changed)
+                    {
+                        ++m_presentsSkipped;
+                        recycle(std::move(job.frame));
+                        continue;
+                    }
+                    std::memcpy(m_presentedRegs, job.regs, sizeof(m_presentedRegs));
+                    m_havePresented = true;
                     const bool shown = renderer->present(job.regs, picture);
                     {
                         std::lock_guard<std::mutex> lock(m_pictureLock);
@@ -182,25 +198,32 @@ namespace ben10::native
                         }
                         ++m_pictureSerial;
                     }
-                    if (job.number % kReportEvery == 0u)
+                    if (m_reportPending)
                     {
+                        m_reportPending = false;
                         const RecorderStats &r = m_recorder.stats();
                         std::fprintf(stderr,
                                      "[gs-native] VBlank %llu: %llu primitives (%llu points/lines skipped), %llu "
                                      "uploads, %llu other transfers, %llu GS memory reads; game waited %llu times; "
-                                     "%s\n",
+                                     "%llu VBlanks without a new picture; %s\n",
                                      static_cast<unsigned long long>(job.number),
                                      static_cast<unsigned long long>(r.primitives.load()),
                                      static_cast<unsigned long long>(r.unsupportedPrimitives.load()),
                                      static_cast<unsigned long long>(r.uploads.load()),
                                      static_cast<unsigned long long>(r.otherTransfers.load()),
                                      static_cast<unsigned long long>(r.vramReads.load()),
-                                     static_cast<unsigned long long>(m_gameWaits), renderer->statsLine().c_str());
+                                     static_cast<unsigned long long>(m_gameWaits),
+                                     static_cast<unsigned long long>(m_presentsSkipped), renderer->statsLine().c_str());
                     }
-                    job.frame->clear();
-                    std::lock_guard<std::mutex> lock(m_lock);
-                    m_free.push_back(std::move(job.frame));
+                    recycle(std::move(job.frame));
                 }
+            }
+
+            void recycle(std::unique_ptr<Frame> frame)
+            {
+                frame->clear();
+                std::lock_guard<std::mutex> lock(m_lock);
+                m_free.push_back(std::move(frame));
             }
 
             PS2Runtime &m_runtime;
@@ -212,6 +235,10 @@ namespace ben10::native
             bool m_failed = false;
             uint64_t m_vblanks = 0;
             uint64_t m_gameWaits = 0;
+            uint64_t m_presentsSkipped = 0;            // renderer thread only
+            uint64_t m_presentedRegs[15] = {};
+            bool m_havePresented = false;
+            bool m_reportPending = false;
 
             std::mutex m_lock; // m_queue, m_free
             std::condition_variable m_workReady;

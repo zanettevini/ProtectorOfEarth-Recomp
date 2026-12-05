@@ -83,7 +83,9 @@
 
 #include "gs/pgs_device.h"
 #include "gs/pgs_mirror.h"
+#if defined(BEN10_HAS_NATIVE_RENDERER)
 #include "gs/native/native_install.h"
+#endif
 #include "gs/pgs_view.h"
 
 #include "runtime/gs/gs_backend.h"
@@ -723,7 +725,15 @@ namespace ben10::pgs_mirror
         // native: the native renderer (decision D19, src/gs/native) instead
         // of paraLLEl-GS; the CPU GS draws when it cannot start.
         if (std::strcmp(mode, "native") == 0)
+        {
+#if defined(BEN10_HAS_NATIVE_RENDERER)
             return native::setUp(runtime);
+#else
+            std::fprintf(stderr, "[gs-native] the native renderer is not built (Python 3 was not found at "
+                                 "configure): paraLLEl-GS draws\n");
+            mode = "gpu";
+#endif
+        }
         const bool mirror = std::strcmp(mode, "mirror") == 0;
         const bool gpuOnly = std::strcmp(mode, "gpu") == 0;            // the CPU GS draws nothing
         const bool show = gpuOnly || std::strcmp(mode, "show") == 0;   // the window shows paraLLEl-GS

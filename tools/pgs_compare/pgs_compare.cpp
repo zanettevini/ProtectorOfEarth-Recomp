@@ -91,8 +91,10 @@
 
 #include "gs/pgs_device.h"
 #include "gs_census.h"
+#if defined(BEN10_HAS_NATIVE_RENDERER)
 #include "gs/native/native_recorder.h"
 #include "gs/native/native_renderer.h"
+#endif
 #include "gs/pgs_view.h"
 
 #include "runtime/gs/gs_cpu_backend.h"
@@ -569,6 +571,14 @@ namespace
 int main(int argc, char **argv)
 {
     Options o;
+#if !defined(BEN10_HAS_NATIVE_RENDERER)
+    for (int i = 1; i < argc; ++i)
+        if (std::strncmp(argv[i], "--native", 8) == 0)
+        {
+            std::fprintf(stderr, "--native: the native renderer is not built (Python 3 was not found at configure)\n");
+            return 2;
+        }
+#endif
     if (!parse(argc, argv, o))
     {
         std::fprintf(stderr, "usage: ben10_pgs_compare FILE [--every N] [--from V] [--to V] [--dump DIR] "
@@ -605,6 +615,7 @@ int main(int argc, char **argv)
     std::vector<uint8_t> cpuVram(pgs::kVramBytes, 0u);
     GS cpu;
     cpu.init(cpuVram.data(), static_cast<uint32_t>(cpuVram.size()), nullptr);
+#if defined(BEN10_HAS_NATIVE_RENDERER)
     // --native: the native renderer (D19) beside the CPU GS, with its own
     // GS frontend fed the same packets.
     SnapshotCpuBackend *cpuSnapshots = nullptr;
@@ -646,6 +657,7 @@ int main(int argc, char **argv)
     std::vector<uint8_t> cpuSnapshot;
     bool nativeArmed = false;
     uint64_t nativeArmedAt = 0;
+#endif
 
     census::CensusBackend *censusBackend = nullptr;
     if (o.census)
@@ -716,8 +728,10 @@ int main(int argc, char **argv)
             if (o.gpuFrom != 0 || o.window != 0)
                 tracker.packet(gif);
             cpu.processGIFPacket(gif.data(), static_cast<uint32_t>(gif.size()));
+#if defined(BEN10_HAS_NATIVE_RENDERER)
             if (nativeGs)
                 nativeGs->processGIFPacket(gif.data(), static_cast<uint32_t>(gif.size()));
+#endif
             if (gpu)
                 gpu->gif(gif.data(), gif.size());
             // --draws V: inside the frame that ends at VBlank V, compare all
@@ -763,6 +777,7 @@ int main(int argc, char **argv)
                         number, number + o.window);
         }
         lastVBlank = number;
+#if defined(BEN10_HAS_NATIVE_RENDERER)
         if (recorder)
         {
             // The frame recorded since the last VBlank goes to the renderer.
@@ -843,6 +858,7 @@ int main(int argc, char **argv)
                 nativeArmedAt = number;
             }
         }
+#endif
         if (censusBackend && o.passesAt != 0)
         {
             if (number + 1 == o.passesAt)

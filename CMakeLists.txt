@@ -332,9 +332,19 @@ if(BEN10_PARALLEL_GS)
 
     # The native renderer's shaders (decision D19, src/gs/native/shaders)
     # are GLSL compiled to SPIR-V at build time by glslang's command-line
-    # compiler, fetched and built here (no Vulkan SDK needed; glslang's
+    # compiler, fetched and built below (no Vulkan SDK needed; glslang's
     # build needs Python, already a prerequisite). Only the compiler is
-    # built: no tests, no HLSL, no optimiser.
+    # built: no tests, no HLSL, no optimiser. Without Python the native renderer is left out (BEN10_GS_GPU=native
+    # then logs that it is not built) and the rest builds as before.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        set(BEN10_NATIVE_RENDERER ON)
+    else()
+        set(BEN10_NATIVE_RENDERER OFF)
+        message(WARNING "Python 3 not found: the native renderer (BEN10_GS_GPU=native) is not built; install Python 3 and configure again to build it")
+    endif()
+endif()
+if(BEN10_PARALLEL_GS AND BEN10_NATIVE_RENDERER)
     set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
     set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
     set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
@@ -408,6 +418,8 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         target_link_libraries(ben10_pgs PRIVATE parallel-gs ps2_runtime)
         target_link_libraries(ben10_poe PRIVATE ben10_pgs)
 
+    endif()
+    if(BEN10_PARALLEL_GS AND BEN10_NATIVE_RENDERER)
         # The native renderer (decision D19): the game's primitives drawn as
         # Vulkan triangles through Granite. Shaders compiled to SPIR-V
         # headers (C arrays) by glslang into the build folder.
@@ -448,6 +460,9 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         target_link_libraries(ben10_native PRIVATE granite-vulkan ps2_runtime)
         # BEN10_GS_GPU=native is chosen in pgs_mirror.cpp's set-up.
         target_link_libraries(ben10_pgs PRIVATE ben10_native)
+        target_compile_definitions(ben10_pgs PRIVATE BEN10_HAS_NATIVE_RENDERER=1)
+    endif()
+    if(BEN10_PARALLEL_GS)
         # gs_async_install.cpp leaves its band threads out with
         # BEN10_GS_GPU=gpu (findings/31); only this file gets the definition,
         # so the game's other sources keep their flags.
@@ -463,7 +478,11 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         # Not part of "build all": --target ben10_pgs_compare.
         add_executable(ben10_pgs_compare EXCLUDE_FROM_ALL tools/pgs_compare/pgs_compare.cpp)
         target_include_directories(ben10_pgs_compare PRIVATE "${CMAKE_SOURCE_DIR}/src")
-        target_link_libraries(ben10_pgs_compare PRIVATE ben10_pgs ben10_native ps2_runtime)
+        target_link_libraries(ben10_pgs_compare PRIVATE ben10_pgs ps2_runtime)
+        if(TARGET ben10_native)
+            target_link_libraries(ben10_pgs_compare PRIVATE ben10_native)
+            target_compile_definitions(ben10_pgs_compare PRIVATE BEN10_HAS_NATIVE_RENDERER=1)
+        endif()
     endif()
 
     # Like ps2EntryRunner: merges ~32 generated files per compilation unit and
