@@ -522,12 +522,13 @@ namespace ben10::native
             {
                 char text[512];
                 std::snprintf(text, sizeof(text),
-                              "%llu draws, %llu passes, %zu surfaces, %zu textures (%llu decoded, %llu unchanged after "
+                              "%llu draws, %llu passes, %zu surfaces (%llu images made), %zu textures (%llu decoded, %llu unchanged after "
                               "an upload), %llu depth "
                               "clears drawn as colour, %llu draws without their depth buffer, %llu blend "
                               "equations approximated, %llu feedback draws skipped",
                               static_cast<unsigned long long>(m_stats.draws),
-                              static_cast<unsigned long long>(m_stats.passes), m_surfaces.size(), m_textures.size(),
+                              static_cast<unsigned long long>(m_stats.passes), m_surfaces.size(),
+                              static_cast<unsigned long long>(m_stats.imagesCreated), m_textures.size(),
                               static_cast<unsigned long long>(m_stats.decoded),
                               static_cast<unsigned long long>(m_stats.revalidated),
                               static_cast<unsigned long long>(m_stats.colourIntoDepth),
@@ -584,11 +585,29 @@ namespace ben10::native
                 s->psm = psm;
                 s->width = std::max(1u, uint32_t(std::lround(s->fbw * 64u * m_scale)));
                 s->height = std::max(1u, uint32_t(std::lround(kSurfaceLines * m_scale)));
-                auto info = Vulkan::ImageCreateInfo::render_target(
-                    s->width, s->height, depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT);
-                if (!depth)
-                    info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-                s->image = m_device->create_image(info);
+                // Images of surfaces that ended are reused (the game's copy of
+                // its 3D at 0x173 ends every frame when textures are uploaded
+                // into those pages, findings/34 s.2.2).
+                for (size_t i = 0; i < m_imagePool.size(); ++i)
+                {
+                    const Vulkan::ImageHandle &image = m_imagePool[i];
+                    if (image->get_width() == s->width && image->get_height() == s->height &&
+                        image->get_format() == (depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT))
+                    {
+                        s->image = image;
+                        m_imagePool.erase(m_imagePool.begin() + static_cast<std::ptrdiff_t>(i));
+                        break;
+                    }
+                }
+                if (!s->image)
+                {
+                    auto info = Vulkan::ImageCreateInfo::render_target(
+                        s->width, s->height, depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT);
+                    if (!depth)
+                        info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+                    s->image = m_device->create_image(info);
+                    ++m_stats.imagesCreated;
+                }
                 s->lastUse = m_frameNumber;
                 // Buffers of the same width starting inside the new one are
                 // parts of it now (the first frame's depth clear writes its
@@ -621,6 +640,15 @@ namespace ben10::native
             void removeSurface(Surface *surface)
             {
                 endPass();
+                // Its image goes to the pool, in the attachment layout (a
+                // reused surface starts with initialized = false and is
+                // cleared before use).
+                if (surface->image && (!surface->sampled || m_cmd) && m_imagePool.size() < 8u)
+                {
+                    if (surface->sampled)
+                        ensureAttachment(*surface);
+                    m_imagePool.push_back(surface->image);
+                }
                 m_surfaces.erase(std::remove_if(m_surfaces.begin(), m_surfaces.end(),
                                                 [&](const std::unique_ptr<Surface> &s) { return s.get() == surface; }),
                                  m_surfaces.end());
@@ -1506,6 +1534,7 @@ namespace ben10::native
                 uint64_t feedback = 0;
                 uint64_t presented = 0;
                 uint64_t revalidated = 0;
+                uint64_t imagesCreated = 0;
             };
 
             float m_scale = 1.0f;       // surface pixels per PS2 pixel
@@ -1523,6 +1552,7 @@ namespace ben10::native
             uint64_t m_frameNumber = 0;
 
             std::vector<std::unique_ptr<Surface>> m_surfaces;
+            std::vector<Vulkan::ImageHandle> m_imagePool; // images of ended surfaces
             bool m_passOpen = false;
             Surface *m_passColor = nullptr;
             Surface *m_passDepth = nullptr;
