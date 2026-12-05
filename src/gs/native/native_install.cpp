@@ -1,0 +1,283 @@
+// native_install.cpp: runs the native renderer in the game, BEN10_GS_GPU=native (decision D19).
+//
+// HOW IT HOOKS IN (the same points as paraLLEl-GS's set-up, pgs_mirror.cpp)
+//   - GS::setRasterBackend(Recorder): PS2Recomp's GS frontend parses the
+//     GIF stream as before and hands the recorder every primitive, upload
+//     and CLUT load (native_recorder.h). The CPU rasteriser draws nothing.
+//   - The game's VBlank handler (0x0012E5F8, src/diagnostics/frame_rate.cpp)
+//     is replaced by a function that calls it and then takes the work
+//     recorded since the last VBlank, with the CRT registers, to the
+//     renderer's thread.
+//   - The renderer's thread owns the Vulkan device (Granite's thread 0):
+//     it draws each VBlank's work, presents the CRT output and hands the
+//     picture to the window through PS2Runtime::setHostFrameSource (patch
+//     0090).
+//
+// OPTIONS (environment, read once)
+//   BEN10_NATIVE_SCALE=<factor>   resolution as a multiple of the PS2's
+//                                 (default 1; 2.5 gives 1600x1120, 3 gives
+//                                 1920x1344)
+//   BEN10_NATIVE_SHARP=1          one CRT circuit instead of the game's
+//                                 two-line anti-flicker merge
+//   BEN10_NATIVE_FULL_COLOUR=1    the 16-bit display buffer keeps full
+//                                 colour (no dithering)
+//   Defaults: the PS2's picture (AGENTS.md s.6).
+//
+// THREADS
+//   At most kMaxQueued VBlanks wait for the renderer; past that the game
+//   waits (counted in the status line), so it never runs further ahead of
+//   the picture than that.
+
+#include "gs/native/native_install.h"
+
+#include "gs/native/native_recorder.h"
+#include "gs/native/native_renderer.h"
+
+#include "ps2_runtime.h"
+#include "runtime/gs/gs_frontend.h"
+
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace ben10::native
+{
+    namespace
+    {
+        constexpr uint32_t kVBlankHandler = 0x0012E5F8u; // the game's VBlank handler (src/diagnostics/frame_rate.cpp)
+        constexpr size_t kMaxQueued = 3;                 // VBlanks waiting for the renderer
+        constexpr uint64_t kReportEvery = 600;           // VBlanks between status lines (10 s)
+
+        struct Job
+        {
+            std::unique_ptr<Frame> frame;
+            uint64_t regs[15] = {};
+            uint64_t number = 0;
+        };
+
+        class Installation
+        {
+        public:
+            Installation(PS2Runtime &runtime, Recorder &recorder, const RendererOptions &options)
+                : m_runtime(runtime), m_recorder(recorder), m_options(options)
+            {
+                m_readyFuture = m_ready.get_future();
+                m_thread = std::thread([this] { run(); });
+                m_thread.detach(); // lives until the process exits, as the paraLLEl-GS thread
+            }
+
+            bool waitReady() { return m_readyFuture.get(); }
+
+            // The VBlank hook, on the game thread.
+            void onVBlank()
+            {
+                if (m_failed)
+                    return;
+                Job job;
+                job.number = ++m_vblanks;
+                {
+                    std::lock_guard<std::mutex> lock(m_lock);
+                    if (!m_free.empty())
+                    {
+                        job.frame = std::move(m_free.back());
+                        m_free.pop_back();
+                    }
+                }
+                if (!job.frame)
+                    job.frame = std::make_unique<Frame>();
+                m_recorder.takeFrame(*job.frame);
+                job.frame->vblank = job.number;
+                const GSRegisters &gs = m_runtime.memory().gs();
+                const uint64_t regs[15] = {gs.pmode,   gs.smode1,   gs.smode2,  gs.srfsh,    gs.synch1,
+                                           gs.synch2,  gs.syncv,    gs.dispfb1, gs.display1, gs.dispfb2,
+                                           gs.display2, gs.extbuf,  gs.extdata, gs.extwrite, gs.bgcolor};
+                std::copy(std::begin(regs), std::end(regs), job.regs);
+                {
+                    std::unique_lock<std::mutex> lock(m_lock);
+                    if (m_queue.size() >= kMaxQueued)
+                    {
+                        ++m_gameWaits;
+                        m_spaceFree.wait(lock, [&] { return m_queue.size() < kMaxQueued; });
+                    }
+                    m_queue.push_back(std::move(job));
+                }
+                m_workReady.notify_one();
+            }
+
+            // The window thread (PS2Runtime::HostFrameSource): the newest
+            // picture, or false when there is none newer.
+            bool takePicture(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height)
+            {
+                std::lock_guard<std::mutex> lock(m_pictureLock);
+                if (m_pictureSerial == m_takenSerial || m_picture.width == 0u)
+                    return false;
+                m_takenSerial = m_pictureSerial;
+                width = m_picture.width;
+                height = m_picture.height;
+                rgba.resize(size_t(width) * height * 4u);
+                std::memcpy(rgba.data(), m_picture.rgba.data(), rgba.size()); // R8G8B8A8 words: R,G,B,A bytes
+                return true;
+            }
+
+        private:
+            void run()
+            {
+                std::string error;
+                std::unique_ptr<Renderer> renderer = Renderer::create(m_options, error);
+                if (!renderer)
+                {
+                    std::fprintf(stderr, "[gs-native] no native renderer: %s\n", error.c_str());
+                    m_failed = true;
+                    m_ready.set_value(false);
+                    return;
+                }
+                std::fprintf(stderr, "[gs-native] native renderer on %s\n", renderer->description().c_str());
+                m_ready.set_value(true);
+
+                Picture picture;
+                for (;;)
+                {
+                    Job job;
+                    {
+                        std::unique_lock<std::mutex> lock(m_lock);
+                        m_workReady.wait(lock, [&] { return !m_queue.empty(); });
+                        job = std::move(m_queue.front());
+                        m_queue.pop_front();
+                    }
+                    m_spaceFree.notify_all();
+                    renderer->execute(*job.frame);
+                    const bool shown = renderer->present(job.regs, picture);
+                    {
+                        std::lock_guard<std::mutex> lock(m_pictureLock);
+                        if (shown)
+                        {
+                            m_picture.width = picture.width;
+                            m_picture.height = picture.height;
+                            m_picture.rgba.swap(picture.rgba);
+                        }
+                        else
+                        {
+                            // Nothing displayed: a TV shows black.
+                            if (m_picture.width == 0u)
+                            {
+                                m_picture.width = 640u;
+                                m_picture.height = 448u;
+                            }
+                            m_picture.rgba.assign(size_t(m_picture.width) * m_picture.height, 0xFF000000u);
+                        }
+                        ++m_pictureSerial;
+                    }
+                    if (job.number % kReportEvery == 0u)
+                    {
+                        const RecorderStats &r = m_recorder.stats();
+                        std::fprintf(stderr,
+                                     "[gs-native] VBlank %llu: %llu primitives (%llu points/lines skipped), %llu "
+                                     "uploads, %llu other transfers, %llu GS memory reads; game waited %llu times; "
+                                     "%s\n",
+                                     static_cast<unsigned long long>(job.number),
+                                     static_cast<unsigned long long>(r.primitives.load()),
+                                     static_cast<unsigned long long>(r.unsupportedPrimitives.load()),
+                                     static_cast<unsigned long long>(r.uploads.load()),
+                                     static_cast<unsigned long long>(r.otherTransfers.load()),
+                                     static_cast<unsigned long long>(r.vramReads.load()),
+                                     static_cast<unsigned long long>(m_gameWaits), renderer->statsLine().c_str());
+                    }
+                    job.frame->clear();
+                    std::lock_guard<std::mutex> lock(m_lock);
+                    m_free.push_back(std::move(job.frame));
+                }
+            }
+
+            PS2Runtime &m_runtime;
+            Recorder &m_recorder;
+            RendererOptions m_options;
+            std::thread m_thread;
+            std::promise<bool> m_ready;
+            std::future<bool> m_readyFuture;
+            bool m_failed = false;
+            uint64_t m_vblanks = 0;
+            uint64_t m_gameWaits = 0;
+
+            std::mutex m_lock; // m_queue, m_free
+            std::condition_variable m_workReady;
+            std::condition_variable m_spaceFree;
+            std::deque<Job> m_queue;
+            std::vector<std::unique_ptr<Frame>> m_free;
+
+            std::mutex m_pictureLock;
+            Picture m_picture;
+            uint64_t m_pictureSerial = 0;
+            uint64_t m_takenSerial = 0;
+        };
+
+        Installation *g_installation = nullptr;
+        PS2Runtime::RecompiledFunction g_originalVBlank = nullptr;
+
+        void vblank(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            g_originalVBlank(rdram, ctx, runtime);
+            g_installation->onVBlank();
+        }
+
+        bool takePicture(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, void *userData)
+        {
+            return static_cast<Installation *>(userData)->takePicture(rgba, width, height);
+        }
+
+        bool envFlag(const char *name)
+        {
+            const char *value = std::getenv(name);
+            return value && *value && std::strcmp(value, "0") != 0;
+        }
+    }
+
+    bool setUp(PS2Runtime &runtime)
+    {
+        g_originalVBlank = runtime.lookupFunction(kVBlankHandler);
+        if (!g_originalVBlank)
+        {
+            std::fprintf(stderr, "[gs-native] VBlank handler not found: the CPU GS draws\n");
+            return false;
+        }
+        RendererOptions options;
+        if (const char *scale = std::getenv("BEN10_NATIVE_SCALE"); scale && *scale)
+            options.scale = std::max(0.5f, std::min(8.0f, std::strtof(scale, nullptr)));
+        options.mergeCircuits = !envFlag("BEN10_NATIVE_SHARP");
+        options.sixteenBitBuffers = !envFlag("BEN10_NATIVE_FULL_COLOUR");
+
+        auto recorder = std::make_unique<Recorder>();
+        Recorder &recorderRef = *recorder;
+        g_installation = new Installation(runtime, recorderRef, options);
+        if (!g_installation->waitReady())
+        {
+            std::fprintf(stderr, "[gs-native] the CPU GS draws the picture (fallback)\n");
+            return false;
+        }
+        runtime.gs().setRasterBackend(std::move(recorder));
+        runtime.replaceFunction(kVBlankHandler, &vblank);
+        runtime.setHostFrameSource(&takePicture, g_installation);
+        // A picture larger than the PS2's is scaled to the window
+        // bilinearly, and the window opens at up to twice the PS2's size
+        // (BEN10_WINDOW and BEN10_FULLSCREEN override it).
+        if (options.scale > 1.0f)
+        {
+            runtime.setPresentationFilter(true);
+            const float windowScale = std::min(options.scale, 2.0f);
+            runtime.setHostWindowSize(int(640 * windowScale), int(448 * windowScale));
+        }
+        std::fprintf(stderr,
+                     "[gs-native] the native renderer draws (decision D19): scale %.2f (BEN10_NATIVE_SCALE), %s "
+                     "(BEN10_NATIVE_SHARP), %s (BEN10_NATIVE_FULL_COLOUR)\n",
+                     options.scale, options.mergeCircuits ? "CRT circuits merged as on the PS2" : "one CRT circuit",
+                     options.sixteenBitBuffers ? "16-bit display buffer dithered as on the PS2" : "full colour");
+        return true;
+    }
+}

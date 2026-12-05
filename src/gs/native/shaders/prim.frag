@@ -48,10 +48,42 @@ vec4 fetchTexel(vec2 texel)
     return texelFetch(uTexture, clamp(at, ivec2(0), size - 1), 0);
 }
 
+// A render target sampled as a texture (the game's copies, findings/33
+// s.4): it is stored at the renderer's scale, so it is read at that
+// resolution, not on the PS2's texel grid (which would undo the scale).
+vec4 sampleRenderTarget(vec2 texel)
+{
+    ivec2 size = textureSize(uTexture, 0);
+    uint wms = (pc.flags >> FLAG_WMS_SHIFT) & 3u;
+    uint wmt = (pc.flags >> FLAG_WMT_SHIFT) & 3u;
+    vec2 lo = vec2(wms >= 2u ? pc.regionMin.x : 0.0, wmt >= 2u ? pc.regionMin.y : 0.0);
+    vec2 hi = vec2(wms >= 2u ? pc.regionMax.x + 1.0 : pc.textureSize.x, wmt >= 2u ? pc.regionMax.y + 1.0 : pc.textureSize.y);
+    vec2 p = (clamp(texel, lo, hi) + pc.sourceOffset) * pc.sourceScale;
+    vec2 pmin = (lo + pc.sourceOffset) * pc.sourceScale;
+    vec2 pmax = (hi + pc.sourceOffset) * pc.sourceScale - 1.0;
+    if ((pc.flags & FLAG_LINEAR) == 0u)
+        return texelFetch(uTexture, clamp(ivec2(floor(p)), ivec2(pmin), min(ivec2(pmax), size - 1)), 0);
+    vec2 q = p - 0.5;
+    vec2 f = fract(q);
+    ivec2 b = ivec2(floor(q));
+    ivec2 bmin = ivec2(pmin);
+    ivec2 bmax = min(ivec2(pmax), size - 1);
+    vec4 c00 = texelFetch(uTexture, clamp(b, bmin, bmax), 0);
+    vec4 c10 = texelFetch(uTexture, clamp(b + ivec2(1, 0), bmin, bmax), 0);
+    vec4 c01 = texelFetch(uTexture, clamp(b + ivec2(0, 1), bmin, bmax), 0);
+    vec4 c11 = texelFetch(uTexture, clamp(b + ivec2(1, 1), bmin, bmax), 0);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
 vec4 sampleTexture()
 {
     // Texel coordinates: UV directly, or S/Q, T/Q times the texture size.
     vec2 texel = ((pc.flags & FLAG_FST) != 0u) ? vUV : (vSTQ.xy / vSTQ.z) * pc.textureSize;
+    if ((pc.flags & FLAG_SOURCE_RT) != 0u && pc.sourceScale != 1.0)
+    {
+        vec4 rt = sampleRenderTarget(texel);
+        return vec4(rt.rgb * 255.0, rt.a * 128.0);
+    }
     vec4 c;
     if ((pc.flags & FLAG_LINEAR) != 0u)
     {
@@ -135,6 +167,25 @@ void main()
         if (!pass)
             discard;
     }
-    float storedAlpha = color.a;
-    oColor = vec4(color.rgb / 255.0, storedAlpha / 128.0);
+    if ((pc.flags & FLAG_FBA) != 0u)
+        color.a = max(color.a, 128.0);
+    if ((pc.flags & FLAG_DEST16) != 0u)
+    {
+        // A 16-bit buffer keeps 5 bits per channel and 1 of alpha. With
+        // DTHE, DIMX's entry for the pixel's position (in PS2 pixels) is
+        // added first (GS manual 7.2 "DIMX"), clamped as COLCLAMP does.
+        if ((pc.flags & FLAG_DITHER) != 0u)
+        {
+            ivec2 p = ivec2(floor(gl_FragCoord.xy / pc.scale - vec2(0.0, pc.rowOffset))) & 3;
+            uint bit = uint(4 * (4 * p.y + p.x));
+            uint word = bit < 32u ? pc.dimx.x : pc.dimx.y;
+            int entry = int((word >> (bit & 31u)) & 7u);
+            if (entry >= 4)
+                entry -= 8;
+            color.rgb = clamp(color.rgb + float(entry), 0.0, 255.0);
+        }
+        color.rgb = floor(color.rgb / 8.0) * 8.0;
+        color.a = color.a >= 128.0 ? 128.0 : 0.0;
+    }
+    oColor = vec4(color.rgb / 255.0, color.a / 128.0);
 }

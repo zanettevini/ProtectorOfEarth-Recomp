@@ -28,6 +28,14 @@ namespace ben10::native
         // Target pixels per PS2 pixel along each axis (1 = the PS2's
         // resolution; 2.5 gives 1600x1120 for the game's 640x448).
         float scale = 1.0f;
+        // 16-bit buffers (the game's display buffer) keep 5 bits per
+        // channel with the PS2's dithering, as on the console. Off: they
+        // keep the full colour (an improvement, D19).
+        bool sixteenBitBuffers = true;
+        // The CRT circuits merged as PMODE says (the game's anti-flicker
+        // blend of two lines, findings/28). Off: only the circuit reading
+        // the buffer from its first line is shown (sharper, D19).
+        bool mergeCircuits = true;
     };
 
     // A picture read back from the GPU, R,G,B,A bytes (alpha in the GS's
@@ -58,6 +66,13 @@ namespace ben10::native
         // centre sample of each PS2 pixel). Waits for the GPU. False when
         // no snapshot was taken since the last call.
         virtual bool takeSnapshot(uint32_t width, uint32_t height, Picture &out) = 0;
+
+        // The CRT output for the privileged registers `regs` (PMODE, SMODE1,
+        // SMODE2, SRFSH, SYNCH1, SYNCH2, SYNCV, DISPFB1, DISPLAY1, DISPFB2,
+        // DISPLAY2, EXTBUF, EXTDATA, EXTWRITE, BGCOLOR), at the renderer's
+        // scale, read back (waits for the GPU). False when nothing is
+        // displayed.
+        virtual bool present(const uint64_t (&regs)[15], Picture &out) = 0;
 
         // One line of counters for the log.
         virtual std::string statsLine() const = 0;

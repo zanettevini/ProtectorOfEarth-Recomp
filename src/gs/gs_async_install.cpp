@@ -110,7 +110,7 @@ namespace ben10::gs_async
 #if defined(BEN10_HAS_PARALLEL_GS)
         if (ben10::pgs_mirror::setUp(runtime))
         {
-            std::fprintf(stderr, "[gs] paraLLEl-GS draws alone: no CPU rasteriser threads\n");
+            std::fprintf(stderr, "[gs] the GPU draws alone (paraLLEl-GS or the native renderer): no CPU rasteriser threads\n");
             return;
         }
 #endif

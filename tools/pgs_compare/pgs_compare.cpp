@@ -59,6 +59,10 @@
 //                    --native-page (default 0x50, the 3D), 640x448
 //     --native-scale S  the native renderer's scale (default 1; the
 //                    comparison samples each PS2 pixel's centre)
+//     --native-sharp one CRT circuit shown, not the PMODE merge; the
+//                    presented picture is then compared with the CPU GS's
+//                    display buffer at each --every VBlank
+//     --native-full-colour  16-bit buffers keep full colour (no dithering)
 //     --ssaa-textures  with --ssaa: render textures keep their samples
 //                    (BEN10_GS_SSAA_TEXTURES)
 //     --window N     with --every E: paraLLEl-GS runs only for the N VBlanks
@@ -203,6 +207,8 @@ namespace
         uint64_t nativeTrigger = 0x173;
         uint64_t nativePage = 0x50;
         std::string nativeScale = "1";
+        bool nativeSharp = false;
+        bool nativeFullColour = false;
     };
 
     bool parse(int argc, char **argv, Options &o)
@@ -250,6 +256,16 @@ namespace
             if (a == "--native-page" && i + 1 < argc)
             {
                 o.nativePage = std::strtoull(argv[++i], nullptr, 0);
+                continue;
+            }
+            if (a == "--native-sharp")
+            {
+                o.nativeSharp = true;
+                continue;
+            }
+            if (a == "--native-full-colour")
+            {
+                o.nativeFullColour = true;
                 continue;
             }
             if (a == "--native-scale" && i + 1 < argc)
@@ -594,6 +610,8 @@ int main(int argc, char **argv)
         cpu.setRasterBackend(std::move(snap));
         native::RendererOptions options;
         options.scale = std::strtof(o.nativeScale.c_str(), nullptr);
+        options.mergeCircuits = !o.nativeSharp;
+        options.sixteenBitBuffers = !o.nativeFullColour;
         std::string error;
         renderer = native::Renderer::create(options, error);
         if (!renderer)
@@ -765,6 +783,39 @@ int main(int argc, char **argv)
                     std::printf("VBlank %" PRIu64 ": the native snapshot came without the CPU GS's\n", number);
                 }
                 nativeArmed = false;
+            }
+            // The presented picture at each --every VBlank.
+            if (o.every != 0 && number % o.every == 0 && number >= o.from)
+            {
+                uint64_t shownRegs[pgs::kPrivilegedRegisters];
+                std::copy(std::begin(regs), std::end(regs), shownRegs);
+                native::Picture shown;
+                if (renderer->present(shownRegs, shown))
+                {
+                    std::printf("VBlank %" PRIu64 ": native picture %ux%u\n", number, shown.width, shown.height);
+                    if (!o.dumpDir.empty())
+                        pgs::writeBmp(o.dumpDir + "/present" + std::to_string(number) + ".bmp", shown.width,
+                                      shown.height, shown.rgba);
+                    if (o.nativeSharp && shown.width == 640u && shown.height >= 448u)
+                    {
+                        // DISPFB2: the circuit read from the buffer's first line.
+                        const uint64_t dispfb = regs[9];
+                        (void)cpu.ReadVram(0, 0, 1, 0, 0);
+                        const pgs::View cpuView =
+                            pgs::frameBuffer(uint32_t(dispfb & 0x1FFu), uint32_t((dispfb >> 9) & 0x3Fu),
+                                             uint32_t((dispfb >> 15) & 0x1Fu), 640, 448, cpuVram);
+                        pgs::View nativeView = cpuView;
+                        for (uint32_t y = 0; y < 448; ++y)
+                            for (uint32_t x = 0; x < 640; ++x)
+                                nativeView.rgba[size_t(y) * 640 + x] = shown.rgba[size_t(y) * shown.width + x];
+                        printDifference("presented, CPU GS display buffer vs native", cpuView,
+                                        pgs::compare(cpuView, nativeView));
+                    }
+                }
+                else
+                {
+                    std::printf("VBlank %" PRIu64 ": native picture: nothing displayed\n", number);
+                }
             }
             if (!nativeArmed && o.every != 0 && number % o.every == 0 && number >= o.from)
             {

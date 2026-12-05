@@ -12,6 +12,7 @@ layout(push_constant, std430) uniform PushConstants
     vec2 regionMin;      // REGION_CLAMP / REGION_REPEAT bounds, texels
     vec2 regionMax;
     vec2 sourceOffset;   // a render target sampled as texture: its row offset, texels
+    uvec2 dimx;          // DIMX: 16 signed 3-bit entries, entry (x, y) at bit 4 * (4 * y + x)
 } pc;
 
 // flags
@@ -26,3 +27,5 @@ const uint FLAG_WMT_SHIFT    = 11u;       // CLAMP WMT (2 bits)
 const uint FLAG_LINEAR       = 1u << 13;  // bilinear filtering
 const uint FLAG_SOURCE_RT    = 1u << 14;  // the texture is a render target (colour in 0-1, alpha 1.0 = 128)
 const uint FLAG_FBA          = 1u << 15;  // FBA: alpha MSB set on write
+const uint FLAG_DEST16       = 1u << 16;  // the target is a 16-bit buffer: 5 bits per channel
+const uint FLAG_DITHER       = 1u << 17;  // DTHE with a 16-bit target: DIMX added first

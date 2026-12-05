@@ -419,7 +419,9 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         foreach(spec
                 "prim_vert|prim.vert|kPrimVert|"
                 "prim_frag|prim.frag|kPrimFrag|"
-                "prim_frag_tex|prim.frag|kPrimFragTextured|-DTEXTURED")
+                "prim_frag_tex|prim.frag|kPrimFragTextured|-DTEXTURED"
+                "present_vert|present.vert|kPresentVert|"
+                "present_frag|present.frag|kPresentFrag|")
             string(REPLACE "|" ";" parts "${spec}")
             list(GET parts 0 out_name)
             list(GET parts 1 source)
@@ -438,11 +440,14 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         endforeach()
         add_custom_target(ben10_native_shaders DEPENDS ${BEN10_NATIVE_SHADER_HEADERS})
         add_library(ben10_native STATIC
+            "${CMAKE_SOURCE_DIR}/src/gs/native/native_install.cpp"
             "${CMAKE_SOURCE_DIR}/src/gs/native/native_recorder.cpp"
             "${CMAKE_SOURCE_DIR}/src/gs/native/native_renderer.cpp")
         add_dependencies(ben10_native ben10_native_shaders)
         target_include_directories(ben10_native PRIVATE "${CMAKE_SOURCE_DIR}/src" "${BEN10_NATIVE_SHADER_OUT}")
         target_link_libraries(ben10_native PRIVATE granite-vulkan ps2_runtime)
+        # BEN10_GS_GPU=native is chosen in pgs_mirror.cpp's set-up.
+        target_link_libraries(ben10_pgs PRIVATE ben10_native)
         # gs_async_install.cpp leaves its band threads out with
         # BEN10_GS_GPU=gpu (findings/31); only this file gets the definition,
         # so the game's other sources keep their flags.
