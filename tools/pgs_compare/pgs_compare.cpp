@@ -50,6 +50,15 @@
 //                    it is a quick replay through the CPU GS
 //     --passes V     with --census: list the passes (runs of primitives with
 //                    the same buffers and state) between VBlank V-1 and V
+//     --native       also replay into the native renderer (decision D19,
+//                    src/gs/native) and, at each --every VBlank, compare
+//                    its frame buffer with the CPU GS's at the same point of
+//                    the frame: just before the first draw into frame
+//                    buffer --native-trigger (default 0x173, the game's
+//                    copy of the 3D, findings/33 s.4), frame buffer
+//                    --native-page (default 0x50, the 3D), 640x448
+//     --native-scale S  the native renderer's scale (default 1; the
+//                    comparison samples each PS2 pixel's centre)
 //     --ssaa-textures  with --ssaa: render textures keep their samples
 //                    (BEN10_GS_SSAA_TEXTURES)
 //     --window N     with --every E: paraLLEl-GS runs only for the N VBlanks
@@ -74,6 +83,8 @@
 
 #include "gs/pgs_device.h"
 #include "gs_census.h"
+#include "gs/native/native_recorder.h"
+#include "gs/native/native_renderer.h"
 #include "gs/pgs_view.h"
 
 #include "runtime/gs/gs_cpu_backend.h"
@@ -94,6 +105,82 @@ namespace
 {
     using namespace ben10;
 
+    // --native: the CPU GS's side of the comparison. Forwards everything to
+    // the CPU rasteriser and, when armed, copies GS memory just before the
+    // first draw into frame buffer page `trigger` (the same point the
+    // native recorder's Snapshot command marks).
+    class SnapshotCpuBackend final : public GSRasterBackend
+    {
+    public:
+        SnapshotCpuBackend() : m_cpu(std::make_unique<GSCpuBackend>()) {}
+        void arm(uint32_t trigger)
+        {
+            m_trigger = trigger;
+            m_armed = true;
+        }
+        bool take(std::vector<uint8_t> &out)
+        {
+            if (!m_ready)
+                return false;
+            out.swap(m_copy);
+            m_ready = false;
+            return true;
+        }
+
+        void Initialize(uint8_t *vram, uint32_t vramSize) override
+        {
+            m_vram = vram;
+            m_vramSize = vramSize;
+            m_cpu->Initialize(vram, vramSize);
+        }
+        void Reset() override { m_cpu->Reset(); }
+        void Submit(const GSPrimitiveBatch &batch) override
+        {
+            if (m_armed && batch.state.context.frame.fbp == m_trigger)
+            {
+                m_cpu->Flush();
+                m_copy.assign(m_vram, m_vram + m_vramSize);
+                m_armed = false;
+                m_ready = true;
+            }
+            m_cpu->Submit(batch);
+        }
+        void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override { m_cpu->LoadClut(tex0, texclut); }
+        void BeginTransfer(const GSTransferCommand &command) override { m_cpu->BeginTransfer(command); }
+        void UploadImage(const uint8_t *data, uint32_t sizeBytes) override { m_cpu->UploadImage(data, sizeBytes); }
+        void Flush() override { m_cpu->Flush(); }
+        void TextureFlush() override { m_cpu->TextureFlush(); }
+        void Sync(GSSyncReason reason) override { m_cpu->Sync(reason); }
+        PresentationFrame Present(const GSPresentationRequest &request) override { return m_cpu->Present(request); }
+        bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override
+        {
+            return m_cpu->ClearFramebuffer(context, rgba);
+        }
+        uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override
+        {
+            return m_cpu->ConsumeLocalToHostBytes(dst, maxBytes);
+        }
+        uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override
+        {
+            return m_cpu->ReadVram(psm, base, bw, x, y);
+        }
+        void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override
+        {
+            m_cpu->WriteVram(psm, base, bw, x, y, value);
+        }
+        void SnapshotVram(std::vector<uint8_t> &out) const override { m_cpu->SnapshotVram(out); }
+        GSTransferSnapshot GetTransferSnapshot() const override { return m_cpu->GetTransferSnapshot(); }
+
+    private:
+        std::unique_ptr<GSCpuBackend> m_cpu;
+        uint8_t *m_vram = nullptr;
+        uint32_t m_vramSize = 0;
+        uint32_t m_trigger = 0;
+        bool m_armed = false;
+        bool m_ready = false;
+        std::vector<uint8_t> m_copy;
+    };
+
     struct Options
     {
         std::string file;
@@ -112,6 +199,10 @@ namespace
         bool ssaaTextures = false;
         bool census = false;
         uint64_t passesAt = 0;
+        bool native = false;
+        uint64_t nativeTrigger = 0x173;
+        uint64_t nativePage = 0x50;
+        std::string nativeScale = "1";
     };
 
     bool parse(int argc, char **argv, Options &o)
@@ -144,6 +235,26 @@ namespace
             if (a == "--passes" && next(o.passesAt))
             {
                 o.census = true;
+                continue;
+            }
+            if (a == "--native")
+            {
+                o.native = true;
+                continue;
+            }
+            if (a == "--native-trigger" && i + 1 < argc)
+            {
+                o.nativeTrigger = std::strtoull(argv[++i], nullptr, 0);
+                continue;
+            }
+            if (a == "--native-page" && i + 1 < argc)
+            {
+                o.nativePage = std::strtoull(argv[++i], nullptr, 0);
+                continue;
+            }
+            if (a == "--native-scale" && i + 1 < argc)
+            {
+                o.nativeScale = argv[++i];
                 continue;
             }
             if (a == "--census")
@@ -463,6 +574,45 @@ int main(int argc, char **argv)
     std::vector<uint8_t> cpuVram(pgs::kVramBytes, 0u);
     GS cpu;
     cpu.init(cpuVram.data(), static_cast<uint32_t>(cpuVram.size()), nullptr);
+    // --native: the native renderer (D19) beside the CPU GS, with its own
+    // GS frontend fed the same packets.
+    SnapshotCpuBackend *cpuSnapshots = nullptr;
+    std::vector<uint8_t> nativeVram;
+    std::unique_ptr<GS> nativeGs;
+    native::Recorder *recorder = nullptr;
+    std::unique_ptr<native::Renderer> renderer;
+    native::Frame nativeFrame;
+    if (o.native)
+    {
+        if (o.census)
+        {
+            std::fprintf(stderr, "--native and --census cannot be used together\n");
+            return 2;
+        }
+        auto snap = std::make_unique<SnapshotCpuBackend>();
+        cpuSnapshots = snap.get();
+        cpu.setRasterBackend(std::move(snap));
+        native::RendererOptions options;
+        options.scale = std::strtof(o.nativeScale.c_str(), nullptr);
+        std::string error;
+        renderer = native::Renderer::create(options, error);
+        if (!renderer)
+        {
+            std::fprintf(stderr, "native renderer: %s\n", error.c_str());
+            return 1;
+        }
+        std::printf("native renderer: %s\n", renderer->description().c_str());
+        nativeVram.assign(pgs::kVramBytes, 0u);
+        nativeGs = std::make_unique<GS>();
+        nativeGs->init(nativeVram.data(), static_cast<uint32_t>(nativeVram.size()), nullptr);
+        auto rec = std::make_unique<native::Recorder>();
+        recorder = rec.get();
+        nativeGs->setRasterBackend(std::move(rec));
+    }
+    std::vector<uint8_t> cpuSnapshot;
+    bool nativeArmed = false;
+    uint64_t nativeArmedAt = 0;
+
     census::CensusBackend *censusBackend = nullptr;
     if (o.census)
     {
@@ -531,6 +681,8 @@ int main(int argc, char **argv)
             if (o.gpuFrom != 0 || o.window != 0)
                 tracker.packet(gif);
             cpu.processGIFPacket(gif.data(), static_cast<uint32_t>(gif.size()));
+            if (nativeGs)
+                nativeGs->processGIFPacket(gif.data(), static_cast<uint32_t>(gif.size()));
             if (gpu)
                 gpu->gif(gif.data(), gif.size());
             // --draws V: inside the frame that ends at VBlank V, compare all
@@ -576,6 +728,53 @@ int main(int argc, char **argv)
                         number, number + o.window);
         }
         lastVBlank = number;
+        if (recorder)
+        {
+            // The frame recorded since the last VBlank goes to the renderer.
+            recorder->takeFrame(nativeFrame);
+            renderer->execute(nativeFrame);
+            native::Picture picture;
+            if (nativeArmed && renderer->takeSnapshot(640, 448, picture))
+            {
+                if (cpuSnapshots->take(cpuSnapshot))
+                {
+                    const pgs::View cpuView = pgs::frameBuffer(static_cast<uint32_t>(o.nativePage), 10, 0, 640, 448,
+                                                               cpuSnapshot);
+                    pgs::View nativeView = cpuView;
+                    nativeView.rgba = picture.rgba;
+                    std::printf("VBlank %" PRIu64 " (armed at %" PRIu64 "): frame buffer 0x%" PRIX64
+                                " before the first draw into 0x%" PRIX64 "\n",
+                                number, nativeArmedAt, o.nativePage, o.nativeTrigger);
+                    printDifference("CPU GS vs native", cpuView, pgs::compare(cpuView, nativeView));
+                    uint64_t alphaDiffering = 0;
+                    for (size_t i = 0; i < cpuView.rgba.size(); ++i)
+                        alphaDiffering += (cpuView.rgba[i] >> 24) != (nativeView.rgba[i] >> 24);
+                    std::printf("  alpha differs in %" PRIu64 " pixels; native: %s\n", alphaDiffering,
+                                renderer->statsLine().c_str());
+                    if (!o.dumpDir.empty())
+                    {
+                        const std::string stem = o.dumpDir + "/native" + std::to_string(number);
+                        pgs::writeBmp(stem + "_cpu.bmp", cpuView.width, cpuView.height, cpuView.rgba);
+                        pgs::writeBmp(stem + "_native.bmp", nativeView.width, nativeView.height, nativeView.rgba);
+                        pgs::writeBmp(stem + "_diff.bmp", cpuView.width, cpuView.height,
+                                      pgs::differenceMap(cpuView, nativeView));
+                    }
+                }
+                else
+                {
+                    std::printf("VBlank %" PRIu64 ": the native snapshot came without the CPU GS's\n", number);
+                }
+                nativeArmed = false;
+            }
+            if (!nativeArmed && o.every != 0 && number % o.every == 0 && number >= o.from)
+            {
+                cpuSnapshots->arm(static_cast<uint32_t>(o.nativeTrigger));
+                recorder->requestSnapshot(static_cast<uint32_t>(o.nativeTrigger), static_cast<uint32_t>(o.nativePage),
+                                          10);
+                nativeArmed = true;
+                nativeArmedAt = number;
+            }
+        }
         if (censusBackend && o.passesAt != 0)
         {
             if (number + 1 == o.passesAt)

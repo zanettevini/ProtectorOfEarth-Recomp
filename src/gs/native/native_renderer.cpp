@@ -1,0 +1,1186 @@
+// native_renderer.cpp: draws recorded GS frames with Vulkan through Granite (decision D19).
+//
+// WHAT IT DOES (native_renderer.h for the interface, findings/33 for what
+// the game asks of the GS)
+//   - Surfaces: one Vulkan image per GS buffer the game draws into, found
+//     by address. GS memory is organised in pages of 64 pixels wide (32
+//     lines for 32-bit and Z24/Z32 formats, 64 for 16-bit ones), FBW pages
+//     per row; a buffer whose address lies inside another one with the
+//     same width, a whole number of page rows further, is that buffer
+//     from a lower line (rowOffset). Colour surfaces are
+//     R16G16B16A16_SFLOAT holding RGB / 255 and alpha / 128 (prim.frag),
+//     depth surfaces D32_SFLOAT holding Z * 2^-32.
+//   - The tricks of findings/33 s.4: colour drawn at a depth surface's
+//     address writes that depth (the game's depth clear); a host upload
+//     into a surface's pages ends that surface (the pages hold the upload
+//     now).
+//   - Textures: a CPU copy of GS memory kept by replaying the uploads
+//     through a GSCpuBackend that never draws, decoded per texture (PSMCT32,
+//     PSMCT24, PSMCT16, PSMT8, PSMT4 with the CLUT) into a cache invalidated
+//     by uploads to the texture's pages. A texture at a colour surface's
+//     address samples that surface.
+//   - Pixels: GS blending as Vulkan blend factors (the alpha scale makes
+//     As a plain SRC_ALPHA, prim.frag), alpha test and AFAIL as one or two
+//     draws, depth test GEQUAL/GREATER/ALWAYS/NEVER, FBMSK as a colour
+//     write mask.
+//
+// NOT DONE YET (D19 steps 3-5): presentation (PMODE/DISPFB), dithering and
+// 16-bit quantisation of PSMCT16 buffers, fog, mipmaps, points and lines.
+
+#include "gs/native/native_renderer.h"
+
+#include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/ps2_gs_memory.h"
+
+#include "context.hpp"
+#include "device.hpp"
+#include "thread_id.hpp"
+
+#include "prim_frag.h"
+#include "prim_frag_tex.h"
+#include "prim_vert.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <unordered_map>
+
+namespace ben10::native
+{
+    namespace
+    {
+        constexpr uint32_t kVramBytes = 4u * 1024u * 1024u;
+        constexpr uint32_t kSurfaceLines = 512u; // PS2 lines kept per surface
+
+        // The push constants of prim_constants.glsl, same layout.
+        struct PushConstants
+        {
+            float scale[2];
+            float invTargetSize[2];
+            float rowOffset;
+            uint32_t flags;
+            float alphaRef;
+            float sourceScale;
+            float textureSize[2];
+            float regionMin[2];
+            float regionMax[2];
+            float sourceOffset[2];
+        };
+        static_assert(sizeof(PushConstants) == 64, "prim_constants.glsl layout");
+
+        constexpr uint32_t FLAG_ATE = 1u << 3;
+        constexpr uint32_t FLAG_ATST_INVERT = 1u << 4;
+        constexpr uint32_t FLAG_TFX_SHIFT = 5u;
+        constexpr uint32_t FLAG_TCC = 1u << 7;
+        constexpr uint32_t FLAG_FST = 1u << 8;
+        constexpr uint32_t FLAG_WMS_SHIFT = 9u;
+        constexpr uint32_t FLAG_WMT_SHIFT = 11u;
+        constexpr uint32_t FLAG_LINEAR = 1u << 13;
+        constexpr uint32_t FLAG_SOURCE_RT = 1u << 14;
+
+        bool isDepthPsm(uint32_t psm) { return psm == 0x30u || psm == 0x31u || psm == 0x32u || psm == 0x3Au; }
+        bool isIndexedPsm(uint32_t psm)
+        {
+            return psm == 0x13u || psm == 0x14u || psm == 0x1Bu || psm == 0x24u || psm == 0x2Cu;
+        }
+        // Lines per page for a buffer format (GS manual 8.1: 32-bit pages
+        // are 64x32, 16-bit 64x64).
+        uint32_t pageLines(uint32_t psm)
+        {
+            switch (psm)
+            {
+            case 0x02u: // CT16
+            case 0x0Au: // CT16S
+            case 0x32u: // Z16
+            case 0x3Au: // Z16S
+                return 64u;
+            default:
+                return 32u;
+            }
+        }
+
+        // The pages (2048-word units) an image of `width` x `height` pixels
+        // of format `psm` covers from block `block`, `bw` 64-pixel units
+        // wide: [first, end). Conservative (one page more). Page sizes in
+        // pixels (GS manual 8.1): 32-bit 64x32, 16-bit 64x64, PSMT8 128x64,
+        // PSMT4 128x128.
+        void pageRange(uint32_t block, uint32_t bw, uint32_t psm, uint32_t height, uint32_t &first, uint32_t &end)
+        {
+            uint32_t pageWidth = 64u, pageHeight = 32u;
+            switch (psm)
+            {
+            case 0x02u: case 0x0Au: case 0x32u: case 0x3Au: pageHeight = 64u; break;
+            case 0x13u: case 0x1Bu: pageWidth = 128u; pageHeight = 64u; break;
+            case 0x14u: case 0x24u: case 0x2Cu: pageWidth = 128u; pageHeight = 128u; break;
+            default: break;
+            }
+            const uint32_t perRow = std::max(1u, (std::max(1u, bw) * 64u) / pageWidth);
+            const uint32_t rows = (height + pageHeight - 1u) / pageHeight;
+            first = block / 32u;
+            end = first + rows * perRow + 1u;
+        }
+
+        float halfToFloat(uint16_t h)
+        {
+            const uint32_t sign = (h >> 15) & 1u;
+            const uint32_t exponent = (h >> 10) & 0x1Fu;
+            const uint32_t mantissa = h & 0x3FFu;
+            float value;
+            if (exponent == 0u)
+                value = std::ldexp(static_cast<float>(mantissa), -24);
+            else if (exponent == 31u)
+                value = mantissa ? NAN : INFINITY;
+            else
+                value = std::ldexp(static_cast<float>(mantissa | 0x400u), static_cast<int>(exponent) - 25);
+            return sign ? -value : value;
+        }
+
+        uint32_t toByte(float v) { return static_cast<uint32_t>(std::clamp(std::lround(v), 0l, 255l)); }
+
+        // Granite needs each shader's resource layout when SPIR-V
+        // reflection is not built in (paraLLEl-GS's standalone build).
+        Vulkan::ResourceLayout vertexLayout()
+        {
+            Vulkan::ResourceLayout layout;
+            layout.input_mask = 0x1Fu; // locations 0-4 (prim.vert)
+            layout.push_constant_size = sizeof(PushConstants);
+            return layout;
+        }
+        Vulkan::ResourceLayout fragmentLayout(bool textured)
+        {
+            Vulkan::ResourceLayout layout;
+            layout.output_mask = 1u;
+            layout.push_constant_size = sizeof(PushConstants);
+            if (textured)
+            {
+                layout.sets[0].sampled_image_mask = 1u; // set 0 binding 0: uTexture
+                layout.sets[0].fp_mask = 1u;
+                layout.sets[0].meta[0].array_size = 1;
+            }
+            return layout;
+        }
+
+        struct Surface
+        {
+            bool depth = false;
+            uint32_t base = 0;  // page
+            uint32_t fbw = 0;   // pages per row
+            uint32_t psm = 0;
+            uint32_t lines = kSurfaceLines;
+            uint32_t width = 0; // target pixels
+            uint32_t height = 0;
+            Vulkan::ImageHandle image;
+            uint32_t usedLines = 0;   // lines drawn into so far (for uploads that end it)
+            bool initialized = false; // cleared once before first use
+            bool sampled = false;     // in READ_ONLY_OPTIMAL (else ATTACHMENT_OPTIMAL)
+            uint64_t lastUse = 0;
+
+            uint32_t pages() const { return fbw * ((lines + pageLines(psm) - 1u) / pageLines(psm)); }
+            uint32_t usedPages() const { return fbw * ((usedLines + pageLines(psm) - 1u) / pageLines(psm)); }
+        };
+
+        struct DecodedTexture
+        {
+            Vulkan::ImageHandle image;
+            uint32_t firstPage = 0;
+            uint32_t endPage = 0;
+            uint64_t lastUse = 0;
+        };
+
+        class GraniteRenderer final : public Renderer
+        {
+        public:
+            bool init(const RendererOptions &options, std::string &error)
+            {
+                m_scale = std::max(0.25f, options.scale);
+                Util::register_thread_index(0);
+                if (!Vulkan::Context::init_loader(nullptr))
+                {
+                    error = "no Vulkan loader (vulkan-1.dll / libvulkan.so.1)";
+                    return false;
+                }
+                m_context = std::make_unique<Vulkan::Context>();
+                m_context->set_num_thread_indices(1);
+                if (!m_context->init_instance_and_device(nullptr, 0, nullptr, 0, 0))
+                {
+                    error = "no usable Vulkan device";
+                    return false;
+                }
+                m_device = std::make_unique<Vulkan::Device>();
+                m_device->set_context(*m_context);
+                m_device->init_frame_contexts(3);
+
+                const Vulkan::ResourceLayout vertex = vertexLayout();
+                const Vulkan::ResourceLayout fragment = fragmentLayout(false);
+                const Vulkan::ResourceLayout fragmentTex = fragmentLayout(true);
+                m_program = m_device->request_program(kPrimVert, sizeof(kPrimVert), kPrimFrag, sizeof(kPrimFrag),
+                                                      &vertex, &fragment);
+                m_programTextured = m_device->request_program(kPrimVert, sizeof(kPrimVert), kPrimFragTextured,
+                                                              sizeof(kPrimFragTextured), &vertex, &fragmentTex);
+                if (!m_program || !m_programTextured)
+                {
+                    error = "the native renderer's shaders did not load";
+                    return false;
+                }
+
+                // The renderer's own copy of GS memory, written by replaying
+                // the uploads through PS2Recomp's CPU backend (its swizzling).
+                m_vram.assign(kVramBytes, 0u);
+                m_memory = std::make_unique<GSCpuBackend>();
+                m_memory->Initialize(m_vram.data(), kVramBytes);
+
+                const auto &props = m_device->get_gpu_properties();
+                char text[256];
+                std::snprintf(text, sizeof(text), "%s, Vulkan %u.%u.%u, scale %.2f", props.deviceName,
+                              VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+                              VK_API_VERSION_PATCH(props.apiVersion), m_scale);
+                m_description = text;
+                return true;
+            }
+
+            ~GraniteRenderer() override
+            {
+                if (m_device)
+                    m_device->wait_idle();
+                m_surfaces.clear();
+                m_textures.clear();
+            }
+
+            std::string description() const override { return m_description; }
+
+            void execute(const Frame &frame) override
+            {
+                ++m_frameNumber;
+                m_cmd = m_device->request_command_buffer();
+                for (const Command &c : frame.commands)
+                {
+                    switch (c.kind)
+                    {
+                    case Command::Kind::Draw:
+                        draw(frame, c);
+                        break;
+                    case Command::Kind::Transfer:
+                        endPass();
+                        m_memory->BeginTransfer(c.transfer);
+                        uploadTouches(c.transfer);
+                        break;
+                    case Command::Kind::TransferData:
+                        m_memory->UploadImage(frame.data.data() + c.first, c.count);
+                        break;
+                    case Command::Kind::Clut:
+                        loadClut(c.tex0, c.texclut);
+                        break;
+                    case Command::Kind::TextureFlush:
+                        break; // textures are invalidated by the uploads themselves
+                    case Command::Kind::Snapshot:
+                        snapshot(c.snapshotPage, c.snapshotFbw);
+                        break;
+                    }
+                }
+                endPass();
+                if (m_snapshotPending && !m_snapshotFence)
+                    m_device->submit(m_cmd, &m_snapshotFence);
+                else
+                    m_device->submit(m_cmd);
+                m_cmd.reset();
+                m_device->next_frame_context();
+                evictUnused();
+            }
+
+            bool takeSnapshot(uint32_t width, uint32_t height, Picture &out) override
+            {
+                if (!m_snapshotPending || !m_snapshotFence)
+                    return false;
+                m_snapshotFence->wait();
+                m_snapshotFence.reset();
+                m_snapshotPending = false;
+                const auto *halfs = static_cast<const uint16_t *>(
+                    m_device->map_host_buffer(*m_snapshotBuffer, Vulkan::MEMORY_ACCESS_READ_BIT));
+                out.width = width;
+                out.height = height;
+                out.rgba.assign(size_t(width) * height, 0u);
+                for (uint32_t y = 0; y < height; ++y)
+                    for (uint32_t x = 0; x < width; ++x)
+                    {
+                        // The centre sample of PS2 pixel (x, y).
+                        const uint32_t sx = std::min(m_snapshotWidth - 1u, uint32_t((x + 0.5f) * m_scale));
+                        const uint32_t sy = std::min(m_snapshotHeight - 1u, uint32_t((y + 0.5f) * m_scale));
+                        const uint16_t *p = halfs + (size_t(sy) * m_snapshotWidth + sx) * 4u;
+                        const uint32_t r = toByte(halfToFloat(p[0]) * 255.0f);
+                        const uint32_t g = toByte(halfToFloat(p[1]) * 255.0f);
+                        const uint32_t b = toByte(halfToFloat(p[2]) * 255.0f);
+                        const uint32_t a = toByte(halfToFloat(p[3]) * 128.0f);
+                        out.rgba[size_t(y) * width + x] = r | (g << 8) | (b << 16) | (a << 24);
+                    }
+                m_device->unmap_host_buffer(*m_snapshotBuffer, Vulkan::MEMORY_ACCESS_READ_BIT);
+                return true;
+            }
+
+            std::string statsLine() const override
+            {
+                char text[512];
+                std::snprintf(text, sizeof(text),
+                              "%llu draws, %llu passes, %zu surfaces, %zu textures (%llu decoded), %llu depth "
+                              "clears drawn as colour, %llu draws without their depth buffer, %llu blend "
+                              "equations approximated, %llu feedback draws skipped",
+                              static_cast<unsigned long long>(m_stats.draws),
+                              static_cast<unsigned long long>(m_stats.passes), m_surfaces.size(), m_textures.size(),
+                              static_cast<unsigned long long>(m_stats.decoded),
+                              static_cast<unsigned long long>(m_stats.colourIntoDepth),
+                              static_cast<unsigned long long>(m_stats.depthMismatch),
+                              static_cast<unsigned long long>(m_stats.blendApproximated),
+                              static_cast<unsigned long long>(m_stats.feedback));
+                return text;
+            }
+
+        private:
+            // ---- surfaces ------------------------------------------------
+
+            // The surface holding page `page` of a buffer `fbw` pages wide,
+            // and the PS2 line where the buffer starts in it.
+            // `lines`: how many lines from `page` the caller needs; a
+            // surface that cannot hold them from there does not match. A
+            // surface starting exactly at `page` is preferred.
+            Surface *findSurface(uint32_t page, uint32_t fbw, uint32_t &rowOffset, uint32_t lines = 1u)
+            {
+                Surface *best = nullptr;
+                bool bestExact = false;
+                for (auto &s : m_surfaces)
+                {
+                    if (s->fbw != fbw || page < s->base)
+                        continue;
+                    const uint32_t delta = page - s->base;
+                    if (delta % std::max(1u, fbw) != 0u || delta >= s->pages())
+                        continue;
+                    const uint32_t offset = (delta / std::max(1u, fbw)) * pageLines(s->psm);
+                    if (offset + lines > s->lines)
+                        continue;
+                    const bool exact = delta == 0u;
+                    if (!best || (exact && !bestExact) || (exact == bestExact && s->lastUse > best->lastUse))
+                    {
+                        best = s.get();
+                        bestExact = exact;
+                        rowOffset = offset;
+                    }
+                }
+                return best;
+            }
+
+            Surface *createSurface(bool depth, uint32_t page, uint32_t fbw, uint32_t psm)
+            {
+                auto s = std::make_unique<Surface>();
+                s->depth = depth;
+                s->base = page;
+                s->fbw = std::max(1u, fbw);
+                s->psm = psm;
+                s->width = std::max(1u, uint32_t(std::lround(s->fbw * 64u * m_scale)));
+                s->height = std::max(1u, uint32_t(std::lround(kSurfaceLines * m_scale)));
+                auto info = Vulkan::ImageCreateInfo::render_target(
+                    s->width, s->height, depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT);
+                if (!depth)
+                    info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+                s->image = m_device->create_image(info);
+                s->lastUse = m_frameNumber;
+                m_surfaces.push_back(std::move(s));
+                return m_surfaces.back().get();
+            }
+
+            void removeSurface(Surface *surface)
+            {
+                endPass();
+                m_surfaces.erase(std::remove_if(m_surfaces.begin(), m_surfaces.end(),
+                                                [&](const std::unique_ptr<Surface> &s) { return s.get() == surface; }),
+                                 m_surfaces.end());
+            }
+
+            // Surfaces not used for a while are let go (a buffer the game no
+            // longer draws into).
+            void evictUnused()
+            {
+                const uint64_t now = m_frameNumber;
+                m_surfaces.erase(std::remove_if(m_surfaces.begin(), m_surfaces.end(),
+                                                [&](const std::unique_ptr<Surface> &s) { return now - s->lastUse > 600u; }),
+                                 m_surfaces.end());
+                for (auto it = m_textures.begin(); it != m_textures.end();)
+                {
+                    if (now - it->second.lastUse > 120u)
+                        it = m_textures.erase(it);
+                    else
+                        ++it;
+                }
+            }
+
+            void ensureAttachment(Surface &s)
+            {
+                if (!s.sampled)
+                    return;
+                m_cmd->image_barrier(*s.image, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+                                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                     VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                s.sampled = false;
+            }
+
+            void ensureSampled(Surface &s)
+            {
+                if (s.sampled)
+                    return;
+                if (!s.initialized)
+                    initializeSurface(s);
+                m_cmd->image_barrier(*s.image, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+                                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                s.sampled = true;
+            }
+
+            // A surface's first use clears it (GS memory starts as zeros
+            // here, as in the CPU GS).
+            void initializeSurface(Surface &s)
+            {
+                Vulkan::RenderPassInfo rp;
+                if (s.depth)
+                {
+                    rp.depth_stencil = &s.image->get_view();
+                    rp.op_flags = Vulkan::RENDER_PASS_OP_CLEAR_DEPTH_STENCIL_BIT |
+                                  Vulkan::RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
+                    rp.clear_depth_stencil.depth = 0.0f;
+                }
+                else
+                {
+                    rp.num_color_attachments = 1;
+                    rp.color_attachments[0] = &s.image->get_view();
+                    rp.clear_attachments = 1u;
+                    rp.store_attachments = 1u;
+                }
+                m_cmd->begin_render_pass(rp);
+                m_cmd->end_render_pass();
+                s.initialized = true;
+            }
+
+            // ---- passes --------------------------------------------------
+
+            void beginPass(Surface *color, Surface *depth)
+            {
+                if (m_passOpen && color == m_passColor && depth == m_passDepth)
+                    return;
+                endPass();
+                for (Surface *s : {color, depth})
+                {
+                    if (!s)
+                        continue;
+                    ensureAttachment(*s);
+                    if (!s->initialized)
+                        initializeSurface(*s);
+                }
+                Vulkan::RenderPassInfo rp;
+                if (color)
+                {
+                    rp.num_color_attachments = 1;
+                    rp.color_attachments[0] = &color->image->get_view();
+                    rp.load_attachments = 1u;
+                    rp.store_attachments = 1u;
+                }
+                if (depth)
+                {
+                    rp.depth_stencil = &depth->image->get_view();
+                    rp.op_flags = Vulkan::RENDER_PASS_OP_LOAD_DEPTH_STENCIL_BIT |
+                                  Vulkan::RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
+                }
+                m_cmd->begin_render_pass(rp);
+                m_passOpen = true;
+                m_passColor = color;
+                m_passDepth = depth;
+                m_passWidth = color ? color->width : depth->width;
+                m_passHeight = color ? color->height : depth->height;
+                ++m_stats.passes;
+            }
+
+            void endPass()
+            {
+                if (!m_passOpen)
+                    return;
+                m_cmd->end_render_pass();
+                m_passOpen = false;
+                m_passColor = nullptr;
+                m_passDepth = nullptr;
+            }
+
+            // ---- GS memory -----------------------------------------------
+
+            // Pages a host-to-local transfer writes (conservative).
+            void uploadTouches(const GSTransferCommand &t)
+            {
+                uint32_t firstPage = 0, endPage = 0;
+                pageRange(t.bitbltbuf.dbp, t.bitbltbuf.dbw, t.bitbltbuf.dpsm,
+                          uint32_t(t.trxpos.dsay) + std::max<uint32_t>(1u, t.trxreg.rrh), firstPage, endPage);
+                // The pages now hold the upload: a colour surface drawn
+                // there ends (a depth surface stays: the game uploads
+                // pictures into the depth buffer's memory between 3D frames
+                // and clears it before the next, findings/33 s.4).
+                for (size_t i = 0; i < m_surfaces.size();)
+                {
+                    Surface &s = *m_surfaces[i];
+                    if (firstPage < s.base + s.usedPages() && endPage > s.base && !s.depth)
+                    {
+                        removeSurface(&s);
+                        continue;
+                    }
+                    ++i;
+                }
+                for (auto it = m_textures.begin(); it != m_textures.end();)
+                {
+                    if (firstPage < it->second.endPage && endPage > it->second.firstPage)
+                        it = m_textures.erase(it);
+                    else
+                        ++it;
+                }
+            }
+
+            // CLD (GS manual 7.2, TEX0): when a CLUT load happens; CBP0/1
+            // remember the last loaded address for the compare modes.
+            void loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+            {
+                switch (tex0.cld)
+                {
+                case 1u:
+                    break;
+                case 2u:
+                    m_clutCbp[0] = tex0.cbp;
+                    break;
+                case 3u:
+                    m_clutCbp[1] = tex0.cbp;
+                    break;
+                case 4u:
+                    if (m_clutCbp[0] == tex0.cbp)
+                        return;
+                    m_clutCbp[0] = tex0.cbp;
+                    break;
+                case 5u:
+                    if (m_clutCbp[1] == tex0.cbp)
+                        return;
+                    m_clutCbp[1] = tex0.cbp;
+                    break;
+                default:
+                    return;
+                }
+                const bool fourBit = tex0.psm == 0x14u || tex0.psm == 0x24u || tex0.psm == 0x2Cu;
+                const bool sixteenBit = tex0.cpsm == 0x02u || tex0.cpsm == 0x0Au;
+                const uint32_t entries = fourBit ? 16u : 256u;
+                m_pageCache.Invalidate();
+                // CSA in units of 16 entries (32-bit CLUTs: 0-15).
+                const uint32_t start = (uint32_t(tex0.csa) & (sixteenBit ? 0x1Fu : 0x0Fu)) * 16u;
+                for (uint32_t i = 0; i < entries; ++i)
+                {
+                    uint32_t x, y, width = 1u;
+                    if (tex0.csm == 0u)
+                    {
+                        // CSM1: the CLUT is a 16x16 (or 8x2) block with
+                        // entries 8-15 and 16-23 of each 32 swapped.
+                        const uint32_t swizzled = fourBit ? i : ((i & ~0x18u) | ((i & 0x08u) << 1u) | ((i & 0x10u) >> 1u));
+                        x = fourBit ? (swizzled & 7u) : (swizzled & 15u);
+                        y = fourBit ? (swizzled >> 3u) : (swizzled >> 4u);
+                    }
+                    else
+                    {
+                        // CSM2: a line at COU, COV in a buffer CBW wide.
+                        width = texclut.cbw ? texclut.cbw : 1u;
+                        x = uint32_t(texclut.cou) * 16u + i;
+                        y = texclut.cov;
+                    }
+                    const uint32_t raw = GSMem::ReadTexture(m_pageCache, m_vram.data(), tex0.cpsm, tex0.cbp, width, x, y);
+                    m_clut[(start + i) & 0x1FFu] = sixteenBit ? expand16(raw, 0u) : raw;
+                    m_clutIsSixteen = sixteenBit;
+                }
+                m_pageCache.Invalidate();
+                ++m_clutGeneration;
+            }
+
+            // A 16-bit texel (or CLUT entry) as 32-bit RGBA; alpha from TEXA
+            // later (A bit kept in bit 31 here).
+            static uint32_t expand16(uint32_t c, uint32_t)
+            {
+                const uint32_t r = (c & 0x1Fu) << 3;
+                const uint32_t g = ((c >> 5) & 0x1Fu) << 3;
+                const uint32_t b = ((c >> 10) & 0x1Fu) << 3;
+                return r | (g << 8) | (b << 16) | ((c & 0x8000u) ? 0x80000000u : 0u);
+            }
+
+            // The texture for a draw, decoded from GS memory (cached).
+            Vulkan::ImageHandle texture(const DrawKey &k)
+            {
+                const GSTex0Reg &t = k.tex0;
+                const uint32_t w = 1u << std::min<uint32_t>(t.tw, 10u);
+                const uint32_t h = 1u << std::min<uint32_t>(t.th, 10u);
+                // Key: address, format, size, width, TEXA, and the CLUT
+                // load it uses (indexed formats).
+                uint64_t hash = 1469598103934665603ull;
+                auto mix = [&](uint64_t v) { hash = (hash ^ v) * 1099511628211ull; };
+                mix(t.tbp0);
+                mix(t.tbw);
+                mix(t.psm);
+                mix(w);
+                mix(h);
+                mix(t.tcc);
+                mix(k.ta0 | (k.ta1 << 8) | (k.aem << 16));
+                if (isIndexedPsm(t.psm))
+                {
+                    mix(m_clutGeneration);
+                    mix(t.csa);
+                    mix(t.cpsm);
+                }
+                auto found = m_textures.find(hash);
+                if (found != m_textures.end())
+                {
+                    found->second.lastUse = m_frameNumber;
+                    return found->second.image;
+                }
+                std::vector<uint32_t> texels(size_t(w) * h);
+                const uint32_t bw = std::max<uint32_t>(1u, t.tbw);
+                m_pageCache.Invalidate();
+                for (uint32_t y = 0; y < h; ++y)
+                    for (uint32_t x = 0; x < w; ++x)
+                    {
+                        const uint32_t raw = GSMem::ReadTexture(m_pageCache, m_vram.data(), t.psm, t.tbp0, bw, x, y);
+                        texels[size_t(y) * w + x] = decodeTexel(raw, k);
+                    }
+                auto info = Vulkan::ImageCreateInfo::immutable_2d_image(w, h, VK_FORMAT_R8G8B8A8_UNORM);
+                Vulkan::ImageInitialData initial = {texels.data(), 0, 0};
+                DecodedTexture decoded;
+                decoded.image = m_device->create_image(info, &initial);
+                pageRange(t.tbp0, bw, t.psm, h, decoded.firstPage, decoded.endPage);
+                decoded.lastUse = m_frameNumber;
+                ++m_stats.decoded;
+                m_textures[hash] = decoded;
+                return decoded.image;
+            }
+
+            // A texel as GS RGBA (0-255), with TEXA for formats without a
+            // full alpha (GS manual 7.2 "TEXA").
+            uint32_t decodeTexel(uint32_t raw, const DrawKey &k) const
+            {
+                const uint32_t psm = k.tex0.psm;
+                uint32_t c;
+                bool sixteen = false;
+                bool twentyFour = false;
+                if (isIndexedPsm(psm))
+                {
+                    c = m_clut[(raw + (k.tex0.csa & 0x0Fu) * 16u * (psm == 0x13u || psm == 0x1Bu ? 0u : 1u)) & 0x1FFu];
+                    sixteen = m_clutIsSixteen;
+                    twentyFour = k.tex0.cpsm == 0x01u;
+                }
+                else if (psm == 0x02u || psm == 0x0Au)
+                {
+                    c = expand16(raw, 0u);
+                    sixteen = true;
+                }
+                else
+                {
+                    c = raw;
+                    twentyFour = psm == 0x01u;
+                }
+                if (sixteen)
+                {
+                    const bool aBit = (c & 0x80000000u) != 0u;
+                    const uint32_t rgb = c & 0x00FFFFFFu;
+                    const uint32_t a = aBit ? k.ta1 : ((k.aem && rgb == 0u) ? 0u : k.ta0);
+                    return rgb | (a << 24);
+                }
+                if (twentyFour)
+                {
+                    const uint32_t rgb = c & 0x00FFFFFFu;
+                    const uint32_t a = (k.aem && rgb == 0u) ? 0u : k.ta0;
+                    return rgb | (a << 24);
+                }
+                return c;
+            }
+
+            // ---- drawing -------------------------------------------------
+
+            struct BlendSetup
+            {
+                bool enable = false;
+                VkBlendFactor src = VK_BLEND_FACTOR_ONE;
+                VkBlendFactor dst = VK_BLEND_FACTOR_ZERO;
+                VkBlendOp op = VK_BLEND_OP_ADD;
+                float constant = 1.0f;
+            };
+
+            // (A - B) * C + D (GS manual 7.2 "ALPHA"): A, B, D are Cs, Cd
+            // or 0, C is As, Ad or FIX (128 = 1.0). The colour target holds
+            // alpha / 128, so As and Ad are SRC_ALPHA and DST_ALPHA.
+            BlendSetup blend(const DrawKey &k)
+            {
+                BlendSetup b;
+                if (!k.abe)
+                    return b;
+                const uint32_t A = k.alpha & 3u, B = (k.alpha >> 2) & 3u, C = (k.alpha >> 4) & 3u,
+                               D = (k.alpha >> 6) & 3u;
+                b.enable = true;
+                b.constant = static_cast<float>((k.alpha >> 32) & 0xFFu) / 128.0f;
+                const VkBlendFactor c = C == 0u ? VK_BLEND_FACTOR_SRC_ALPHA
+                                        : C == 1u ? VK_BLEND_FACTOR_DST_ALPHA
+                                                  : VK_BLEND_FACTOR_CONSTANT_ALPHA;
+                const VkBlendFactor oneMinusC = C == 0u ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+                                                : C == 1u ? VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA
+                                                          : VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+                constexpr uint32_t Cs = 0u, Cd = 1u, Z = 2u;
+                auto set = [&](VkBlendFactor src, VkBlendFactor dst, VkBlendOp op) {
+                    b.src = src;
+                    b.dst = dst;
+                    b.op = op;
+                };
+                if (A == B || (A == Z && B == 3u) || (A == 3u && B == Z))
+                {
+                    // (x - x) * C + D = D
+                    set(D == Cs ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO,
+                        D == Cd ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+                }
+                else if (A == Cs && B == Cd)
+                {
+                    if (D == Cd)
+                        set(c, oneMinusC, VK_BLEND_OP_ADD);
+                    else if (D == Z)
+                        set(c, c, VK_BLEND_OP_SUBTRACT);
+                    else
+                    {
+                        set(c, oneMinusC, VK_BLEND_OP_ADD); // Cs*(1+C) - Cd*C: approximated
+                        ++m_stats.blendApproximated;
+                    }
+                }
+                else if (A == Cs && B == Z)
+                {
+                    if (D == Cd)
+                        set(c, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
+                    else if (D == Z)
+                        set(c, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+                    else
+                    {
+                        set(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD); // Cs*(1+C): approximated
+                        ++m_stats.blendApproximated;
+                    }
+                }
+                else if (A == Cd && B == Cs)
+                {
+                    if (D == Cs)
+                        set(oneMinusC, c, VK_BLEND_OP_ADD);
+                    else if (D == Z)
+                        set(c, c, VK_BLEND_OP_REVERSE_SUBTRACT);
+                    else
+                    {
+                        set(VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD); // approximated
+                        ++m_stats.blendApproximated;
+                    }
+                }
+                else if (A == Cd && B == Z)
+                {
+                    if (D == Cs)
+                        set(VK_BLEND_FACTOR_ONE, c, VK_BLEND_OP_ADD);
+                    else if (D == Z)
+                        set(VK_BLEND_FACTOR_ZERO, c, VK_BLEND_OP_ADD);
+                    else
+                    {
+                        set(VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD); // Cd*(1+C): approximated
+                        ++m_stats.blendApproximated;
+                    }
+                }
+                else if (A == Z && B == Cs)
+                {
+                    if (D == Cd)
+                        set(c, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_REVERSE_SUBTRACT);
+                    else if (D == Cs)
+                        set(oneMinusC, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+                    else
+                        set(VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+                }
+                else if (A == Z && B == Cd)
+                {
+                    if (D == Cs)
+                        set(VK_BLEND_FACTOR_ONE, c, VK_BLEND_OP_SUBTRACT);
+                    else if (D == Cd)
+                        set(VK_BLEND_FACTOR_ZERO, oneMinusC, VK_BLEND_OP_ADD);
+                    else
+                        set(VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+                }
+                else
+                {
+                    ++m_stats.blendApproximated; // reserved values
+                }
+                return b;
+            }
+
+            void setVertexFormat()
+            {
+                m_cmd->set_vertex_attrib(0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, x));
+                m_cmd->set_vertex_attrib(1, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, depth));
+                m_cmd->set_vertex_attrib(2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, rgba));
+                m_cmd->set_vertex_attrib(3, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, s));
+                m_cmd->set_vertex_attrib(4, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, u));
+            }
+
+            // Uploads `count` vertices and draws them; `depthFromColour`
+            // replaces each vertex's depth by its colour read as a depth
+            // value of format `zpsm` (colour drawn at a depth buffer's
+            // address).
+            void emit(const Vertex *vertices, uint32_t count, bool depthFromColour, uint32_t zpsm)
+            {
+                auto *dst = static_cast<Vertex *>(m_cmd->allocate_vertex_data(0, count * sizeof(Vertex), sizeof(Vertex)));
+                std::memcpy(dst, vertices, count * sizeof(Vertex));
+                if (depthFromColour)
+                {
+                    for (uint32_t i = 0; i < count; ++i)
+                    {
+                        uint64_t z = dst[i].rgba;
+                        if (zpsm == 0x31u)
+                            z &= 0xFFFFFFu;
+                        else if (zpsm == 0x32u || zpsm == 0x3Au)
+                            z &= 0xFFFFu;
+                        dst[i].depth = static_cast<float>(double(z) * (1.0 / 4294967296.0));
+                    }
+                }
+                m_cmd->draw(count);
+            }
+
+            void setScissor(const DrawKey &k, uint32_t rowOffset)
+            {
+                const float s = m_scale;
+                int32_t x0 = int32_t(std::floor(k.scissorX0 * s));
+                int32_t y0 = int32_t(std::floor((k.scissorY0 + rowOffset) * s));
+                int32_t x1 = int32_t(std::ceil((k.scissorX1 + 1u) * s));
+                int32_t y1 = int32_t(std::ceil((k.scissorY1 + 1u + rowOffset) * s));
+                x0 = std::clamp<int32_t>(x0, 0, int32_t(m_passWidth));
+                y0 = std::clamp<int32_t>(y0, 0, int32_t(m_passHeight));
+                x1 = std::clamp<int32_t>(x1, x0, int32_t(m_passWidth));
+                y1 = std::clamp<int32_t>(y1, y0, int32_t(m_passHeight));
+                m_cmd->set_scissor({{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}});
+            }
+
+            void draw(const Frame &frame, const Command &c)
+            {
+                const DrawKey &k = frame.keys[c.key];
+                const Vertex *vertices = frame.vertices.data() + c.first;
+                ++m_stats.draws;
+
+                const uint64_t test = k.test;
+                const bool zte = (test >> 16) & 1u;
+                const uint32_t ztst = (test >> 17) & 3u;
+                const bool depthWrite = zte && !k.zmsk;
+                const bool depthTest = zte && ztst != 1u;
+                const bool needDepth = depthWrite || depthTest;
+
+                // Colour target. Colour at a depth buffer's address writes
+                // that depth buffer (the game's depth clear, findings/33 s.4).
+                uint32_t colourRow = 0;
+                Surface *colour = findSurface(k.fbp, k.fbw, colourRow, k.scissorY1 + 1u);
+                const bool writesColour = k.fbmsk != 0xFFFFFFFFu;
+                if (colour && colour->depth)
+                {
+                    ++m_stats.colourIntoDepth;
+                    colour->lastUse = m_frameNumber;
+                    Surface *target = colour;
+                    beginPass(nullptr, target);
+                    prepareDraw(k, target, colourRow, false, false);
+                    m_cmd->set_depth_test(true, true);
+                    m_cmd->set_depth_compare(VK_COMPARE_OP_ALWAYS);
+                    m_cmd->set_color_write_mask(0u);
+                    emit(vertices, c.count, true, target->psm);
+                    // The draw's own depth write, if any, follows below
+                    // without a colour target.
+                    if (!depthWrite)
+                        return;
+                    colour = nullptr;
+                }
+                else if (!colour && writesColour)
+                {
+                    colour = createSurface(false, k.fbp, k.fbw, k.fpsm);
+                    colourRow = 0;
+                }
+                if (colour)
+                    colour->lastUse = m_frameNumber;
+
+                // Depth buffer.
+                Surface *depth = nullptr;
+                uint32_t depthRow = 0;
+                if (needDepth)
+                {
+                    depth = findSurface(k.zbp, k.fbw, depthRow, k.scissorY1 + 1u);
+                    if (depth && !depth->depth)
+                    {
+                        // A depth buffer first seen as colour (its clear came
+                        // before the first frame's 3D): it is depth now, from
+                        // the same address.
+                        const uint32_t base = depth->base;
+                        if (colour == depth)
+                            colour = nullptr;
+                        removeSurface(depth);
+                        depth = createSurface(true, base, k.fbw, k.zpsm);
+                    }
+                    if (!depth)
+                    {
+                        depth = createSurface(true, k.zbp, k.fbw, k.zpsm);
+                        depthRow = 0;
+                    }
+                    depth->lastUse = m_frameNumber;
+                    if (colour && (colourRow != depthRow || colour->width != depth->width ||
+                                   colour->height != depth->height))
+                    {
+                        // Colour and depth must share pixel positions in one
+                        // pass: not the case here.
+                        ++m_stats.depthMismatch;
+                        depth = nullptr;
+                    }
+                }
+                if (!colour && !depth)
+                    return;
+                if (depth)
+                    depth->usedLines = std::min(depth->lines, std::max(depth->usedLines, k.scissorY1 + 1u + depthRow));
+
+                // A texture that is a colour surface is sampled from it.
+                Surface *sourceSurface = nullptr;
+                uint32_t sourceRow = 0;
+                if (k.tme && (k.tex0.tbp0 % 32u) == 0u)
+                {
+                    sourceSurface = findSurface(k.tex0.tbp0 / 32u, k.tex0.tbw, sourceRow);
+                    if (sourceSurface && sourceSurface->depth)
+                        sourceSurface = nullptr;
+                    if (sourceSurface && (sourceSurface == colour))
+                    {
+                        // Reading the buffer being drawn: needs a copy (not done).
+                        ++m_stats.feedback;
+                        return;
+                    }
+                }
+                Vulkan::ImageHandle decoded;
+                if (k.tme && !sourceSurface)
+                    decoded = texture(k);
+                if (sourceSurface && !sourceSurface->sampled)
+                {
+                    endPass();
+                    ensureSampled(*sourceSurface);
+                }
+
+                beginPass(colour, depth);
+                const uint32_t row = colour ? colourRow : depthRow;
+                prepareDraw(k, colour ? colour : depth, row, k.tme != 0u, sourceSurface != nullptr);
+                if (k.tme)
+                {
+                    if (sourceSurface)
+                        m_cmd->set_texture(0, 0, sourceSurface->image->get_view(), Vulkan::StockSampler::NearestClamp);
+                    else
+                        m_cmd->set_texture(0, 0, decoded->get_view(), Vulkan::StockSampler::NearestClamp);
+                    setTexturePush(k, sourceSurface, sourceRow);
+                }
+
+                // Pipeline state: depth, blend, colour mask.
+                m_cmd->set_depth_test(depth != nullptr, depth != nullptr && depthWrite);
+                static const VkCompareOp kZtst[4] = {VK_COMPARE_OP_NEVER, VK_COMPARE_OP_ALWAYS,
+                                                     VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_GREATER};
+                m_cmd->set_depth_compare(depthTest ? kZtst[ztst] : VK_COMPARE_OP_ALWAYS);
+                const BlendSetup b = blend(k);
+                m_cmd->set_blend_enable(b.enable);
+                if (b.enable)
+                {
+                    // Alpha is written as As, unblended (the GS writes the
+                    // source alpha).
+                    m_cmd->set_blend_factors(b.src, VK_BLEND_FACTOR_ONE, b.dst, VK_BLEND_FACTOR_ZERO);
+                    m_cmd->set_blend_op(b.op, VK_BLEND_OP_ADD);
+                    const float constants[4] = {b.constant, b.constant, b.constant, b.constant};
+                    m_cmd->set_blend_constants(constants);
+                }
+                uint32_t mask = 0xFu;
+                if (!colour)
+                    mask = 0u;
+                else
+                {
+                    // FBMSK: a channel whose 8 bits are all masked is not
+                    // written; CT24 has no alpha.
+                    for (uint32_t ch = 0; ch < 4; ++ch)
+                        if (((k.fbmsk >> (ch * 8u)) & 0xFFu) == 0xFFu)
+                            mask &= ~(1u << ch);
+                    if (k.fpsm == 0x01u)
+                        mask &= ~8u;
+                }
+                m_cmd->set_color_write_mask(mask);
+
+                // Alpha test (TEST ATE/ATST/AREF/AFAIL): one draw, or two
+                // when failing pixels still write something.
+                const bool ate = test & 1u;
+                const uint32_t afail = (test >> 12) & 3u;
+                if (!ate || ((test >> 1) & 7u) == 1u)
+                {
+                    pushFlags(0u, 0.0f);
+                    emit(vertices, c.count, false, 0u);
+                    return;
+                }
+                const uint32_t atstFlags = FLAG_ATE | ((test >> 1) & 7u);
+                const float aref = static_cast<float>((test >> 4) & 0xFFu);
+                pushFlags(atstFlags, aref);
+                emit(vertices, c.count, false, 0u);
+                if (afail == 0u)
+                    return; // KEEP: failing pixels write nothing
+                // The failing pixels: FB_ONLY writes colour without depth,
+                // ZB_ONLY depth without colour, RGB_ONLY colour without
+                // alpha or depth.
+                if (afail == 1u)
+                    m_cmd->set_depth_test(depth != nullptr, false);
+                else if (afail == 2u)
+                    m_cmd->set_color_write_mask(0u);
+                else
+                {
+                    m_cmd->set_depth_test(depth != nullptr, false);
+                    m_cmd->set_color_write_mask(mask & 7u);
+                }
+                pushFlags(atstFlags | FLAG_ATST_INVERT, aref);
+                emit(vertices, c.count, false, 0u);
+            }
+
+            void prepareDraw(const DrawKey &k, Surface *target, uint32_t rowOffset, bool textured, bool)
+            {
+                target->usedLines = std::min(target->lines, std::max(target->usedLines, k.scissorY1 + 1u + rowOffset));
+                m_cmd->set_opaque_state();
+                m_cmd->set_cull_mode(VK_CULL_MODE_NONE);
+                m_cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+                m_cmd->set_program(textured ? m_programTextured : m_program);
+                setVertexFormat();
+                setScissor(k, rowOffset);
+                std::memset(&m_push, 0, sizeof(m_push));
+                m_push.scale[0] = m_scale;
+                m_push.scale[1] = m_scale;
+                m_push.invTargetSize[0] = 1.0f / float(target->width);
+                m_push.invTargetSize[1] = 1.0f / float(target->height);
+                m_push.rowOffset = float(rowOffset);
+                m_push.sourceScale = 1.0f;
+                m_pushBaseFlags = 0u;
+            }
+
+            void setTexturePush(const DrawKey &k, const Surface *source, uint32_t sourceRow)
+            {
+                const GSTex0Reg &t = k.tex0;
+                m_push.textureSize[0] = float(1u << std::min<uint32_t>(t.tw, 10u));
+                m_push.textureSize[1] = float(1u << std::min<uint32_t>(t.th, 10u));
+                // CLAMP (GS manual 7.2): MINU 4-13, MAXU 14-23, MINV 24-33,
+                // MAXV 34-43.
+                m_push.regionMin[0] = float((k.clamp >> 4) & 0x3FFu);
+                m_push.regionMax[0] = float((k.clamp >> 14) & 0x3FFu);
+                m_push.regionMin[1] = float((k.clamp >> 24) & 0x3FFu);
+                m_push.regionMax[1] = float((k.clamp >> 34) & 0x3FFu);
+                uint32_t flags = (uint32_t(t.tfx) << FLAG_TFX_SHIFT) | (t.tcc ? FLAG_TCC : 0u) |
+                                 (k.fst ? FLAG_FST : 0u) | (uint32_t(k.clamp & 3u) << FLAG_WMS_SHIFT) |
+                                 (uint32_t((k.clamp >> 2) & 3u) << FLAG_WMT_SHIFT);
+                // TEX1 MMAG (bit 5): bilinear when magnifying; the PS2's
+                // minification filters come with mipmaps (D19 step 4).
+                if ((k.tex1 >> 5) & 1u)
+                    flags |= FLAG_LINEAR;
+                if (source)
+                {
+                    flags |= FLAG_SOURCE_RT;
+                    m_push.sourceScale = m_scale;
+                    m_push.sourceOffset[1] = float(sourceRow);
+                }
+                m_pushBaseFlags = flags;
+            }
+
+            void pushFlags(uint32_t extra, float aref)
+            {
+                m_push.flags = m_pushBaseFlags | extra;
+                m_push.alphaRef = aref;
+                m_cmd->push_constants(&m_push, 0, sizeof(m_push));
+            }
+
+            // ---- tools ---------------------------------------------------
+
+            void snapshot(uint32_t page, uint32_t fbw)
+            {
+                endPass();
+                uint32_t row = 0;
+                Surface *s = findSurface(page, fbw, row, 448u);
+                if (!s || s->depth)
+                    return;
+                if (!s->initialized)
+                    initializeSurface(*s);
+                const bool wasSampled = s->sampled;
+                m_cmd->image_barrier(*s->image,
+                                     wasSampled ? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+                                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                     VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                     VK_ACCESS_2_TRANSFER_READ_BIT);
+                // From the buffer's first line in the surface down.
+                const uint32_t firstRow = std::min(s->height - 1u, uint32_t(std::lround(row * m_scale)));
+                m_snapshotWidth = s->width;
+                m_snapshotHeight = s->height - firstRow;
+                Vulkan::BufferCreateInfo info = {};
+                info.domain = Vulkan::BufferDomain::CachedHost;
+                info.size = VkDeviceSize(m_snapshotWidth) * m_snapshotHeight * 8u;
+                info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                m_snapshotBuffer = m_device->create_buffer(info);
+                m_cmd->copy_image_to_buffer(*m_snapshotBuffer, *s->image, 0, {0, int32_t(firstRow), 0},
+                                            {m_snapshotWidth, m_snapshotHeight, 1}, 0, 0,
+                                            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
+                m_cmd->image_barrier(*s->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                     wasSampled ? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+                                     VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                     VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+                m_cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                               VK_ACCESS_2_HOST_READ_BIT);
+                m_snapshotPending = true;
+                m_snapshotFence.reset();
+            }
+
+            struct Stats
+            {
+                uint64_t draws = 0;
+                uint64_t passes = 0;
+                uint64_t decoded = 0;
+                uint64_t colourIntoDepth = 0;
+                uint64_t depthMismatch = 0;
+                uint64_t blendApproximated = 0;
+                uint64_t feedback = 0;
+            };
+
+            float m_scale = 1.0f;
+            std::unique_ptr<Vulkan::Context> m_context;
+            std::unique_ptr<Vulkan::Device> m_device;
+            Vulkan::Program *m_program = nullptr;
+            Vulkan::Program *m_programTextured = nullptr;
+            std::string m_description;
+            Vulkan::CommandBufferHandle m_cmd;
+            uint64_t m_frameNumber = 0;
+
+            std::vector<std::unique_ptr<Surface>> m_surfaces;
+            bool m_passOpen = false;
+            Surface *m_passColor = nullptr;
+            Surface *m_passDepth = nullptr;
+            uint32_t m_passWidth = 0;
+            uint32_t m_passHeight = 0;
+
+            std::vector<uint8_t> m_vram;
+            std::unique_ptr<GSCpuBackend> m_memory;
+            GSMem::TexturePageCache m_pageCache;
+            uint32_t m_clut[512] = {};
+            bool m_clutIsSixteen = false;
+            uint32_t m_clutCbp[2] = {UINT32_MAX, UINT32_MAX};
+            uint64_t m_clutGeneration = 0;
+            std::unordered_map<uint64_t, DecodedTexture> m_textures;
+
+            PushConstants m_push = {};
+            uint32_t m_pushBaseFlags = 0;
+
+            Vulkan::BufferHandle m_snapshotBuffer;
+            Vulkan::Fence m_snapshotFence;
+            bool m_snapshotPending = false;
+            uint32_t m_snapshotWidth = 0;
+            uint32_t m_snapshotHeight = 0;
+
+            Stats m_stats;
+        };
+    }
+
+    std::unique_ptr<Renderer> Renderer::create(const RendererOptions &options, std::string &error)
+    {
+        auto renderer = std::make_unique<GraniteRenderer>();
+        if (!renderer->init(options, error))
+            return nullptr;
+        return renderer;
+    }
+}

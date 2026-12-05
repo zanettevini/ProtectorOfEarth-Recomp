@@ -1,0 +1,65 @@
+// native_renderer.h: the native renderer, which draws recorded GS frames with Vulkan (decision D19).
+//
+// WHAT IT IS FOR
+//   Replays the frames native_recorder.h records: the game's primitives as
+//   GPU triangles into render targets kept per GS buffer address, at any
+//   scale of the PS2's resolution (findings/33 lists what the game uses).
+//   Built on Granite (the Vulkan layer paraLLEl-GS brings, MIT); this
+//   header keeps Granite and Vulkan out of the files that include it, as
+//   pgs_device.h does for paraLLEl-GS.
+//
+// THREADS
+//   A Renderer is used by one thread only, the one that created it
+//   (Granite registers it as its thread index 0).
+
+#pragma once
+
+#include "gs/native/native_frame.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ben10::native
+{
+    struct RendererOptions
+    {
+        // Target pixels per PS2 pixel along each axis (1 = the PS2's
+        // resolution; 2.5 gives 1600x1120 for the game's 640x448).
+        float scale = 1.0f;
+    };
+
+    // A picture read back from the GPU, R,G,B,A bytes (alpha in the GS's
+    // 0-255 scale, 128 = 1.0).
+    struct Picture
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::vector<uint32_t> rgba;
+    };
+
+    class Renderer
+    {
+    public:
+        virtual ~Renderer() = default;
+
+        // Creates the Vulkan device on the calling thread; null and `error`
+        // filled when no usable device exists.
+        static std::unique_ptr<Renderer> create(const RendererOptions &options, std::string &error);
+
+        virtual std::string description() const = 0;
+
+        // Draws one recorded frame (in order: uploads, CLUT loads, draws).
+        virtual void execute(const Frame &frame) = 0;
+
+        // Tools: the colour buffer copied by the last Snapshot command,
+        // `width` x `height` PS2 pixels from its top-left, at 1x (the
+        // centre sample of each PS2 pixel). Waits for the GPU. False when
+        // no snapshot was taken since the last call.
+        virtual bool takeSnapshot(uint32_t width, uint32_t height, Picture &out) = 0;
+
+        // One line of counters for the log.
+        virtual std::string statsLine() const = 0;
+    };
+}

@@ -329,6 +329,26 @@ if(BEN10_PARALLEL_GS)
     # the DLL one (CMake's default), and the two cannot be linked together.
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
     add_subdirectory("${parallel_gs_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/parallel-gs" EXCLUDE_FROM_ALL)
+
+    # The native renderer's shaders (decision D19, src/gs/native/shaders)
+    # are GLSL compiled to SPIR-V at build time by glslang's command-line
+    # compiler, fetched and built here (no Vulkan SDK needed; glslang's
+    # build needs Python, already a prerequisite). Only the compiler is
+    # built: no tests, no HLSL, no optimiser.
+    set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+    set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+    set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+    set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
+    set(ENABLE_GLSLANG_BINARIES ON CACHE BOOL "" FORCE)
+    set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
+    set(ENABLE_PCH OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(ben10_glslang
+        GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git
+        GIT_TAG        d1af4663be4afac702c852479b233a93272165b9 # 16.7.0
+        SOURCE_SUBDIR  no-cmake-here) # populate only; added below without "build all"
+    FetchContent_MakeAvailable(ben10_glslang)
+    add_subdirectory("${ben10_glslang_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/glslang" EXCLUDE_FROM_ALL)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -357,6 +377,8 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
     # The paraLLEl-GS side (src/gs/pgs_*) is the ben10_pgs object library
     # below, built only with BEN10_PARALLEL_GS.
     list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/gs/pgs_[^/]*\\.cpp$")
+    # The native renderer (src/gs/native, D19) is the ben10_native library.
+    list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/gs/native/")
 
     add_executable(ben10_poe
         ${BEN10_GENERATED_SOURCES}
@@ -385,6 +407,42 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         target_include_directories(ben10_pgs PRIVATE "${CMAKE_SOURCE_DIR}/src")
         target_link_libraries(ben10_pgs PRIVATE parallel-gs ps2_runtime)
         target_link_libraries(ben10_poe PRIVATE ben10_pgs)
+
+        # The native renderer (decision D19): the game's primitives drawn as
+        # Vulkan triangles through Granite. Shaders compiled to SPIR-V
+        # headers (C arrays) by glslang into the build folder.
+        set(BEN10_NATIVE_SHADER_DIR "${CMAKE_SOURCE_DIR}/src/gs/native/shaders")
+        set(BEN10_NATIVE_SHADER_OUT "${CMAKE_BINARY_DIR}/native_shaders")
+        file(MAKE_DIRECTORY "${BEN10_NATIVE_SHADER_OUT}")
+        set(BEN10_NATIVE_SHADER_HEADERS)
+        # name;source;variable;extra defines
+        foreach(spec
+                "prim_vert|prim.vert|kPrimVert|"
+                "prim_frag|prim.frag|kPrimFrag|"
+                "prim_frag_tex|prim.frag|kPrimFragTextured|-DTEXTURED")
+            string(REPLACE "|" ";" parts "${spec}")
+            list(GET parts 0 out_name)
+            list(GET parts 1 source)
+            list(GET parts 2 variable)
+            list(GET parts 3 defines)
+            set(out_file "${BEN10_NATIVE_SHADER_OUT}/${out_name}.h")
+            add_custom_command(OUTPUT "${out_file}"
+                COMMAND $<TARGET_FILE:glslang-standalone> -V --target-env vulkan1.1
+                        -I${BEN10_NATIVE_SHADER_DIR} ${defines} --vn ${variable}
+                        -o "${out_file}" "${BEN10_NATIVE_SHADER_DIR}/${source}"
+                DEPENDS glslang-standalone "${BEN10_NATIVE_SHADER_DIR}/${source}"
+                        "${BEN10_NATIVE_SHADER_DIR}/prim_constants.glsl"
+                COMMENT "SPIR-V: ${out_name}"
+                VERBATIM)
+            list(APPEND BEN10_NATIVE_SHADER_HEADERS "${out_file}")
+        endforeach()
+        add_custom_target(ben10_native_shaders DEPENDS ${BEN10_NATIVE_SHADER_HEADERS})
+        add_library(ben10_native STATIC
+            "${CMAKE_SOURCE_DIR}/src/gs/native/native_recorder.cpp"
+            "${CMAKE_SOURCE_DIR}/src/gs/native/native_renderer.cpp")
+        add_dependencies(ben10_native ben10_native_shaders)
+        target_include_directories(ben10_native PRIVATE "${CMAKE_SOURCE_DIR}/src" "${BEN10_NATIVE_SHADER_OUT}")
+        target_link_libraries(ben10_native PRIVATE granite-vulkan ps2_runtime)
         # gs_async_install.cpp leaves its band threads out with
         # BEN10_GS_GPU=gpu (findings/31); only this file gets the definition,
         # so the game's other sources keep their flags.
@@ -400,7 +458,7 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         # Not part of "build all": --target ben10_pgs_compare.
         add_executable(ben10_pgs_compare EXCLUDE_FROM_ALL tools/pgs_compare/pgs_compare.cpp)
         target_include_directories(ben10_pgs_compare PRIVATE "${CMAKE_SOURCE_DIR}/src")
-        target_link_libraries(ben10_pgs_compare PRIVATE ben10_pgs ps2_runtime)
+        target_link_libraries(ben10_pgs_compare PRIVATE ben10_pgs ben10_native ps2_runtime)
     endif()
 
     # Like ps2EntryRunner: merges ~32 generated files per compilation unit and
