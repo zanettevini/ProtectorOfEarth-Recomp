@@ -14,8 +14,10 @@
 //     BEN10_GS_IDLE_SPIN_US=N how long the dispatcher polls an empty queue
 //                        before sleeping (default 100 with 8+ hardware
 //                        threads and more than one band, else 0)
-//     BEN10_GS_GPU=gpu   nothing is swapped here: paraLLEl-GS draws alone and
-//                        pgs_mirror.cpp sets its own backend (findings/31)
+//     (default, with paraLLEl-GS built and a Vulkan device that works)
+//                        nothing is swapped here: paraLLEl-GS draws alone and
+//                        pgs_mirror.cpp sets its own backend (findings/31);
+//                        BEN10_GS_GPU=cpu brings the band threads back
 //     BEN10_GS_SYNC=1    nothing is swapped: the original synchronous backend
 //   With BEN10_GS_RECORD=<file> the backend is wrapped in the GS command
 //   recorder (gs_record.h) for tools/gs_replay.
@@ -25,6 +27,9 @@
 #include "runtime/gs/gs_frontend.h"
 
 #include "gs_async_backend.h"
+#if defined(BEN10_HAS_PARALLEL_GS)
+#include "pgs_mirror.h"
+#endif
 #include "gs_record.h"
 
 #include <algorithm>
@@ -56,14 +61,15 @@ namespace ben10::gs_async
 
     void apply(PS2Runtime &runtime)
     {
-        // BEN10_GS_GPU=gpu: paraLLEl-GS draws alone and pgs_mirror.cpp sets
-        // a backend that draws nothing (D4 step 3, findings/31): no band
-        // threads. (Only in builds with BEN10_PARALLEL_GS=ON; elsewhere the
-        // variable does nothing and the bands start as usual.)
+        // When paraLLEl-GS draws alone (BEN10_GS_GPU=gpu, the default, and a
+        // Vulkan device that works), pgs_mirror.cpp sets a backend that draws
+        // nothing: no band threads (D4 steps 3-4, findings/31). setUp()
+        // runs the GPU set-up once, whichever override comes first. Builds
+        // without paraLLEl-GS always start the bands.
 #if defined(BEN10_HAS_PARALLEL_GS)
-        if (const char *gpu = std::getenv("BEN10_GS_GPU"); gpu && std::strcmp(gpu, "gpu") == 0)
+        if (ben10::pgs_mirror::setUp(runtime))
         {
-            std::fprintf(stderr, "[gs] BEN10_GS_GPU=gpu: no CPU rasteriser threads, paraLLEl-GS draws\n");
+            std::fprintf(stderr, "[gs] paraLLEl-GS draws alone: no CPU rasteriser threads\n");
             return;
         }
 #endif

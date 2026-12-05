@@ -281,15 +281,17 @@ add_custom_target(ben10_codegen
 # ---------------------------------------------------------------------------
 # paraLLEl-GS: the GS on the GPU through Vulkan (decision D4, findings/27)
 # ---------------------------------------------------------------------------
-# Off by default: the CPU GS stays the one the game uses and the reference
-# for image comparisons until the GPU one matches it. With the option on,
+# On by default (decision D4 step 4, findings/31 s.6): the game draws with
+# paraLLEl-GS and falls back to the CPU GS when no Vulkan device works
+# (BEN10_GS_GPU=cpu chooses the CPU GS). -DBEN10_PARALLEL_GS=OFF builds the
+# CPU GS alone, without downloading anything. With the option on,
 # configure downloads paraLLEl-GS (LGPL-3.0+, Arntzen Software AS) and the
 # parts of Granite (its Vulkan layer, MIT) a standalone build needs, each
 # pinned to a commit, into the build folder (never into the repository),
-# and src/gs/pgs_mirror.cpp feeds it the game's GIF data beside the CPU GS.
+# and src/gs/pgs_mirror.cpp feeds it the game's GIF data.
 # The shaders come precompiled with paraLLEl-GS (gs/shaders/slangmosh.hpp):
 # no shader compiler is needed. A Vulkan 1.3 driver is needed at run time.
-option(BEN10_PARALLEL_GS "Build paraLLEl-GS (Vulkan GS) beside the CPU GS (D4, findings/27)" OFF)
+option(BEN10_PARALLEL_GS "Build paraLLEl-GS (Vulkan GS), the default GS when a Vulkan device works (D4, findings/31)" ON)
 if(BEN10_PARALLEL_GS)
     include(FetchContent)
     # paraLLEl-GS itself, without its submodules: only two of Granite's 18

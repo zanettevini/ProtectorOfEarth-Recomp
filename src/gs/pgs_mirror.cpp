@@ -28,6 +28,12 @@
 //   show mode, plus GpuOnlyBackend as the GS frontend's raster backend, so
 //   the CPU GS draws nothing and its band threads are not started; GS
 //   memory the CPU side has to read is copied from paraLLEl-GS first.
+//   This is the default since D4 step 4 (findings/31 s.6): without
+//   BEN10_GS_GPU the mode is gpu, and when no Vulkan device works the CPU
+//   GS draws instead (logged). BEN10_GS_GPU=cpu keeps paraLLEl-GS off.
+//   gs_async_install.cpp asks setUp() (pgs_mirror.h) before it starts the
+//   CPU GS's band threads; whichever of the two overrides runs first does
+//   the set-up, once.
 //
 //   With BEN10_GS_GPU=record and BEN10_GS_GPU_RECORD=<file> (findings/30),
 //   paraLLEl-GS is not run: the same packets and VBlanks go to a file
@@ -63,13 +69,14 @@
 //   missed). The mirror is never torn down (process exit ends it), so
 //   no Vulkan teardown runs at exit.
 //
-// BUILT ONLY WITH BEN10_PARALLEL_GS=ON (CMakeLists.txt); off at run time
-// unless BEN10_GS_GPU=mirror, show, gpu or record.
+// BUILT ONLY WITH BEN10_PARALLEL_GS=ON (CMakeLists.txt, on by default); at
+// run time BEN10_GS_GPU=gpu (default), cpu, mirror, show or record.
 
 #include "ps2_runtime.h"
 #include "game_overrides.h"
 
 #include "gs/pgs_device.h"
+#include "gs/pgs_mirror.h"
 #include "gs/pgs_view.h"
 
 #include "runtime/gs/gs_backend.h"
@@ -693,20 +700,24 @@ namespace ben10::pgs_mirror
         return static_cast<Mirror *>(userData)->takeFrame(rgba, width, height);
     }
 
-    void apply(PS2Runtime &runtime)
+    // The set-up for BEN10_GS_GPU's mode; true when paraLLEl-GS draws alone.
+    bool setUpOnce(PS2Runtime &runtime)
     {
-        // Off (the CPU GS draws the window, the default), mirror (D4 step 1)
-        // or show (D4 step 2).
-        const char *mode = std::getenv("BEN10_GS_GPU");
-        const bool mirror = mode && std::strcmp(mode, "mirror") == 0;
-        const bool gpuOnly = mode && std::strcmp(mode, "gpu") == 0;            // D4 step 3: the CPU GS draws nothing
-        const bool show = gpuOnly || (mode && std::strcmp(mode, "show") == 0); // the window shows paraLLEl-GS
-        const bool record = mode && std::strcmp(mode, "record") == 0;
+        // gpu (the default, D4 steps 3-4: paraLLEl-GS draws alone), cpu (the
+        // CPU GS draws, nothing of paraLLEl-GS runs), mirror (D4 step 1),
+        // show (D4 step 2) or record (findings/30).
+        const char *setting = std::getenv("BEN10_GS_GPU");
+        const char *mode = (setting && *setting) ? setting : "gpu";
+        const bool mirror = std::strcmp(mode, "mirror") == 0;
+        const bool gpuOnly = std::strcmp(mode, "gpu") == 0;            // the CPU GS draws nothing
+        const bool show = gpuOnly || std::strcmp(mode, "show") == 0;   // the window shows paraLLEl-GS
+        const bool record = std::strcmp(mode, "record") == 0;
         if (!mirror && !show && !record)
         {
-            std::fprintf(stderr, "[gs-gpu] built with paraLLEl-GS; BEN10_GS_GPU=mirror runs it beside the CPU GS, "
-                                 "BEN10_GS_GPU=show also shows its picture, BEN10_GS_GPU=gpu lets it draw alone\n");
-            return;
+            std::fprintf(stderr, "[gs-gpu] BEN10_GS_GPU=%s: the CPU GS draws (gpu, the default, lets paraLLEl-GS draw "
+                                 "alone; mirror, show and record are for comparisons)\n",
+                         mode);
+            return false;
         }
         std::string recordPath;
         if (record)
@@ -719,7 +730,7 @@ namespace ben10::pgs_mirror
             if (recordPath.empty())
             {
                 std::fprintf(stderr, "[gs-gpu] BEN10_GS_GPU=record needs BEN10_GS_GPU_RECORD=<file>\n");
-                return;
+                return false;
             }
         }
         // Checks wait for the GPU and copy both GS memories: on by default
@@ -734,8 +745,8 @@ namespace ben10::pgs_mirror
         g_originalVBlank = runtime.lookupFunction(kVBlankHandler);
         if (!g_originalVBlank)
         {
-            std::fprintf(stderr, "[gs-gpu] VBlank handler not found, mirror not installed\n");
-            return;
+            std::fprintf(stderr, "[gs-gpu] VBlank handler not found, paraLLEl-GS not installed: the CPU GS draws\n");
+            return false;
         }
         // How show mode reads the picture back: "wait" (default: each
         // VBlank's picture, the GPU thread waits for its copy) or "async"
@@ -749,8 +760,10 @@ namespace ben10::pgs_mirror
         // window is only switched to a GPU that works.
         if (!g_mirror->waitReady())
         {
-            std::fprintf(stderr, "[gs-gpu] the CPU GS keeps drawing the window\n");
-            return;
+            // No Vulkan device that works (the reason is on the line before):
+            // the CPU GS draws, as without paraLLEl-GS.
+            std::fprintf(stderr, "[gs-gpu] the CPU GS draws the picture (fallback)\n");
+            return false;
         }
         runtime.replaceFunction(kVBlankHandler, &vblank);
         if (show)
@@ -776,10 +789,24 @@ namespace ben10::pgs_mirror
                      : show    ? "draws the window (the CPU GS still runs for the game's readbacks)"
                                : "mirror on",
                      checkEvery, dumpDir.empty() ? "" : ", pictures in ", dumpDir.c_str());
+        return gpuOnly;
+    }
+
+    bool setUp(PS2Runtime &runtime)
+    {
+        static std::once_flag once;
+        static bool gpuAlone = false;
+        std::call_once(once, [&] { gpuAlone = setUpOnce(runtime); });
+        return gpuAlone;
+    }
+
+    void apply(PS2Runtime &runtime)
+    {
+        (void)setUp(runtime);
     }
 }
 
-PS2_REGISTER_GAME_OVERRIDE("paraLLEl-GS mirror / show / gpu (BEN10_GS_GPU=mirror|show|gpu)", "SLUS_216.61", 0x00100008u, 0u,
+PS2_REGISTER_GAME_OVERRIDE("paraLLEl-GS (BEN10_GS_GPU=gpu, the default; cpu, mirror, show, record)", "SLUS_216.61", 0x00100008u, 0u,
                            &ben10::pgs_mirror::apply);
 
 // Referenced from the link line (CMakeLists.txt) so that the linker keeps

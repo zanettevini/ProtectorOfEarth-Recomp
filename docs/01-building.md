@@ -175,30 +175,30 @@ The game reaches its first level, but runs at about 5-6 frames per second
 (KNOWN_ISSUES B13). Set `BEN10_FPS_LOG=1` to print the frame rate about once
 a second (findings/19 s.2).
 
-### The GPU GS (optional, D4)
+### The GPU GS (paraLLEl-GS, the default, D4)
 
-Configure with `-DBEN10_PARALLEL_GS=ON` (for example
-`cmake --preset windows-clang -DBEN10_PARALLEL_GS=ON`) to build
-paraLLEl-GS, the GS on the GPU through Vulkan, beside the CPU GS. Configure
-then downloads paraLLEl-GS and its Vulkan layer (internet needed once); the
-game's generated code is not rebuilt for it. A Vulkan 1.3 driver is needed.
-Run with `BEN10_GS_GPU=mirror`: the game still shows the CPU GS's picture,
-and every 5 seconds the log compares the two (`[gs-gpu] check ...`);
-`BEN10_GS_GPU_DUMP=<folder>` also saves the pictures, and
-`BEN10_GS_GPU_CHECK_EVERY=<VBlanks>` changes the interval
-(findings/27). Run with `BEN10_GS_GPU=show` to see paraLLEl-GS's picture
-in the window instead (the CPU GS still runs for the game's readbacks;
-no comparisons unless `BEN10_GS_GPU_CHECK_EVERY` is set; findings/29).
-Without the variable, or when no Vulkan device works, the window shows
-the CPU GS's picture. `BEN10_GS_GPU=record` with
-`BEN10_GS_GPU_RECORD=<file>` writes the GS's input to a file instead, to
-compare the two GS offline with `ben10_pgs_compare` (tools/pgs_compare,
-findings/30); the file is game data and stays out of the repository.
-`BEN10_GS_GPU=gpu` lets paraLLEl-GS draw alone: the CPU GS draws nothing
-and its threads are not started (findings/31).
-The CPU GS uses paraLLEl-GS's texture rules (mip levels, sixteenths of a
-texel) by default; `BEN10_GS_TEX_RULES=none`, `sixteenths` or `mipmaps`
-chooses others, for comparisons (findings/30 s.8-9).
+The game draws with paraLLEl-GS, the GS on the GPU through Vulkan
+(findings/27-31). Configure downloads paraLLEl-GS and its Vulkan layer the
+first time (internet needed once); the game's generated code is not
+rebuilt for it. A Vulkan 1.3 driver is needed at run time; without one
+the log says so and the CPU GS draws instead. `-DBEN10_PARALLEL_GS=OFF`
+builds the CPU GS alone.
+
+`BEN10_GS_GPU` chooses at run time:
+
+| Value | What draws |
+|---|---|
+| (unset) or `gpu` | paraLLEl-GS alone; the CPU GS draws nothing and starts no threads (findings/31) |
+| `cpu` | the CPU GS, as before D4 |
+| `mirror` | the CPU GS, with paraLLEl-GS drawing beside it; every 5 seconds the log compares them (`[gs-gpu] check ...`); `BEN10_GS_GPU_DUMP=<folder>` saves the pictures, `BEN10_GS_GPU_CHECK_EVERY=<VBlanks>` changes the interval (findings/27) |
+| `show` | both; the window shows paraLLEl-GS's picture (findings/29) |
+| `record` | the CPU GS; with `BEN10_GS_GPU_RECORD=<file>` the GS's input goes to a file for `ben10_pgs_compare` (tools/pgs_compare, findings/30); the file is game data and stays out of the repository |
+
+`BEN10_GS_GPU_READBACK=async` takes each picture one VBlank later without
+waiting for the GPU (findings/29). The CPU GS uses paraLLEl-GS's texture
+rules (mip levels, sixteenths of a texel) by default;
+`BEN10_GS_TEX_RULES=none`, `sixteenths` or `mipmaps` chooses others, for
+comparisons (findings/30 s.8-9).
 
 ## 7. Tests
 

@@ -90,7 +90,15 @@
    becomes the default.
    Done on Windows (findings/31 s.4b): 30 fps steadier than the CPU GS,
    0 GPU waits, 0 copies, 0 direct writes; picture right (3D, text,
-   movies, save menu). CPU time against the CPU GS not compared yet. **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
+   movies, save menu). CPU time against the CPU GS not compared yet.
+   Done: paraLLEl-GS is the default (findings/31 s.6, D4 step 4).
+   **Now (Windows):** `git pull`, `cmake --preset windows-clang` (the
+   option is on by default now), `build-clang.bat`, run with
+   `run-clang.bat` (no GS variable): the log must say "paraLLEl-GS draws
+   alone". **Next, in order:** measure the CPU time saved; a lighter GS
+   frontend when the GPU draws alone; options (higher resolution through
+   paraLLEl-GS's super-sampling, off by default); B18 (the third level);
+   the IOP modules still interpreted (pad, multitap, SIO2, memory card). **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
    events; the CPU GS off).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).

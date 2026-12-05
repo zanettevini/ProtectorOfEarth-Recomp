@@ -85,6 +85,30 @@ listed).
 - The maintainer saw the picture right: 3D, text, movies and the save
   menu. The CPU time saved was not compared.
 
+## 6. The default (decision D4 step 4, 2026-12-05)
+
+With the picture confirmed on Windows (s.4b), paraLLEl-GS becomes the
+default:
+
+- `BEN10_PARALLEL_GS` is on by default in `CMakeLists.txt` (paraLLEl-GS
+  and the parts of Granite it needs are downloaded at configure time, as
+  before; `-DBEN10_PARALLEL_GS=OFF` builds the CPU GS alone).
+- Without `BEN10_GS_GPU` the mode is `gpu`. `BEN10_GS_GPU=cpu` keeps
+  paraLLEl-GS off; `mirror`, `show` and `record` stay for comparisons.
+- When no Vulkan device works, the log says why and the CPU GS draws, with
+  its band threads, as before.
+- Order: `gs_async_install.cpp` (the CPU GS's band threads) and
+  `pgs_mirror.cpp` are both game overrides, applied in no fixed order. The
+  band set-up now asks `ben10::pgs_mirror::setUp()` (`pgs_mirror.h`),
+  which does the GPU set-up once, whichever override comes first, and
+  says whether paraLLEl-GS draws alone.
+
+Checked on Linux (lavapipe): without the variable, paraLLEl-GS draws
+alone and no band thread starts; with `VK_ICD_FILENAMES` pointing at no
+driver, "paraLLEl-GS off: no usable Vulkan device", then the CPU GS with
+its band threads; with `BEN10_GS_GPU=cpu`, the CPU GS with its band
+threads. The README board counts the four GS pieces as replaced.
+
 ## 5. Open
 
 - ~~Windows on a real GPU: the first level, the movies, saving and
