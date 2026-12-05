@@ -82,7 +82,8 @@ listed).
 - GPU memory copied for the CPU side: 0 times; direct GS memory writes
   not seen by the GPU: 0. Saving and loading read nothing back from the
   GS either.
-- The picture (3D, text, movies, menus) was not reported on yet.
+- The maintainer saw the picture right: 3D, text, movies and the save
+  menu. The CPU time saved was not compared.
 
 ## 5. Open
 
