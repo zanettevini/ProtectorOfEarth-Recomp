@@ -383,6 +383,11 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         target_include_directories(ben10_pgs PRIVATE "${CMAKE_SOURCE_DIR}/src")
         target_link_libraries(ben10_pgs PRIVATE parallel-gs ps2_runtime)
         target_link_libraries(ben10_poe PRIVATE ben10_pgs)
+        # gs_async_install.cpp leaves its band threads out with
+        # BEN10_GS_GPU=gpu (findings/31); only this file gets the definition,
+        # so the game's other sources keep their flags.
+        set_source_files_properties("${CMAKE_SOURCE_DIR}/src/gs/gs_async_install.cpp"
+            PROPERTIES COMPILE_DEFINITIONS BEN10_HAS_PARALLEL_GS=1)
         if(MSVC)
             target_link_options(ben10_poe PRIVATE "/INCLUDE:ben10_pgs_mirror_anchor")
         else()

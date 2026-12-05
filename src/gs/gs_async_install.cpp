@@ -14,6 +14,8 @@
 //     BEN10_GS_IDLE_SPIN_US=N how long the dispatcher polls an empty queue
 //                        before sleeping (default 100 with 8+ hardware
 //                        threads and more than one band, else 0)
+//     BEN10_GS_GPU=gpu   nothing is swapped here: paraLLEl-GS draws alone and
+//                        pgs_mirror.cpp sets its own backend (findings/31)
 //     BEN10_GS_SYNC=1    nothing is swapped: the original synchronous backend
 //   With BEN10_GS_RECORD=<file> the backend is wrapped in the GS command
 //   recorder (gs_record.h) for tools/gs_replay.
@@ -28,6 +30,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <functional>
 #include <thread>
@@ -53,6 +56,17 @@ namespace ben10::gs_async
 
     void apply(PS2Runtime &runtime)
     {
+        // BEN10_GS_GPU=gpu: paraLLEl-GS draws alone and pgs_mirror.cpp sets
+        // a backend that draws nothing (D4 step 3, findings/31): no band
+        // threads. (Only in builds with BEN10_PARALLEL_GS=ON; elsewhere the
+        // variable does nothing and the bands start as usual.)
+#if defined(BEN10_HAS_PARALLEL_GS)
+        if (const char *gpu = std::getenv("BEN10_GS_GPU"); gpu && std::strcmp(gpu, "gpu") == 0)
+        {
+            std::fprintf(stderr, "[gs] BEN10_GS_GPU=gpu: no CPU rasteriser threads, paraLLEl-GS draws\n");
+            return;
+        }
+#endif
         if (const char *sync = std::getenv("BEN10_GS_SYNC"); sync && *sync && *sync != '0')
         {
             std::fprintf(stderr, "[gs] BEN10_GS_SYNC set: the rasteriser stays on the submitting thread\n");

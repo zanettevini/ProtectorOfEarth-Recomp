@@ -24,6 +24,11 @@
 //   it one VBlank later instead, without waiting (the status line reports
 //   the waits).
 //
+//   With BEN10_GS_GPU=gpu (D4 step 3, findings/31), paraLLEl-GS draws alone:
+//   show mode, plus GpuOnlyBackend as the GS frontend's raster backend, so
+//   the CPU GS draws nothing and its band threads are not started; GS
+//   memory the CPU side has to read is copied from paraLLEl-GS first.
+//
 //   With BEN10_GS_GPU=record and BEN10_GS_GPU_RECORD=<file> (findings/30),
 //   paraLLEl-GS is not run: the same packets and VBlanks go to a file
 //   (format in pgs_view.h), with the CPU GS's memory every
@@ -59,13 +64,17 @@
 //   no Vulkan teardown runs at exit.
 //
 // BUILT ONLY WITH BEN10_PARALLEL_GS=ON (CMakeLists.txt); off at run time
-// unless BEN10_GS_GPU=mirror, show or record.
+// unless BEN10_GS_GPU=mirror, show, gpu or record.
 
 #include "ps2_runtime.h"
 #include "game_overrides.h"
 
 #include "gs/pgs_device.h"
 #include "gs/pgs_view.h"
+
+#include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_frontend.h"
 
 #include <algorithm>
 #include <atomic>
@@ -96,7 +105,10 @@ namespace ben10::pgs_mirror
         {
             Gif,
             VBlank,
+            Sync, // GPU-only mode: copy paraLLEl-GS's memory out once the work before it is done
         } kind = Kind::Gif;
+        std::vector<uint8_t> *syncOut = nullptr;     // Sync: where the 4 MB go
+        std::promise<void> *syncDone = nullptr;      // Sync: set when they are there
         std::vector<uint8_t> data;                   // Gif: the packet; VBlank with a check: the CPU's GS memory
         uint64_t regs[pgs::kPrivilegedCount] = {};   // VBlank: the privileged registers
         uint32_t field = 0;                          // VBlank: CSR.FIELD
@@ -115,6 +127,8 @@ namespace ben10::pgs_mirror
         std::atomic<uint64_t> producerWaits{0};
         std::atomic<uint64_t> shownFrames{0};  // show mode: scanouts handed to the window
         std::atomic<uint64_t> takenFrames{0};  // show mode: frames the window uploaded
+        std::atomic<uint64_t> vramSyncs{0};          // GPU-only mode: copies of paraLLEl-GS's memory for the CPU side
+        std::atomic<uint64_t> ignoredVramWrites{0};  // GPU-only mode: direct GS memory writes paraLLEl-GS never saw
         std::atomic<uint64_t> readbacks{0};               // scanouts copied back to the CPU
         std::atomic<uint64_t> readbackWaitMicros{0};      // time the GPU thread waited for those copies
         std::atomic<uint64_t> readbackWaitWorstMicros{0}; // the longest such wait
@@ -215,6 +229,30 @@ namespace ben10::pgs_mirror
         }
 
         std::mutex &feedLock() { return m_feedLock; }
+
+        // GPU-only mode: paraLLEl-GS's memory after every packet queued so
+        // far (blocks until the GPU thread got there). Called from inside the
+        // tap (the feed lock is held) or from any other thread.
+        void syncVram(std::vector<uint8_t> &out)
+        {
+            if (m_failed.load(std::memory_order_relaxed))
+                return;
+            std::promise<void> done;
+            std::future<void> ready = done.get_future();
+            Item item;
+            item.kind = Item::Kind::Sync;
+            item.syncOut = &out;
+            item.syncDone = &done;
+            push(std::move(item));
+            ready.wait();
+            m_stats.vramSyncs.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        // Packets queued so far: GPU-only mode's backend syncs only when
+        // something was drawn since its last copy.
+        uint64_t packetsQueued() const { return m_stats.packets.load(std::memory_order_relaxed); }
+
+        void countIgnoredWrite() { m_stats.ignoredVramWrites.fetch_add(1, std::memory_order_relaxed); }
 
     private:
         // Walks the packet's GIFtags as GS::processGIFPacket does; true when
@@ -361,6 +399,12 @@ namespace ben10::pgs_mirror
                     device->gif(item.data.data(), item.data.size());
                     continue;
                 }
+                if (item.kind == Item::Kind::Sync)
+                {
+                    device->readVram(*item.syncOut); // waits for the GPU
+                    item.syncDone->set_value();
+                    continue;
+                }
                 device->privileged(item.regs);
                 pgs::Frame frame;
                 const bool dump = item.check && !m_dumpDir.empty();
@@ -492,16 +536,19 @@ namespace ben10::pgs_mirror
 
         std::string showSummary() const
         {
-            char text[256];
+            char text[384];
             const uint64_t readbacks = m_stats.readbacks.load();
             std::snprintf(text, sizeof(text),
                           "; shown: %llu frames scanned out, %llu uploaded by the window; readback (%s): mean wait "
-                          "%.2f ms, worst %.2f ms",
+                          "%.2f ms, worst %.2f ms; GPU memory copied for the CPU side %llu times, direct writes not "
+                          "seen by the GPU %llu",
                           static_cast<unsigned long long>(m_stats.shownFrames.load()),
                           static_cast<unsigned long long>(m_stats.takenFrames.load()),
                           m_asyncReadback ? "async" : "wait",
                           readbacks ? double(m_stats.readbackWaitMicros.load()) / double(readbacks) / 1000.0 : 0.0,
-                          double(m_stats.readbackWaitWorstMicros.load()) / 1000.0);
+                          double(m_stats.readbackWaitWorstMicros.load()) / 1000.0,
+                          static_cast<unsigned long long>(m_stats.vramSyncs.load()),
+                          static_cast<unsigned long long>(m_stats.ignoredVramWrites.load()));
             return text;
         }
 
@@ -532,6 +579,106 @@ namespace ben10::pgs_mirror
     };
 
     Mirror *g_mirror = nullptr; // never freed (see THREADS)
+
+    // GPU-only mode (BEN10_GS_GPU=gpu, decision D4 step 3, findings/31):
+    // the GS frontend's raster backend when paraLLEl-GS draws everything.
+    // The frontend still parses every packet (registers, CSR events, the
+    // transfer state) and calls this backend, which draws nothing: the
+    // tap has already queued the packet for paraLLEl-GS. What the CPU side
+    // must read from GS memory (a local-to-host transfer, GS::ReadVram, a
+    // snapshot) is copied from paraLLEl-GS first (Mirror::syncVram) into
+    // the runtime's GS memory buffer, and served there by a GSCpuBackend
+    // that is never asked to draw. From boot into the first level the game
+    // issues no local-to-host transfer at all (findings/31 s.2), so those
+    // copies are rare; the status line counts them.
+    class GpuOnlyBackend final : public GSRasterBackend
+    {
+    public:
+        explicit GpuOnlyBackend(Mirror &mirror) : m_mirror(mirror) {}
+
+        void Initialize(uint8_t *vram, uint32_t vramSize) override
+        {
+            m_vram = vram;
+            m_vramSize = vramSize;
+            m_reader.Initialize(vram, vramSize);
+        }
+        void Reset() override { m_reader.Reset(); }
+
+        // Drawing, CLUT loads and flushes: paraLLEl-GS's, from the tap.
+        void Submit(const GSPrimitiveBatch &) override {}
+        void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override {}
+        void Flush() override {}
+        void TextureFlush() override {}
+
+        void BeginTransfer(const GSTransferCommand &command) override
+        {
+            // TRXDIR 1 (local to host): the CPU side reads GS memory, so it
+            // takes paraLLEl-GS's first. Host to local and local to local:
+            // paraLLEl-GS does them from the tap; the reader only tracks
+            // the transfer state the frontend may ask about.
+            if (command.direction == 1u)
+                syncFromGpu();
+            m_reader.BeginTransfer(command);
+        }
+        void UploadImage(const uint8_t *, uint32_t) override {}
+
+        void Sync(GSSyncReason reason) override
+        {
+            if (reason == GSSyncReason::LocalToHost || reason == GSSyncReason::DebugReadback)
+                syncFromGpu();
+        }
+        PresentationFrame Present(const GSPresentationRequest &) override { return {}; } // the window shows paraLLEl-GS's scanout
+        bool ClearFramebuffer(const GSContext &, uint32_t) override
+        {
+            m_mirror.countIgnoredWrite();
+            return false; // not drawn here: the caller's GIF clear (if any) reaches paraLLEl-GS
+        }
+        uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override
+        {
+            return m_reader.ConsumeLocalToHostBytes(dst, maxBytes);
+        }
+
+        uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override
+        {
+            const_cast<GpuOnlyBackend *>(this)->syncFromGpu();
+            return m_reader.ReadVram(psm, base, bw, x, y);
+        }
+        void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override
+        {
+            // Only the CPU copy changes; paraLLEl-GS never sees it (counted).
+            m_mirror.countIgnoredWrite();
+            m_reader.WriteVram(psm, base, bw, x, y, value);
+        }
+        void SnapshotVram(std::vector<uint8_t> &out) const override
+        {
+            const_cast<GpuOnlyBackend *>(this)->syncFromGpu();
+            m_reader.SnapshotVram(out);
+        }
+        GSTransferSnapshot GetTransferSnapshot() const override { return m_reader.GetTransferSnapshot(); }
+
+    private:
+        // paraLLEl-GS's memory into the runtime's buffer, when packets were
+        // queued since the last copy.
+        void syncFromGpu()
+        {
+            std::lock_guard<std::mutex> lock(m_syncLock);
+            const uint64_t queued = m_mirror.packetsQueued();
+            if (queued == m_syncedAt || !m_vram)
+                return;
+            m_mirror.syncVram(m_copy);
+            if (m_copy.size() >= m_vramSize)
+                std::memcpy(m_vram, m_copy.data(), m_vramSize);
+            m_syncedAt = queued;
+        }
+
+        Mirror &m_mirror;
+        GSCpuBackend m_reader; // reads and transfers from the runtime's buffer; never draws
+        uint8_t *m_vram = nullptr;
+        uint32_t m_vramSize = 0;
+        std::mutex m_syncLock;
+        std::vector<uint8_t> m_copy;
+        uint64_t m_syncedAt = ~0ull;
+    };
     PS2Runtime::RecompiledFunction g_originalVBlank = nullptr;
 
     void vblank(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -552,12 +699,13 @@ namespace ben10::pgs_mirror
         // or show (D4 step 2).
         const char *mode = std::getenv("BEN10_GS_GPU");
         const bool mirror = mode && std::strcmp(mode, "mirror") == 0;
-        const bool show = mode && std::strcmp(mode, "show") == 0;
+        const bool gpuOnly = mode && std::strcmp(mode, "gpu") == 0;            // D4 step 3: the CPU GS draws nothing
+        const bool show = gpuOnly || (mode && std::strcmp(mode, "show") == 0); // the window shows paraLLEl-GS
         const bool record = mode && std::strcmp(mode, "record") == 0;
         if (!mirror && !show && !record)
         {
             std::fprintf(stderr, "[gs-gpu] built with paraLLEl-GS; BEN10_GS_GPU=mirror runs it beside the CPU GS, "
-                                 "BEN10_GS_GPU=show also shows its picture\n");
+                                 "BEN10_GS_GPU=show also shows its picture, BEN10_GS_GPU=gpu lets it draw alone\n");
             return;
         }
         std::string recordPath;
@@ -577,8 +725,8 @@ namespace ben10::pgs_mirror
         // Checks wait for the GPU and copy both GS memories: on by default
         // only when comparing.
         uint32_t checkEvery = mirror ? 300u : record ? 600u : 0u;
-        if (const char *every = std::getenv("BEN10_GS_GPU_CHECK_EVERY"); every && *every)
-            checkEvery = static_cast<uint32_t>(std::strtoul(every, nullptr, 10));
+        if (const char *every = std::getenv("BEN10_GS_GPU_CHECK_EVERY"); every && *every && !gpuOnly)
+            checkEvery = static_cast<uint32_t>(std::strtoul(every, nullptr, 10)); // GPU-only: no CPU picture to compare
         std::string dumpDir;
         if (const char *dir = std::getenv("BEN10_GS_GPU_DUMP"); dir && *dir)
             dumpDir = dir;
@@ -607,6 +755,13 @@ namespace ben10::pgs_mirror
         runtime.replaceFunction(kVBlankHandler, &vblank);
         if (show)
             runtime.setHostFrameSource(&takeFrame, g_mirror);
+        if (gpuOnly)
+        {
+            // The CPU GS stops drawing (gs_async_install.cpp leaves its band
+            // threads out in this mode); GS memory the CPU side reads comes
+            // from paraLLEl-GS.
+            runtime.gs().setRasterBackend(std::make_unique<GpuOnlyBackend>(*g_mirror));
+        }
 
         // The tap: the same packets, in the same order, to both GS.
         GS &gs = runtime.gs();
@@ -616,14 +771,15 @@ namespace ben10::pgs_mirror
             gs.processGIFPacket(data, sizeBytes);
         });
         std::fprintf(stderr, "[gs-gpu] paraLLEl-GS %s; a check every %u VBlanks (BEN10_GS_GPU_CHECK_EVERY, 0 = none)%s%s\n",
-                     record ? "not run: recording the GS's input for tools/pgs_compare"
-                     : show ? "draws the window (the CPU GS still runs for the game's readbacks)"
-                            : "mirror on",
+                     record    ? "not run: recording the GS's input for tools/pgs_compare"
+                     : gpuOnly ? "draws alone: the CPU GS draws nothing, GS memory reads come from the GPU"
+                     : show    ? "draws the window (the CPU GS still runs for the game's readbacks)"
+                               : "mirror on",
                      checkEvery, dumpDir.empty() ? "" : ", pictures in ", dumpDir.c_str());
     }
 }
 
-PS2_REGISTER_GAME_OVERRIDE("paraLLEl-GS mirror / show (BEN10_GS_GPU=mirror|show)", "SLUS_216.61", 0x00100008u, 0u,
+PS2_REGISTER_GAME_OVERRIDE("paraLLEl-GS mirror / show / gpu (BEN10_GS_GPU=mirror|show|gpu)", "SLUS_216.61", 0x00100008u, 0u,
                            &ben10::pgs_mirror::apply);
 
 // Referenced from the link line (CMakeLists.txt) so that the linker keeps

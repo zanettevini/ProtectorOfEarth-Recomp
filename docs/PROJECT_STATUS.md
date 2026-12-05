@@ -137,6 +137,10 @@ game) and the [README](../README.md#-going-native) board.
   the legal text and the title screen appear drawn by the GPU GS;
   Windows untested. `BEN10_GS_GPU_READBACK=async` takes each picture one
   VBlank later without waiting for the GPU (findings/29 s.3).
+- paraLLEl-GS draws alone (D4 step 3, findings/31): with
+  `BEN10_GS_GPU=gpu` the CPU GS draws nothing and its band threads are
+  not started; the game reads no GS memory back up to the first level.
+  Linux (lavapipe) boot screens only; Windows untested.
 - The runtime's `SetGsCrt` writes SMODE1 for NTSC and PAL as the BIOS
   does (patch 0091, findings/27 s.9); the CPU GS wraps colours when
   COLCLAMP is 0 (patch 0093, findings/27 s.10); with the native ALASD,

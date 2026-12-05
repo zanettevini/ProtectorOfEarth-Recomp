@@ -80,7 +80,14 @@
    of pixels (was 10-15%), the menus in 0%; both are the port's default
    now (src/gs/gs_texture_rules.cpp; PS2Recomp's default stays off).
    **Next:** D4 step 3 (paraLLEl-GS answers the game's readbacks and
-   events; the CPU GS off). **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
+   events; the CPU GS off).
+   Built ([findings/31](findings/31-parallel-gs-alone.md)): `BEN10_GS_GPU=gpu`.
+   **Now (Windows, quick rebuild: port code only):** play with
+   `run-gpu.bat` through the first level, a movie, a save and a load;
+   check the picture, the frame rate, the CPU use against `run-clang.bat`,
+   and the `[gs-gpu]` lines (`GPU memory copied for the CPU side`,
+   `direct writes not seen by the GPU`). Then decide whether the GPU GS
+   becomes the default. **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
    events; the CPU GS off).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).

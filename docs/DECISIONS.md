@@ -59,7 +59,12 @@ Each decision: what, why, alternatives, and status
   [findings/29](findings/29-parallel-gs-show.md)): `BEN10_GS_GPU=show`
   draws the window with paraLLEl-GS's scanout through the runtime's host
   frame source (patch 0090); the CPU GS stays the default and still
-  answers the game's readbacks and events.
+  answers the game's readbacks and events. Step 3 built (2026-12-04,
+  [findings/31](findings/31-parallel-gs-alone.md)): `BEN10_GS_GPU=gpu`
+  lets paraLLEl-GS draw alone; the CPU GS draws nothing and its band
+  threads are not started; what the CPU side reads from GS memory is
+  copied from the GPU first (none up to the first level). The CPU GS stays
+  the default until the GPU-only mode is checked on Windows.
 - **Why**: Vulkan, LGPL-3.0, already integrated in a Windows port.
 - **Risk**: AMD drivers. See [KNOWN_ISSUES](KNOWN_ISSUES.md).
 - See [findings/05](findings/05-vulkan-renderer.md).

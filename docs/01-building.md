@@ -194,6 +194,8 @@ the CPU GS's picture. `BEN10_GS_GPU=record` with
 `BEN10_GS_GPU_RECORD=<file>` writes the GS's input to a file instead, to
 compare the two GS offline with `ben10_pgs_compare` (tools/pgs_compare,
 findings/30); the file is game data and stays out of the repository.
+`BEN10_GS_GPU=gpu` lets paraLLEl-GS draw alone: the CPU GS draws nothing
+and its threads are not started (findings/31).
 The CPU GS uses paraLLEl-GS's texture rules (mip levels, sixteenths of a
 texel) by default; `BEN10_GS_TEX_RULES=none`, `sixteenths` or `mipmaps`
 chooses others, for comparisons (findings/30 s.8-9).
