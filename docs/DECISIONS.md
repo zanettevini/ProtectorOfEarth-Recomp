@@ -319,21 +319,26 @@ Each decision: what, why, alternatives, and status
     requests go through the same interface. paraLLEl-GS and the CPU GS
     stay as references and fallbacks (`BEN10_GS_GPU=native|gpu|cpu`); the
     native renderer is opt-in until it matches them.
-  - **GPU API: OpenGL 3.3 core**, the API of the runtime's window
-    (raylib). The renderer draws into textures of the window's own
-    context, so the picture reaches the screen with no readback (at 4K,
-    copying the picture back from a Vulkan device each frame would cost
-    50 MB a frame), and shaders compile at run time with no shader
-    toolchain in the build. 3.3 has what the census asks for: float
-    render targets, dual-source blending, depth GEQUAL, `noperspective`
-    interpolation. A Vulkan version can come later behind the same
-    backend.
+  - **GPU API: Vulkan** (maintainer's choice, 2026-12-05; a first draft
+    of this decision said OpenGL 3.3, the window's API, to avoid a
+    readback and a shader toolchain). Through Granite, the Vulkan layer
+    paraLLEl-GS already brings into the build (MIT licence; device,
+    render passes, pipelines and descriptors handled for us), on the same
+    kind of device `src/gs/pgs_device.cpp` creates. Shaders are GLSL
+    compiled to SPIR-V at build time by glslang, fetched and built by
+    CMake like paraLLEl-GS (no Vulkan SDK needed).
+  - **Presentation**: the runtime's window is OpenGL (raylib). First, the
+    finished picture is copied back and given to the window through the
+    host frame source (patch 0090), as paraLLEl-GS's is (about 8 MB a
+    frame at 1920x1080). Later, the picture is shared with the window
+    without a copy (Vulkan external memory imported in OpenGL,
+    `GL_EXT_memory_object`), with the copy as the fallback.
   - **Threads**: the backend runs where the GS frontend runs (the game's
     threads); it only records a frame's work (draws, texture uploads,
     clears) into a command list. At each presentation request the list
-    goes to the window thread, which executes it in OpenGL and draws the
-    displayed buffer. A runtime hook (a PS2Recomp patch) lets the port
-    draw the window instead of the CPU frame texture.
+    goes to the renderer's own thread (it owns the Vulkan device, like
+    the paraLLEl-GS thread), which executes it and publishes the
+    displayed picture.
   - **Buffers**: render targets keyed by frame buffer address, width and
     format, at the chosen scale (any factor: 2.5x gives 1600x1120, 5x
     gives 3200x2240); depth buffers keyed by address. The tricks of
@@ -346,9 +351,9 @@ Each decision: what, why, alternatives, and status
   - **Pixels**: positions from the GS's 1/16-pixel coordinates scaled to
     the target; S, T, Q interpolated linearly in screen space and divided
     per pixel (as the GS does); depth = Z / 2^24 with GEQUAL; blending in
-    float targets with the PS2's alpha scale (128 = 1.0); alpha test
-    FB_ONLY in two draws; texture functions and region clamp in the
-    shader.
+    float targets with the PS2's alpha scale (128 = 1.0, dual-source
+    blending for the factor); alpha test FB_ONLY in two draws; texture
+    functions and region clamp in the shader.
   - **Improvements, each an option with the PS2's look as default**: the
     display buffer kept at 32 bits (no 16-bit dithering), one circuit
     shown instead of the anti-flicker merge, mipmaps generated with
@@ -365,7 +370,8 @@ Each decision: what, why, alternatives, and status
   at most, findings/32 s.6), or a general PS2 hardware renderer like
   PCSX2's (years of work for every game's tricks; this game needs a
   handful).
-- **Risk**: games drawing at 1/16-pixel precision show seams and
+- **Risk**: the copy back to the window costs bus time at 4K until the
+  shared image is done. Games drawing at 1/16-pixel precision show seams and
   half-pixel shifts when scaled (PCSX2 has many per-game fixes for this);
   the copies of s.4 are full-screen sprites aligned to pixels, which may
   need a special case (copy the render target directly).

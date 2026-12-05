@@ -3,7 +3,7 @@
 ## For the agent
 
 **Current work: the native renderer (decision D19).** The game's
-primitives drawn as OpenGL triangles at any resolution, as a
+primitives drawn as Vulkan triangles (through Granite) at any resolution, as a
 `GSRasterBackend` in `src/gs/native/`. Done: the census of what the game
 asks of the GS ([findings/33](findings/33-gs-usage-census.md)). **Next:**
 step 1 of D19 (record the frame's work, untextured primitives into the
