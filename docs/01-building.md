@@ -225,7 +225,11 @@ built and is off by default:
 
 `BEN10_60FPS=1` runs the levels at 60 frames per second when the PC keeps
 up (findings/35): the game's own frame-rate setting, as its menus use it.
+When the PC cannot keep up, the port goes back to 30 fps for a few
+seconds (a `[60fps] ... 30 fps for N s` line) and then tries again.
 Experimental: whether everything keeps its speed is not checked yet.
+With `BEN10_FPS_LOG=1` the log shows the frame rate: at 60 fps, as many
+game frames as VBlanks.
 
 `BEN10_GS_GPU_READBACK=async` takes each picture one VBlank later without
 waiting for the GPU (findings/29). The CPU GS uses paraLLEl-GS's texture

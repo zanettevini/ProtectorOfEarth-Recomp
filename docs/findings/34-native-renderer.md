@@ -2,7 +2,8 @@
 
 Status: draws the game on Linux (Mesa lavapipe) from boot to the first
 level, at 1x close to the CPU GS and at any scale; opt-in
-(`BEN10_GS_GPU=native`); Windows untested.
+(`BEN10_GS_GPU=native`); on Windows (AMD) 30 fps at scale 3 and 4 with 2x2
+super-sampling (s.5), the picture not yet reported.
 
 ## 1. What was asked
 
@@ -154,9 +155,24 @@ skipped, no transfer other than uploads, no GS memory read by the game.
   surfaces now match only within their drawn lines: 0.08% off by more
   than 8, worst 30.
 
-## 5. Open
+## 5. Windows
 
-- Windows (AMD): speed, the picture, the rest of the game.
+The maintainer's PC (AMD RX 6750 XT, Vulkan 1.4.315), 2026-12-05, with
+`BEN10_NATIVE_SSAA=2`, `BEN10_NATIVE_MIP_BIAS=auto`, `BEN10_NATIVE_SHARP=1`,
+`BEN10_NATIVE_FULL_COLOUR=1`, fullscreen:
+
+| Scale | Picture | Result |
+|---|---|---|
+| 3 | 1920x1344, drawn at 3840x2688 | 30 fps steady (the game's own rate) past VBlank 6000, "game waited 0 times", no primitive skipped, no GS memory read |
+| 4 | 2560x1792, drawn at 5120x3584 | the same, past VBlank 9000 |
+
+The run at scale 1 used an executable built before the renderer (its log
+shows the CPU GS drawing): not tested yet. How the picture looks was not
+reported yet.
+
+## 6. Open
+
+- Windows (AMD): scale 1, the picture, the rest of the game.
 - Fog and points/lines are not drawn (not in the census).
 - The copy back to the window (a shared image instead, D19).
 - Improvements: super-sampling anti-aliasing (`BEN10_NATIVE_SSAA`) and a

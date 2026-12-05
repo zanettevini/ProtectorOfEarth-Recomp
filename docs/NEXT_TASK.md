@@ -4,9 +4,16 @@
 
 **60 fps** ([findings/35](findings/35-frame-rate.md)): the game paces
 itself by a per-mode flip interval and a time step; `BEN10_60FPS=1` gives
-the levels the menus' 60 fps settings. **Now (Windows):** play the first
-level with `BEN10_60FPS=1 BEN10_FPS_LOG=1`; check the frame rate and
-whether movement, animations and cutscenes keep their speed.
+the levels the menus' 60 fps settings. The first Windows test stayed at
+30 fps: every VIF1 transfer ended only at a VBlank start, two per frame
+(s.6). Fixed by patch 0097 (the delivery limit checked at time-slice
+ends) and a 300,000-cycle limit with `BEN10_60FPS`; the port's own
+fallback to 30 fps replaces the game's, which needs Timer 0 (s.7). On
+Linux one frame per VBlank. **Now (Windows, full rebuild: the patch set
+changed):** play the menus and the first level with `BEN10_60FPS=1
+BEN10_FPS_LOG=1`; check that game frames equal VBlanks (about 60), the
+`[60fps] ... 30 fps for` lines, and whether movement, animations and
+cutscenes keep their speed. Without `BEN10_60FPS` nothing changed.
 
 **Current work: the native renderer (decision D19).** The game's
 primitives drawn as Vulkan triangles (through Granite) at any resolution, as a
@@ -17,12 +24,10 @@ renderer, textures, the game's buffer tricks, presentation;
 `BEN10_GS_GPU=native` with `BEN10_NATIVE_SCALE`, `BEN10_NATIVE_SSAA`,
 `BEN10_NATIVE_MIP_BIAS`, `BEN10_NATIVE_SHARP`, `BEN10_NATIVE_FULL_COLOUR`;
 mipmaps; at 1x within 0.08% of the CPU GS's pixels (more than 8 off) in
-the first level. **Now (Windows, full rebuild: the CMake file changed
-and glslang is fetched once; Python 3 needed):** run with
-`BEN10_GS_GPU=native` at scale 1 (compare with paraLLEl-GS) and at scale 3
-with `BEN10_NATIVE_SSAA=2` through the menus and the first level; check
-the picture, the frame rate and the `[gs-native]` lines (a configure
-warning about Python means the renderer was not built). **Next:** a
+the first level. On Windows (AMD) 30 fps at scale 3 and 4 with
+`BEN10_NATIVE_SSAA=2`, the game never waiting (findings/34 s.5). **Now
+(Windows):** scale 1 (the first run used an old executable), and the
+maintainer's view of the picture against paraLLEl-GS. **Next:** a
 shared image instead of the copy back, widescreen (needs the game's
 projection, not the renderer), then the default. paraLLEl-GS's higher resolution (findings/32) stays
 available meanwhile.

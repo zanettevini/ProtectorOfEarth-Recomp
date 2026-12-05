@@ -1,10 +1,13 @@
 # 35. How the game paces its frames, and a 60 fps option
 
 Status: the pacing is understood from the game's code and its state read
-while running; `BEN10_60FPS=1` switches the game to 60 fps on Linux (the
-values change as intended in the title screen and the first level); the
-game's speed at 60 fps is untested (the Linux machine runs the port far
-below full speed).
+while running. `BEN10_60FPS=1` switches the game's settings to 60 fps; on
+Windows that alone left it at 30 fps, because each VIF1 transfer ended only
+at the next VBlank (s.6). With patch 0097 and a delivery limit, the game
+finishes one frame per VBlank in the menus and the first level on Linux
+(in the port's guest time; the Linux machine is far below full speed), and
+an override of the port's own falls back to 30 fps when the PC cannot keep
+up. The game's speed at 60 fps is untested.
 
 ## 1. What was asked
 
@@ -76,9 +79,97 @@ mode. Not checked:
   and GS work);
 - cutscenes and movies (they set their own interval).
 
-## 5. Open
+## 5. First Windows test: still 30 fps
 
-- The Windows test: frame rate (`BEN10_FPS_LOG=1`), and whether
-  movement, animations, the HUD's timers and cutscenes keep their speed.
+The maintainer's PC (2026-12-05), `BEN10_60FPS=1 BEN10_FPS_LOG=1`,
+paraLLEl-GS: the switch happened in the first level (`[60fps] base flip
+interval 2 -> 1`), but the log kept 30 game frames for 60 VBlanks, in the
+menus as well as in the level, with the game thread busy about 10 ms per
+frame: the PC had time to spare.
+
+## 6. Why: each VIF1 transfer cost a VBlank
+
+Found with an event trace added to the frame-rate log
+(`BEN10_FPS_TRACE=N`, `BEN10_FPS_TRACE_FUNCS`): it prints the VBlank
+handler, the VIF1 DMA end handler, the logic tick and chosen functions,
+each with the frame flags (state+0x08) and the EE cycle count since the
+last VBlank (the port's guest clock; a VBlank is 4.9 million cycles).
+
+The frame flags (state+0x08), from the handlers' code:
+
+| Bit | Set by | Meaning |
+|---|---|---|
+| 0x01 | `FUN_0014f270` (kicks a frame's VIF1 chain) | a frame's transfer in flight |
+| 0x02 | the DMA end handler `FUN_0012e670` | that transfer ended: the frame can be shown |
+| 0x04 | the game | a frame is ready (the VBlank handler flips when 0x02 and 0x04 are both set) |
+| 0x08 | the flip `FUN_0014eb10` | the flip's own transfer in flight |
+| 0x10 | `FUN_0014f218` | a finished frame waits for the transfer in flight; the DMA end handler kicks it |
+
+One frame at 60 fps needs, within one VBlank: the flip (VBlank handler),
+the end of the flip's transfer (which kicks the next frame's chain), the
+end of that chain. The game's drawing function (`FUN_00143d58` in the
+levels) spins until the previous chain has ended. The EE never idles
+(the game spins on its flags, and its idle thread spins too).
+
+With async VIF1 (D15, findings/21 s.22) a transfer ends for the EE at a
+VIF1/DMA register access, when the EE idles, or at the next VBlank start.
+The game touches neither while it spins, so every transfer ended at a
+VBlank start: the flip's transfer at one, the frame's chain at the next.
+The trace in the first level (60 fps settings, no limit) shows it:
+
+```
+vblank-before flags 05 ...                 (nothing ready: no flip)
+tick-start flags 15 ee +136800 ...         (the logic, then the drawing)
+143d58-start flags 15 ee +331976 ...
+143d58-end flags 15 ee +4915400 ...        (spun until the VBlank)
+dma-end-before flags 15 ee +4915408 ...    (the frame's chain ends at the VBlank)
+vblank-before flags 16 ...                 (flip)
+dma-end-before flags 1C ee +4915264 ...    (the flip's transfer ends at the next VBlank)
+```
+
+Two VBlanks per frame whatever the PC's speed: 30 fps. The menus were
+also at 30 in the port (on the console they flip every VBlank), for the
+same reason. The title screen plays a movie (s.3: the base interval alone
+while a movie plays; the movie's own pace decides).
+
+`BEN10_ASYNC_VU1_CYCLES` (a limit in EE cycles after the kick) did not
+help by itself: the limit was only checked when the EE went back to the
+scheduler's loop, which a spinning guest does not do.
+
+## 7. The fix
+
+- Patch 0097: the scheduler checks the delivery limit at every EE
+  time-slice end (65,536 cycles), so a spinning guest returns to the
+  scheduler's loop, which ends the transfer and runs the DMA end handler.
+  Nothing changes without a limit.
+- With `BEN10_60FPS`, the limit defaults to 300,000 EE cycles (about
+  1 ms of the console's time; `src/vu/async_vu1_install.cpp`).
+  `BEN10_ASYNC_VU1_CYCLES` still overrides it. When the worker thread has
+  not finished a transfer by then, the EE waits for it.
+- The game's late-frame rule cannot work in the port: it compares EE
+  Timer 0 times (state+0x24 to +0x2A: the times of the logic, the drawing
+  and the transfer) with the VBlank's 262 lines, and the port's Timer 0
+  reads 0, so every frame counts as on time. When the port is too slow
+  for 60, its VBlanks come late (they follow the EE's clock) and the game
+  would run in slow motion. `src/overrides/frame_rate_60.cpp` has its own
+  rule: every 60 VBlanks it measures their host time; below 56 VBlanks a
+  second it holds the on-time count (state+0x14) at 0, so the game's rule
+  flips every second VBlank with two 1/60 s ticks (30 fps at full speed);
+  after 5 s it tries 60 again, each failure doubling the hold up to 80 s,
+  a minute at 60 resetting it. A loading pause can trigger it once.
+
+Checked on Linux (`BEN10_GS_GPU=cpu`): in the menus and in the first
+level the game finishes one frame per VBlank (the frame-rate log shows as
+many game frames as VBlanks); the Linux machine reaches about 10 VBlanks
+a second, so the fallback engages and the log shows one frame per two
+VBlanks.
+
+## 8. Open
+
+- The Windows test: whether the PC holds 60 (`[60fps] ... 30 fps for`
+  lines mean it did not), and whether movement, animations, the HUD's
+  timers and cutscenes keep their speed.
 - If some logic counts frames, find it and scale it, or limit the option
   to what is right.
+- Timer 0: the game times its frames with it; the port does not run it
+  (the state's times read 0). Not needed by anything known.

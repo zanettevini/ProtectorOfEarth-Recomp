@@ -26,8 +26,14 @@
 //   flips every VBlank and moves its logic by 1/60 s per tick. When the
 //   port cannot draw 60 frames a second, the game's own late-frame rule
 //   doubles the interval and the ticks (30 frames, two 1/60 s ticks each),
-//   so its speed stays the same. Without the variable nothing is
-//   installed. Untested on gameplay timing: logic that counts frames
+//   so its speed stays the same. That rule measures frames with EE Timer 0,
+//   which the port does not run (the times read 0), so this override has
+//   its own: when 60 VBlanks take clearly longer than a second of host
+//   time, it holds the game's on-time count at 0 for a while (30 fps at
+//   full speed), then tries 60 again (findings/35 s.7). The VIF1 transfers
+//   must also end within a VBlank: with BEN10_60FPS the async VIF1 worker
+//   gets a delivery limit (src/vu/async_vu1_install.cpp, patch 0097).
+//   Without the variable nothing is installed. Untested on gameplay timing: logic that counts frames
 //   instead of using the time step would run twice as fast (findings/35
 //   s.4).
 
@@ -35,6 +41,8 @@
 #include "ps2_runtime_macros.h"
 #include "game_overrides.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -47,8 +55,74 @@ namespace ben10::frame_rate_60
     constexpr uint32_t kGameObject = 0x00266C70u;      // the game object (FUN_00143660's s0)
     constexpr uint32_t kTimeStep = kGameObject + 0x68u; // float, seconds per logic tick
 
+    constexpr uint32_t kOnTimeFrames = 0x00268554u;    // frame state + 0x14
+    constexpr uint32_t kVBlankCounter = 0x0026854Cu;   // frame state + 0x0C
+
     PS2Runtime::RecompiledFunction g_original = nullptr;
     uint32_t g_reported = 0;
+
+    // The port's own late-frame rule (findings/35 s.7). The game decides
+    // that frames are late from EE Timer 0 times that the port does not
+    // produce (they read 0), so it never falls back to 30 fps by itself.
+    // When the port cannot keep up, its VBlanks come late instead (they
+    // follow the EE's clock), and the game would run in slow motion. So
+    // the host time of every 60 VBlanks is measured; when they took longer
+    // than 60/kSlowRate seconds, the on-time count (+0x14) is held at 0 for
+    // a while: the game's own rule then flips every second VBlank with two
+    // 1/60 s ticks per frame (30 fps at full speed). After the hold, 60 fps
+    // is tried again; each failure doubles the hold (5 s up to 80 s), a
+    // minute at 60 fps resets it.
+    constexpr uint32_t kMeasureVBlanks = 60u;
+    constexpr double kSlowRate = 56.0;            // VBlanks per second below which 60 fps is given up
+    constexpr double kFirstHoldSeconds = 5.0;
+    constexpr double kLongestHoldSeconds = 80.0;
+    constexpr double kGoodSecondsToReset = 60.0;
+
+    using Clock = std::chrono::steady_clock;
+    bool g_sixtyMode = false;                     // the override switched the current mode to 60 fps
+    uint32_t g_measureStartVBlank = 0;
+    Clock::time_point g_measureStart{};
+    Clock::time_point g_holdUntil{};
+    Clock::time_point g_goodSince{};
+    double g_holdSeconds = kFirstHoldSeconds;
+    uint32_t g_fallbacks = 0;
+
+    void watchPace(uint8_t *rdram)
+    {
+        const auto now = Clock::now();
+        const uint32_t vblank = FAST_READ32(kVBlankCounter);
+        const bool holding = now < g_holdUntil;
+        if (holding)
+            FAST_WRITE32(kOnTimeFrames, 0u);
+        if (g_measureStart.time_since_epoch().count() == 0 || vblank < g_measureStartVBlank)
+        {
+            g_measureStart = now;
+            g_measureStartVBlank = vblank;
+            g_goodSince = now;
+            return;
+        }
+        if (vblank - g_measureStartVBlank < kMeasureVBlanks)
+            return;
+        const double seconds = std::chrono::duration<double>(now - g_measureStart).count();
+        const double rate = (vblank - g_measureStartVBlank) / seconds;
+        g_measureStart = now;
+        g_measureStartVBlank = vblank;
+        if (holding)
+            return;
+        if (rate < kSlowRate)
+        {
+            g_holdUntil = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(g_holdSeconds));
+            FAST_WRITE32(kOnTimeFrames, 0u);
+            if (g_fallbacks++ < 8u)
+                std::fprintf(stderr, "[60fps] %.1f VBlanks per second: 30 fps for %.0f s (BEN10_60FPS)\n", rate, g_holdSeconds);
+            g_holdSeconds = std::min(g_holdSeconds * 2.0, kLongestHoldSeconds);
+            g_goodSince = g_holdUntil;
+        }
+        else if (std::chrono::duration<double>(now - g_goodSince).count() >= kGoodSecondsToReset)
+        {
+            g_holdSeconds = kFirstHoldSeconds;
+        }
+    }
 
     void tickFunction(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -57,6 +131,7 @@ namespace ben10::frame_rate_60
         const uint32_t base = FAST_READ32(kBaseInterval);
         if (base == 2u)
         {
+            g_sixtyMode = true;
             FAST_WRITE32(kBaseInterval, 1u);
             const float step = 1.0f / 60.0f;
             uint32_t bits;
@@ -65,6 +140,12 @@ namespace ben10::frame_rate_60
             if (g_reported++ < 4u)
                 std::fprintf(stderr, "[60fps] base flip interval 2 -> 1 VBlank, logic step 1/60 s (BEN10_60FPS)\n");
         }
+        else if (base != 1u)
+        {
+            g_sixtyMode = false;
+        }
+        if (g_sixtyMode && FAST_READ32(kBaseInterval) == 1u)
+            watchPace(rdram);
         g_original(rdram, ctx, runtime);
     }
 

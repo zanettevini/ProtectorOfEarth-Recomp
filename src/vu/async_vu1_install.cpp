@@ -20,8 +20,10 @@
 //   VIF1/GIF/DMA/VU1/GS-control state, the EE going idle, the next VBlank
 //   start (so the handler still runs before the VBlank handler that kicks
 //   the next transfer), or, if BEN10_ASYNC_VU1_CYCLES is set, that many EE
-//   cycles after the kick. That is later in EE time than the default model
-//   (as on the console), but it does not depend on which thread is faster.
+//   cycles after the kick (checked at every EE time-slice end, patch 0097;
+//   300,000 by default with BEN10_60FPS, findings/35 s.7). That is later
+//   in EE time than the default model (as on the console), but it does not
+//   depend on which thread is faster.
 //   With BEN10_ASYNC_VU1=0 the runtime's default model runs: each transfer
 //   is done inside its kick, on the game thread.
 
@@ -30,6 +32,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace ben10::async_vu1
 {
@@ -40,6 +43,20 @@ namespace ben10::async_vu1
     // almost every time (findings/21 s.22).
     constexpr uint64_t kDefaultDeliveryCycles = 0u;
 
+    // With the 60 fps option (BEN10_60FPS, findings/35 s.7) a frame has to
+    // fit in one VBlank: the flip's transfer and the frame's transfer must
+    // both end within it, while the game spins on its own flags (the EE is
+    // never idle). Delivered only at the next VBlank, each transfer costs a
+    // VBlank and the game stays at 30 fps. 300,000 EE cycles is about 1 ms
+    // of the console's time.
+    constexpr uint64_t kSixtyFpsDeliveryCycles = 300000u;
+
+    bool sixtyFpsOn()
+    {
+        const char *setting = std::getenv("BEN10_60FPS");
+        return setting != nullptr && setting[0] != '\0' && std::strcmp(setting, "0") != 0;
+    }
+
     void apply(PS2Runtime &runtime)
     {
         // On unless BEN10_ASYNC_VU1 starts with '0' (D15).
@@ -49,7 +66,7 @@ namespace ben10::async_vu1
             std::fprintf(stderr, "[vif1-async] off (BEN10_ASYNC_VU1=0): VIF1/VU1 run inside each kick on the game thread\n");
             return;
         }
-        uint64_t cycles = kDefaultDeliveryCycles;
+        uint64_t cycles = sixtyFpsOn() ? kSixtyFpsDeliveryCycles : kDefaultDeliveryCycles;
         if (const char *c = std::getenv("BEN10_ASYNC_VU1_CYCLES"); c != nullptr && c[0] != '\0')
             cycles = std::strtoull(c, nullptr, 10);
         runtime.memory().setAsyncVif1(true, cycles);
@@ -65,5 +82,6 @@ namespace ben10::async_vu1
 
 // (The registration's name comes from its line number: in a unity build this
 // file and src/gs/gs_async_install.cpp share a translation unit, so the two
-// registrations must not sit on the same line.)
+// registrations must not sit on the same line; nor may it share a line with
+// another file's registration in general.)
 PS2_REGISTER_GAME_OVERRIDE("Async VIF1/VU1 (BEN10_ASYNC_VU1)", "SLUS_216.61", 0x00100008u, 0u, &ben10::async_vu1::apply);

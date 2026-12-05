@@ -1,0 +1,91 @@
+PS2Recomp patch 0097: async VIF1 delivery limit checked at EE time-slice ends
+
+What it is for: Protector of Earth Recomp's 60 fps option (findings/35 s.6-7).
+With async VIF1 (patch 0034) and a delivery limit (setAsyncVif1's
+deliveryCycles), a transfer in flight was only ended by the limit when the
+guest went back to the scheduler loop (pollAsyncVif1). A guest that spins on
+a flag set by its DMAC handler (the game waits so for its frame transfers,
+and its idle thread spins too) never goes back by itself, so the transfer
+still ended at the next VBlank start, one VBlank per transfer.
+
+The change:
+- EeScheduler::asyncVif1DeliveryDue(): true when a transfer is in flight, a
+  delivery limit is set and the EE has run that many cycles since the kick
+  (the kick's cycle is recorded the first time a new kick serial is seen,
+  here or in pollAsyncVif1).
+- EeScheduler::checkpointDue: at a time-slice end (every 65,536 cycles),
+  when asyncVif1DeliveryDue(), the slice is renewed and the guest returns
+  to the scheduler loop, whose pollAsyncVif1 ends the transfer and queues
+  the DMAC handler.
+Without a delivery limit (the default, 0) nothing changes.
+
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -398,6 +398,11 @@
+     // DMAC handlers; also dispatches them after a completion done by an EE
+     // register access. Returns true if it completed a transfer.
+     bool pollAsyncVif1(bool idle);
++    // Async VIF1 with a delivery limit: true when a transfer in flight has
++    // reached it (checked at time-slice ends by checkpointDue, so that a
++    // guest spinning on the DMAC handler's flag gets the handler on time).
++    // Records the kick's cycle the first time it sees a new kick.
++    [[nodiscard]] bool asyncVif1DeliveryDue() noexcept;
+     void scheduleEvent(uint64_t deadlineCycle, std::chrono::steady_clock::time_point hostDeadline, EeEvent event);
+     void updateNextDeadline();
+     [[nodiscard]] bool hasReadyAtOrAbovePriority(int priority) const;
+@@ -435,7 +440,7 @@
+     uint32_t m_pendingEeTimerInterrupts = 0;
+     uint64_t m_eeCycle = 0;
+     uint64_t m_vif1SeenKickSerial = 0; // async VIF1: the kick m_vif1KickCycle is for
+-    uint64_t m_vif1KickCycle = 0;      // EE cycle at the first scheduler pass after that kick
++    uint64_t m_vif1KickCycle = 0;      // EE cycle at the first scheduler pass or time-slice end after that kick
+     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
+     std::thread::id m_executorThread{};
+     std::atomic<bool> m_running{false};
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -361,6 +361,23 @@
+     m_eventCv.notify_one();
+ }
+ 
++bool EeScheduler::asyncVif1DeliveryDue() noexcept
++{
++    PS2Memory &memory = m_runtime.memory();
++    const uint64_t limit = memory.asyncVif1DeliveryCycles();
++    if (limit == 0u || !memory.vif1InFlight())
++    {
++        return false;
++    }
++    if (memory.vif1KickSerial() != m_vif1SeenKickSerial)
++    {
++        m_vif1SeenKickSerial = memory.vif1KickSerial();
++        m_vif1KickCycle = m_eeCycle;
++        return false;
++    }
++    return m_eeCycle - m_vif1KickCycle >= limit;
++}
++
+ bool EeScheduler::pollAsyncVif1(bool idle)
+ {
+     PS2Memory &memory = m_runtime.memory();
+@@ -414,6 +431,18 @@
+         return false;
+     }
+ 
++    // Async VIF1 with a delivery limit: a guest spinning on a flag that the
++    // DMAC handler sets never goes back to the scheduler loop by itself, so
++    // the limit is checked here too, once per time slice; when it has
++    // passed, the guest returns to the loop, whose pollAsyncVif1 ends the
++    // transfer and queues the handler.
++    if (asyncVif1DeliveryDue())
++    {
++        renewTimeSlice();
++        m_checkpointPending.store(true, std::memory_order_release);
++        return true;
++    }
++
+     const GuestThread *running = currentThread();
+     if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
+     {
