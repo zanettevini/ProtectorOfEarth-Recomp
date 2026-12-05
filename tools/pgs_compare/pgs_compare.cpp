@@ -63,6 +63,8 @@
 //                    presented picture is then compared with the CPU GS's
 //                    display buffer at each --every VBlank
 //     --native-full-colour  16-bit buffers keep full colour (no dithering)
+//     --native-ssaa N  super-sampling (drawn at scale x N, N x N samples
+//                    averaged per presented pixel)
 //     --ssaa-textures  with --ssaa: render textures keep their samples
 //                    (BEN10_GS_SSAA_TEXTURES)
 //     --window N     with --every E: paraLLEl-GS runs only for the N VBlanks
@@ -209,6 +211,7 @@ namespace
         std::string nativeScale = "1";
         bool nativeSharp = false;
         bool nativeFullColour = false;
+        uint64_t nativeSsaa = 1;
     };
 
     bool parse(int argc, char **argv, Options &o)
@@ -263,6 +266,8 @@ namespace
                 o.nativeSharp = true;
                 continue;
             }
+            if (a == "--native-ssaa" && next(o.nativeSsaa))
+                continue;
             if (a == "--native-full-colour")
             {
                 o.nativeFullColour = true;
@@ -611,6 +616,7 @@ int main(int argc, char **argv)
         native::RendererOptions options;
         options.scale = std::strtof(o.nativeScale.c_str(), nullptr);
         options.mergeCircuits = !o.nativeSharp;
+        options.superSampling = static_cast<uint32_t>(o.nativeSsaa);
         options.sixteenBitBuffers = !o.nativeFullColour;
         std::string error;
         renderer = native::Renderer::create(options, error);

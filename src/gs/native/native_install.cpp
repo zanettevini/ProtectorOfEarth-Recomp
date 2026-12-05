@@ -17,6 +17,11 @@
 //   BEN10_NATIVE_SCALE=<factor>   resolution as a multiple of the PS2's
 //                                 (default 1; 2.5 gives 1600x1120, 3 gives
 //                                 1920x1344)
+//   BEN10_NATIVE_SSAA=<n>         anti-aliasing: drawn at n times the scale,
+//                                 n x n samples averaged per pixel (2-4)
+//   BEN10_NATIVE_MIP_BIAS=<n>|auto  mip levels added to the GS's choice
+//                                 (auto: -log2 of the scale, sharper
+//                                 textures at higher resolutions)
 //   BEN10_NATIVE_SHARP=1          one CRT circuit instead of the game's
 //                                 two-line anti-flicker merge
 //   BEN10_NATIVE_FULL_COLOUR=1    the 16-bit display buffer keeps full
@@ -36,6 +41,8 @@
 #include "ps2_runtime.h"
 #include "runtime/gs/gs_frontend.h"
 
+#include <algorithm>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -250,6 +257,14 @@ namespace ben10::native
         RendererOptions options;
         if (const char *scale = std::getenv("BEN10_NATIVE_SCALE"); scale && *scale)
             options.scale = std::max(0.5f, std::min(8.0f, std::strtof(scale, nullptr)));
+        if (const char *ssaa = std::getenv("BEN10_NATIVE_SSAA"); ssaa && *ssaa)
+            options.superSampling = static_cast<uint32_t>(std::clamp(std::atoi(ssaa), 1, 4));
+        // BEN10_NATIVE_MIP_BIAS=<levels> or "auto" (-log2 of the scale:
+        // textures as sharp, relative to the pixels, as on the PS2).
+        if (const char *bias = std::getenv("BEN10_NATIVE_MIP_BIAS"); bias && *bias)
+            options.mipBias = std::strcmp(bias, "auto") == 0
+                                  ? -std::log2(std::max(1.0f, options.scale * float(options.superSampling)))
+                                  : std::strtof(bias, nullptr);
         options.mergeCircuits = !envFlag("BEN10_NATIVE_SHARP");
         options.sixteenBitBuffers = !envFlag("BEN10_NATIVE_FULL_COLOUR");
 
@@ -274,9 +289,9 @@ namespace ben10::native
             runtime.setHostWindowSize(int(640 * windowScale), int(448 * windowScale));
         }
         std::fprintf(stderr,
-                     "[gs-native] the native renderer draws (decision D19): scale %.2f (BEN10_NATIVE_SCALE), %s "
-                     "(BEN10_NATIVE_SHARP), %s (BEN10_NATIVE_FULL_COLOUR)\n",
-                     options.scale, options.mergeCircuits ? "CRT circuits merged as on the PS2" : "one CRT circuit",
+                     "[gs-native] the native renderer draws (decision D19): scale %.2f (BEN10_NATIVE_SCALE), "
+                     "super-sampling %ux%u (BEN10_NATIVE_SSAA), %s (BEN10_NATIVE_SHARP), %s (BEN10_NATIVE_FULL_COLOUR)\n",
+                     options.scale, options.superSampling, options.superSampling, options.mergeCircuits ? "CRT circuits merged as on the PS2" : "one CRT circuit",
                      options.sixteenBitBuffers ? "16-bit display buffer dithered as on the PS2" : "full colour");
         return true;
     }

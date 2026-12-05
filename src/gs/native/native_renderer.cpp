@@ -69,8 +69,12 @@ namespace ben10::native
             float regionMax[2];
             float sourceOffset[2];
             uint32_t dimx[2];
+            float lodK;
+            float lodScale;
+            uint32_t mipInfo;
+            float lodBias;
         };
-        static_assert(sizeof(PushConstants) == 72, "prim_constants.glsl layout");
+        static_assert(sizeof(PushConstants) == 88, "prim_constants.glsl layout");
 
         // present.frag's push constants.
         struct PresentConstants
@@ -223,7 +227,12 @@ namespace ben10::native
         public:
             bool init(const RendererOptions &options, std::string &error)
             {
-                m_scale = std::max(0.25f, options.scale);
+                // Surfaces are drawn at the output scale times the
+                // super-sampling factor; presentation averages it back.
+                m_outputScale = std::max(0.25f, options.scale);
+                m_superSampling = std::clamp<uint32_t>(options.superSampling, 1u, 8u);
+                m_scale = m_outputScale * float(m_superSampling);
+                m_lodBias = options.mipBias;
                 Util::register_thread_index(0);
                 if (!Vulkan::Context::init_loader(nullptr))
                 {
@@ -273,9 +282,10 @@ namespace ben10::native
 
                 const auto &props = m_device->get_gpu_properties();
                 char text[256];
-                std::snprintf(text, sizeof(text), "%s, Vulkan %u.%u.%u, scale %.2f", props.deviceName,
-                              VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
-                              VK_API_VERSION_PATCH(props.apiVersion), m_scale);
+                std::snprintf(text, sizeof(text), "%s, Vulkan %u.%u.%u, scale %.2f, super-sampling %ux%u",
+                              props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
+                              VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion),
+                              m_outputScale, m_superSampling, m_superSampling);
                 m_description = text;
                 return true;
             }
@@ -406,8 +416,8 @@ namespace ben10::native
                                             circuits[1].enabled ? circuits[1].width : 0u);
                 const uint32_t h = std::max(circuits[0].enabled ? circuits[0].height : 0u,
                                             circuits[1].enabled ? circuits[1].height : 0u);
-                const uint32_t outWidth = std::max(1u, uint32_t(std::lround(w * m_scale)));
-                const uint32_t outHeight = std::max(1u, uint32_t(std::lround(h * m_scale)));
+                const uint32_t outWidth = std::max(1u, uint32_t(std::lround(w * m_outputScale)));
+                const uint32_t outHeight = std::max(1u, uint32_t(std::lround(h * m_outputScale)));
 
                 m_cmd = m_device->request_command_buffer();
                 PresentConstants pc = {};
@@ -428,7 +438,7 @@ namespace ben10::native
                         images[i] = s->image;
                         offset[0] = c.dbx * m_scale;
                         offset[1] = (c.dby + row) * m_scale;
-                        scale = 1.0f;
+                        scale = float(m_superSampling); // surface pixels per output pixel
                         if (i == 0)
                             pc.flags |= 16u; // alpha stored as A / 128
                     }
@@ -438,7 +448,7 @@ namespace ben10::native
                         images[i] = decodeDisplay(c.fbp, c.fbw, c.psm, c.dbx, c.dby, c.width, c.height);
                         offset[0] = 0.0f;
                         offset[1] = 0.0f;
-                        scale = 1.0f / m_scale;
+                        scale = 1.0f / m_outputScale;
                     }
                 }
                 pc.flags |= (circuits[0].enabled ? 1u : 0u) | (circuits[1].enabled ? 2u : 0u) |
@@ -801,6 +811,19 @@ namespace ben10::native
                 return r | (g << 8) | (b << 16) | ((c & 0x8000u) ? 0x80000000u : 0u);
             }
 
+            // Mip levels beyond the first a draw can read (TEX1 MXL when MMIN
+            // is a mipmap filter, 2-5; at most 6; none for UV-addressed
+            // draws, which the GS does not mipmap here, as the CPU GS).
+            static uint32_t mipLevels(const DrawKey &k)
+            {
+                const uint32_t mmin = uint32_t((k.tex1 >> 6) & 7u);
+                if (mmin < 2u || mmin > 5u || k.fst)
+                    return 0u;
+                const uint32_t mxl = std::min<uint32_t>(uint32_t((k.tex1 >> 2) & 7u), 6u);
+                const uint32_t tw = std::min<uint32_t>(k.tex0.tw, 10u), th = std::min<uint32_t>(k.tex0.th, 10u);
+                return std::min(mxl, std::max(tw, th));
+            }
+
             // The texture for a draw, decoded from GS memory (cached).
             Vulkan::ImageHandle texture(const DrawKey &k)
             {
@@ -818,19 +841,50 @@ namespace ben10::native
                 mix(h);
                 mix(t.tcc);
                 mix(k.ta0 | (k.ta1 << 8) | (k.aem << 16));
+                const uint32_t levels = mipLevels(k) + 1u;
+                if (levels > 1u)
+                {
+                    mix(levels);
+                    mix(k.miptbp1);
+                    mix(k.miptbp2);
+                }
                 if (isIndexedPsm(t.psm))
                 {
                     mix(m_clutHash);
                     mix(t.csa);
                     mix(t.cpsm);
                 }
-                uint32_t firstPage = 0, endPage = 0;
-                const uint32_t bw = std::max<uint32_t>(1u, t.tbw);
-                pageRange(t.tbp0, bw, t.psm, h, firstPage, endPage);
+                // Each level's address and width (TEX0 for level 0, MIPTBP1
+                // for 1-3, MIPTBP2 for 4-6: TBP 14 bits, TBW 6 bits, 20 bits
+                // per level).
+                uint32_t levelTbp[7] = {t.tbp0};
+                uint32_t levelTbw[7] = {std::max<uint32_t>(1u, t.tbw)};
+                for (uint32_t level = 1; level < levels; ++level)
+                {
+                    const uint64_t mip = level <= 3u ? k.miptbp1 : k.miptbp2;
+                    const uint32_t slot = (level - 1u) % 3u;
+                    levelTbp[level] = uint32_t((mip >> (20u * slot)) & 0x3FFFu);
+                    levelTbw[level] = std::max<uint32_t>(1u, uint32_t((mip >> (20u * slot + 14u)) & 0x3Fu));
+                }
+                uint32_t firstPage = UINT32_MAX, endPage = 0;
+                uint32_t levelFirst[7], levelEnd[7];
+                for (uint32_t level = 0; level < levels; ++level)
+                {
+                    pageRange(levelTbp[level], levelTbw[level], t.psm, std::max(1u, h >> level), levelFirst[level],
+                              levelEnd[level]);
+                    firstPage = std::min(firstPage, levelFirst[level]);
+                    endPage = std::max(endPage, levelEnd[level]);
+                }
                 auto contentOf = [&]() {
-                    const size_t begin = size_t(firstPage) * 8192u;
-                    const size_t end = std::min<size_t>(size_t(endPage) * 8192u, kVramBytes);
-                    return begin < end ? hashWords(m_vram.data() + begin, end - begin) : 0u;
+                    uint64_t content = 1469598103934665603ull;
+                    for (uint32_t level = 0; level < levels; ++level)
+                    {
+                        const size_t begin = size_t(levelFirst[level]) * 8192u;
+                        const size_t end = std::min<size_t>(size_t(levelEnd[level]) * 8192u, kVramBytes);
+                        if (begin < end)
+                            content = hashWords(m_vram.data() + begin, end - begin, content);
+                    }
+                    return content;
                 };
                 auto found = m_textures.find(hash);
                 if (found != m_textures.end())
@@ -848,18 +902,27 @@ namespace ben10::native
                     }
                     m_textures.erase(found);
                 }
-                std::vector<uint32_t> texels(size_t(w) * h);
+                std::vector<uint32_t> texels[7];
+                Vulkan::ImageInitialData initial[7];
                 m_pageCache.Invalidate();
-                for (uint32_t y = 0; y < h; ++y)
-                    for (uint32_t x = 0; x < w; ++x)
-                    {
-                        const uint32_t raw = GSMem::ReadTexture(m_pageCache, m_vram.data(), t.psm, t.tbp0, bw, x, y);
-                        texels[size_t(y) * w + x] = decodeTexel(raw, k);
-                    }
+                for (uint32_t level = 0; level < levels; ++level)
+                {
+                    const uint32_t lw = std::max(1u, w >> level);
+                    const uint32_t lh = std::max(1u, h >> level);
+                    texels[level].resize(size_t(lw) * lh);
+                    for (uint32_t y = 0; y < lh; ++y)
+                        for (uint32_t x = 0; x < lw; ++x)
+                        {
+                            const uint32_t raw = GSMem::ReadTexture(m_pageCache, m_vram.data(), t.psm, levelTbp[level],
+                                                                    levelTbw[level], x, y);
+                            texels[level][size_t(y) * lw + x] = decodeTexel(raw, k);
+                        }
+                    initial[level] = {texels[level].data(), 0, 0};
+                }
                 auto info = Vulkan::ImageCreateInfo::immutable_2d_image(w, h, VK_FORMAT_R8G8B8A8_UNORM);
-                Vulkan::ImageInitialData initial = {texels.data(), 0, 0};
+                info.levels = levels;
                 DecodedTexture decoded;
-                decoded.image = m_device->create_image(info, &initial);
+                decoded.image = m_device->create_image(info, initial);
                 decoded.firstPage = firstPage;
                 decoded.endPage = endPage;
                 decoded.contentHash = contentOf();
@@ -1317,10 +1380,22 @@ namespace ben10::native
                 uint32_t flags = (uint32_t(t.tfx) << FLAG_TFX_SHIFT) | (t.tcc ? FLAG_TCC : 0u) |
                                  (k.fst ? FLAG_FST : 0u) | (uint32_t(k.clamp & 3u) << FLAG_WMS_SHIFT) |
                                  (uint32_t((k.clamp >> 2) & 3u) << FLAG_WMT_SHIFT);
-                // TEX1 MMAG (bit 5): bilinear when magnifying; the PS2's
-                // minification filters come with mipmaps (D19 step 4).
+                // TEX1 MMAG (bit 5): bilinear when magnifying. With mipmaps
+                // the shader picks the level and the filter (MMIN) from Q.
                 if ((k.tex1 >> 5) & 1u)
                     flags |= FLAG_LINEAR;
+                if (!source)
+                {
+                    const uint32_t mxl = mipLevels(k);
+                    int32_t lodK = int32_t((k.tex1 >> 32) & 0xFFFu);
+                    if (lodK & 0x800)
+                        lodK -= 0x1000;
+                    m_push.lodK = float(lodK);
+                    m_push.lodScale = std::ldexp(1.0f, int((k.tex1 >> 19) & 3u) + 4);
+                    m_push.mipInfo = mxl | (uint32_t((k.tex1 >> 6) & 7u) << 3) | (uint32_t(k.tex1 & 1u) << 6) |
+                                     (uint32_t((k.tex1 >> 5) & 1u) << 7);
+                    m_push.lodBias = m_lodBias;
+                }
                 if (source)
                 {
                     flags |= FLAG_SOURCE_RT;
@@ -1389,7 +1464,10 @@ namespace ben10::native
                 uint64_t revalidated = 0;
             };
 
-            float m_scale = 1.0f;
+            float m_scale = 1.0f;       // surface pixels per PS2 pixel
+            float m_outputScale = 1.0f; // presented pixels per PS2 pixel
+            uint32_t m_superSampling = 1;
+            float m_lodBias = 0.0f;
             std::unique_ptr<Vulkan::Context> m_context;
             std::unique_ptr<Vulkan::Device> m_device;
             Vulkan::Program *m_program = nullptr;

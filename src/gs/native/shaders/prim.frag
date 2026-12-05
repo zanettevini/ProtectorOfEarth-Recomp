@@ -35,17 +35,24 @@ float wrapCoord(float texel, uint mode, float size, float lo, float hi)
     return texel - size * floor(texel / size);
 }
 
+// The mip level read (0 without mipmaps) and its size and region bounds
+// in that level's texels.
+int gLevel = 0;
+vec2 gLevelSize;
+vec2 gRegionMin;
+vec2 gRegionMax;
+
 vec4 fetchTexel(vec2 texel)
 {
     uint wms = (pc.flags >> FLAG_WMS_SHIFT) & 3u;
     uint wmt = (pc.flags >> FLAG_WMT_SHIFT) & 3u;
-    vec2 t = vec2(wrapCoord(texel.x, wms, pc.textureSize.x, pc.regionMin.x, pc.regionMax.x),
-                  wrapCoord(texel.y, wmt, pc.textureSize.y, pc.regionMin.y, pc.regionMax.y));
+    vec2 t = vec2(wrapCoord(texel.x, wms, gLevelSize.x, gRegionMin.x, gRegionMax.x),
+                  wrapCoord(texel.y, wmt, gLevelSize.y, gRegionMin.y, gRegionMax.y));
     // A decoded texture is stored at 1 pixel per texel; a render target
     // sampled as a texture at the renderer's scale, from its row offset.
-    ivec2 size = textureSize(uTexture, 0);
+    ivec2 size = textureSize(uTexture, gLevel);
     ivec2 at = ivec2(floor((t + pc.sourceOffset) * pc.sourceScale + 0.5 * (pc.sourceScale - 1.0)));
-    return texelFetch(uTexture, clamp(at, ivec2(0), size - 1), 0);
+    return texelFetch(uTexture, clamp(at, ivec2(0), size - 1), gLevel);
 }
 
 // A render target sampled as a texture (the game's copies, findings/33
@@ -84,8 +91,36 @@ vec4 sampleTexture()
         vec4 rt = sampleRenderTarget(texel);
         return vec4(rt.rgb * 255.0, rt.a * 128.0);
     }
+    // Mipmaps (TEX1, GS manual 7.2): the GS's level of detail comes from Q,
+    // not from screen-space derivatives: LOD = K + 2^L * log2(1 / Q) (LCM
+    // 0) or K (LCM 1), in 1/16 steps rounded up; minifying when it is
+    // above 0, then MMIN's filter on the nearest level (the CPU GS's and
+    // paraLLEl-GS's rule, findings/30 s.8).
+    gLevelSize = pc.textureSize;
+    gRegionMin = pc.regionMin;
+    gRegionMax = pc.regionMax;
+    bool linear = (pc.flags & FLAG_LINEAR) != 0u;
+    uint mxl = pc.mipInfo & 7u;
+    if (mxl > 0u && (pc.flags & FLAG_FST) == 0u)
+    {
+        uint mmin = (pc.mipInfo >> 3) & 7u;
+        bool lcm = ((pc.mipInfo >> 6) & 1u) != 0u;
+        float f = lcm ? pc.lodK : pc.lodK - pc.lodScale * log2(abs(vSTQ.z));
+        float lod = ceil(f) * 0.0625 + pc.lodBias;
+        bool minifying = lcm ? (pc.lodK * 0.0625 > 0.0) : (f > 0.0);
+        linear = minifying ? (mmin == 4u || mmin == 5u) : (((pc.mipInfo >> 7) & 1u) != 0u);
+        gLevel = int(clamp(lod, 0.0, float(mxl)) + 0.5);
+        if (gLevel > 0)
+        {
+            float k = exp2(-float(gLevel));
+            texel *= k;
+            gLevelSize = max(vec2(1.0), floor(pc.textureSize * k));
+            gRegionMin = floor(pc.regionMin * k);
+            gRegionMax = floor(pc.regionMax * k);
+        }
+    }
     vec4 c;
-    if ((pc.flags & FLAG_LINEAR) != 0u)
+    if (linear)
     {
         // Bilinear between the four texels around the sample, the GS's
         // way: weights from the position minus half a texel.

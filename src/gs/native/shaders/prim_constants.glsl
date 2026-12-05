@@ -13,6 +13,10 @@ layout(push_constant, std430) uniform PushConstants
     vec2 regionMax;
     vec2 sourceOffset;   // a render target sampled as texture: its row offset, texels
     uvec2 dimx;          // DIMX: 16 signed 3-bit entries, entry (x, y) at bit 4 * (4 * y + x)
+    float lodK;          // TEX1 K (in 1/16)
+    float lodScale;      // 2^(TEX1 L + 4)
+    uint mipInfo;        // bits 0-2 MXL (levels in the image - 1), 3-5 MMIN, 6 LCM, 7 MMAG
+    float lodBias;       // levels added to the GS's choice (an option: negative is sharper)
 } pc;
 
 // flags

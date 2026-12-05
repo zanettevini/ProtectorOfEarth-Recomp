@@ -28,6 +28,14 @@ namespace ben10::native
         // Target pixels per PS2 pixel along each axis (1 = the PS2's
         // resolution; 2.5 gives 1600x1120 for the game's 640x448).
         float scale = 1.0f;
+        // Anti-aliasing by super-sampling: everything is drawn at scale x
+        // superSampling and each output pixel averages superSampling x
+        // superSampling samples (1 = off; 2 and 4 are the usual values).
+        uint32_t superSampling = 1;
+        // Mip levels added to the level the GS would pick (negative:
+        // sharper textures; -log2(scale) keeps the PS2's texel-to-pixel
+        // ratio at a higher resolution). 0 is the PS2's choice.
+        float mipBias = 0.0f;
         // 16-bit buffers (the game's display buffer) keep 5 bits per
         // channel with the PS2's dithering, as on the console. Off: they
         // keep the full colour (an improvement, D19).
