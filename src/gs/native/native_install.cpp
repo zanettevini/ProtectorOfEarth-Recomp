@@ -50,6 +50,7 @@
 
 #include "ps2_runtime.h"
 #include "ThreadNaming.h"
+#include "vu/vblank_slack.h"
 #include "runtime/gs/gs_frontend.h"
 
 #include <algorithm>
@@ -180,7 +181,8 @@ namespace ben10::native
                     // back) for it. The game draws at 30 fps, so about every
                     // other VBlank.
                     const bool changed = !job.frame->empty() || !m_havePresented ||
-                                         std::memcmp(job.regs, m_presentedRegs, sizeof(m_presentedRegs)) != 0;
+                                         std::memcmp(job.regs, m_presentedRegs, sizeof(m_presentedRegs)) != 0 ||
+                                         (m_presentLate && std::memcmp(job.regs, m_previousRegs, sizeof(m_previousRegs)) != 0);
                     renderer->execute(*job.frame);
                     if (job.number % kReportEvery == 0u)
                         m_reportPending = true; // printed with the next picture
@@ -196,7 +198,11 @@ namespace ben10::native
                     }
                     std::memcpy(m_presentedRegs, job.regs, sizeof(m_presentedRegs));
                     m_havePresented = true;
-                    const bool shown = renderer->present(job.regs, picture);
+                    // One VBlank late with the VIF1 slack (vblank_slack.h):
+                    // the previous VBlank's registers, after this VBlank's
+                    // work (the rest of that frame) has been drawn.
+                    const bool shown = renderer->present(m_presentLate ? m_previousRegs : job.regs, picture);
+                    std::memcpy(m_previousRegs, job.regs, sizeof(m_previousRegs));
                     if (shown)
                     {
                         publish(picture);
@@ -256,6 +262,8 @@ namespace ben10::native
             Recorder &m_recorder;
             RendererOptions m_options;
             std::thread m_thread;
+            bool m_presentLate = vblankSlackOn();  // one VBlank late (vblank_slack.h)
+            uint64_t m_previousRegs[15] = {};      // the previous VBlank's CRT registers
             std::promise<bool> m_ready;
             std::future<bool> m_readyFuture;
             bool m_failed = false;

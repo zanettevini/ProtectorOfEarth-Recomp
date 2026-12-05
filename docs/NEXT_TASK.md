@@ -11,9 +11,13 @@ maintainer's goal: 60 fps everywhere without falling back, then
 widescreen. Done: a quicker fallback (20-VBlank window); the profile of
 a fight (s.10) and four changes: decoupled VIF1 completion (patch 0098),
 the recorder's GS memory on its own thread, GIF FQC (0099), the IOP in
-batches (0100). **Now (Windows, full rebuild: the patch set changed):**
-`run-profile-60fps.bat` again in fights; then the jump bug at 60 fps
-(triple jump, hanging in the air) and the game's speed (step 4).
+batches (0100). The maintainer's run after these: mostly 60, short dips
+to 50-57 with the sound breaking up (s.13). Then one frame of VIF1/VU1
+slack at the VBlank with the native renderer presenting one VBlank late
+(patch 0101, `BEN10_VBLANK_SLACK`) and audio rate adaptation (s.13).
+**Now (Windows, full rebuild: the patch set changed):**
+`run-profile-60fps.bat` again in fights (dips, sound); then the jump bug
+at 60 fps (triple jump, hanging in the air) and the game's speed (step 4).
 
 **Current work: the native renderer (decision D19).** The game's
 primitives drawn as Vulkan triangles (through Granite) at any resolution, as a

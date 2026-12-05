@@ -229,7 +229,9 @@ When the PC cannot keep up, the port goes back to 30 fps for a few
 seconds (a `[60fps] ... 30 fps for N s` line) and then tries again.
 Experimental: whether everything keeps its speed is not checked yet.
 With `BEN10_FPS_LOG=1` the log shows the frame rate: at 60 fps, as many
-game frames as VBlanks.
+game frames as VBlanks. With the native renderer, a frame's VU1/GS work may
+run into the next frame and the picture is shown one VBlank (16.7 ms) late
+(findings/35 s.13); `BEN10_VBLANK_SLACK=0` turns that off.
 
 `BEN10_GS_GPU_READBACK=async` takes each picture one VBlank later without
 waiting for the GPU (findings/29). The CPU GS uses paraLLEl-GS's texture

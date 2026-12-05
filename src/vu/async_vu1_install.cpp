@@ -29,6 +29,7 @@
 
 #include "ps2_runtime.h"
 #include "game_overrides.h"
+#include "vu/vblank_slack.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -80,6 +81,12 @@ namespace ben10::async_vu1
         if (const char *d = std::getenv("BEN10_ASYNC_VU1_DECOUPLED"); d != nullptr && d[0] != '\0')
             decoupled = d[0] != '0';
         runtime.memory().setAsyncVif1Decoupled(decoupled);
+        // One frame of slack at the VBlank (patch 0101, vblank_slack.h).
+        const bool slack = decoupled && vblankSlackOn();
+        runtime.memory().setAsyncVif1VBlankSlack(slack);
+        if (slack)
+            std::fprintf(stderr, "[vif1-async] one frame of slack at the VBlank: the picture is shown one VBlank late "
+                                 "(BEN10_VBLANK_SLACK=0 turns it off)\n");
         if (decoupled)
             std::fprintf(stderr, "[vif1-async] decoupled completion: the game waits for the worker only at the next "
                                  "VBlank or when it touches VIF1/VU1/GS state (BEN10_ASYNC_VU1_DECOUPLED)\n");

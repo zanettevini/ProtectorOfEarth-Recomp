@@ -1,0 +1,110 @@
+PS2Recomp patch 0101: async VIF1, one frame of slack at the VBlank start
+
+What it is for: Protector of Earth Recomp's 60 fps (findings/35 s.13).
+With decoupled completion (patch 0098) the EE waits for the VIF1 worker at
+each VBlank start until every kick is done. In fights the worker's frame
+(VU1 programs and the GS front end) took 13-14 ms on average and more on
+some frames; those frames held the VBlank, the game ran a few percent
+slow for a few seconds and the sound broke up.
+
+The change (only with setAsyncVif1VBlankSlack(true), on top of decoupled
+completion):
+- Each kick carries its serial; the worker records the last one it
+  finished.
+- At a VBlank start the EE waits only for the kicks made before the
+  previous VBlank start, so a frame's VU1 and GS work may run into the
+  next frame; a transfer in flight is still completed for the EE there.
+- markVif1VBlank() moves the mark when nothing is pending (EeScheduler).
+Whoever shows the picture must then show the previous VBlank's picture
+(the port's native renderer does so in this mode).
+
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -378,6 +378,16 @@
+     // of a kick is copied at kick time, so the EE may reuse its buffers at
+     // once. The VU1 run's D/T stop is applied where the EE waited.
+     void setAsyncVif1Decoupled(bool decoupled) { m_vif1Decoupled = decoupled; }
++    // With decoupled completion: at a VBlank start, wait only for the kicks
++    // made before the previous VBlank start (one frame of slack for the
++    // worker) instead of all of them. The GS work of the latest frame may
++    // then still be running when the VBlank handlers run, so whoever shows
++    // the picture must show the previous VBlank's (the port's native
++    // renderer presents one VBlank late in that mode).
++    void setAsyncVif1VBlankSlack(bool slack) { m_vif1VBlankSlack = slack; }
++    bool asyncVif1VBlankSlack() const { return m_vif1VBlankSlack; }
++    // A VBlank start with nothing pending: the slack's mark moves on.
++    void markVif1VBlank() { m_vif1SlackSerial = m_vif1KickSerial; }
+     bool asyncVif1Decoupled() const { return m_vif1Decoupled; }
+     // A transfer not yet completed for the EE, or (decoupled) still queued
+     // or running on the worker.
+@@ -515,7 +525,11 @@
+     {
+         std::vector<PendingTransfer> transfers;
+         uint32_t fbrst = 0;
++        uint64_t serial = 0; // m_vif1KickSerial of the kick
+     };
++    bool m_vif1VBlankSlack = false;
++    uint64_t m_vif1DoneSerial = 0;             // the last kick the worker finished (under m_vif1Mutex)
++    uint64_t m_vif1SlackSerial = 0;            // the last kick before the previous VBlank start (EE thread)
+     std::deque<Vif1Job> m_vif1Queue;           // kicks not yet started by the worker (under m_vif1Mutex)
+     bool m_vif1Decoupled = false;
+     bool m_gifFqcShown = false;                // GIF_STAT FQC was set by a GIF kick (advanceEeTimers clears it)
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1950,6 +1950,10 @@
+             m_runtime.memory().syncVif1(PS2Memory::Vif1SyncReason::VBlank);
+             m_runtime.drainCompletedDmacHandlers(m_runtime.memory().getRDRAM());
+         }
++        else
++        {
++            m_runtime.memory().markVif1VBlank();
++        }
+         ++m_vsyncTick;
+         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+         if ((m_vsyncTick & 1u) != 0u)
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -2034,6 +2034,7 @@
+         Vif1Job queued;
+         queued.transfers = std::move(job);
+         queued.fbrst = fbrst;
++        queued.serial = m_vif1KickSerial + 1u; // the serial this kick gets below
+         m_vif1Queue.push_back(std::move(queued));
+         if (!m_vif1Decoupled)
+             m_vif1JobStopValid = false;
+@@ -2084,6 +2085,7 @@
+         }
+         {
+             std::lock_guard<std::mutex> lock(m_vif1Mutex);
++            m_vif1DoneSerial = job.serial;
+             if (m_vif1Queue.empty())
+             {
+                 m_vif1JobDone = true;
+@@ -2121,7 +2123,23 @@
+     if (!m_vif1InFlight && !(wait && m_vif1Busy.load(std::memory_order_acquire)))
+         return;
+     bool stopValid = false, stopD = false, stopT = false;
+-    if (wait)
++    if (wait && m_vif1Decoupled && m_vif1VBlankSlack && reason == Vif1SyncReason::VBlank)
++    {
++        // One frame of slack: only the kicks made before the previous
++        // VBlank start must be done.
++        const uint64_t target = m_vif1SlackSerial;
++        m_vif1SlackSerial = m_vif1KickSerial;
++        std::unique_lock<std::mutex> lock(m_vif1Mutex);
++        if (!m_vif1JobDone && m_vif1DoneSerial < target)
++        {
++            const auto waitStart = std::chrono::steady_clock::now();
++            m_vif1Cv.wait(lock, [this, target]()
++                          { return m_vif1JobDone || m_vif1DoneSerial >= target; });
++            m_vif1WaitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - waitStart).count();
++            ++m_vif1Waits;
++        }
++    }
++    else if (wait)
+     {
+         std::unique_lock<std::mutex> lock(m_vif1Mutex);
+         if (!m_vif1JobDone)

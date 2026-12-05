@@ -291,7 +291,37 @@ run, X presses scheduled by VBlank (the same game time in both modes):
   at 0x00267180-0x0026718C (previous, held, pressed, released) are clean
   at 60 fps: one press is one "pressed" tick.
 
-## 13. Open
+## 13. Windows after s.10: mostly 60; short dips and sound gaps
+
+The maintainer's run (2026-12-05, `run-profile-60fps.bat`, about four
+minutes of the first level with fights): most seconds at 60 game frames
+for 60 VBlanks; a few stretches of 50-57 VBlanks a second (the whole game
+a few percent slow) with the sound breaking up. The game thread no longer
+waits for the VIF1 worker during the frame (0.0 ms on average); in the dip
+windows its time was mostly the wait for the next VBlank's host time
+(`processDueDeadlines` 39% inclusive), the game's code, VU0 (14%) and the
+kick's copy of the chain (`startVif1Job`: allocation and copy, about
+10%). The VIF1 worker was busy about 67% there (VU1 blocks `b0A68` 10%,
+`b14F8` 6%, the GS front end about 16%), 11-14 ms a frame on average:
+the frames above 16.7 ms held the VBlank start, where the game waits for
+the worker. The sound is mixed in the IOP's time (guest time), so a slow
+stretch empties the host's buffer.
+
+Two changes:
+
+- **One frame of slack** (patch 0101, `src/vu/vblank_slack.h`): with
+  `BEN10_60FPS`, decoupled completion and the native renderer, the VBlank
+  start waits only for the kicks made before the previous VBlank start,
+  so a frame's VU1/GS work may run into the next frame; the native
+  renderer presents the previous VBlank's registers after the current
+  VBlank's work (one VBlank, 16.7 ms, later on screen).
+  `BEN10_VBLANK_SLACK=0` turns it off.
+- **Audio rate adaptation** (`src/audio/spu2_device.cpp`): the host's
+  audio callback keeps about 50 ms queued and plays up to 10% faster or
+  slower (linear interpolation) to stay there; after an underrun it waits
+  for 25 ms of sound before playing again.
+
+## 14. Open
 
 - At 60 fps the character can jump three times and hangs in the air at
   the first jump (the maintainer, 2026-12-05): jump logic that counts
