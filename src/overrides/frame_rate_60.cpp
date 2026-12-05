@@ -47,6 +47,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <string>
 
 namespace ben10::frame_rate_60
 {
@@ -128,8 +130,44 @@ namespace ben10::frame_rate_60
         }
     }
 
+    // Tools (BEN10_60FPS_SWITCH=<file>): while that file exists, the
+    // levels keep the game's own 30 fps settings, so the same scene can be
+    // compared at 30 and 60 fps in one run (the jump at 60 fps,
+    // findings/35 s.11).
+    std::string g_switchFile;
+    bool g_suspended = false;
+
     void tickFunction(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (!g_switchFile.empty())
+        {
+            static uint32_t ticks = 0;
+            if ((ticks++ % 30u) == 0u)
+            {
+                std::error_code error;
+                const bool suspend = std::filesystem::exists(g_switchFile, error);
+                if (suspend != g_suspended)
+                {
+                    g_suspended = suspend;
+                    std::fprintf(stderr, "[60fps] %s (BEN10_60FPS_SWITCH)\n", suspend ? "suspended: 30 fps" : "on again");
+                    if (suspend && g_sixtyMode)
+                    {
+                        // Back to the level's own settings: base 2, 1/30 s.
+                        FAST_WRITE32(kBaseInterval, 2u);
+                        const float step = 1.0f / 30.0f;
+                        uint32_t bits;
+                        std::memcpy(&bits, &step, sizeof(bits));
+                        FAST_WRITE32(kTimeStep, bits);
+                        g_sixtyMode = false;
+                    }
+                }
+            }
+            if (g_suspended)
+            {
+                g_original(rdram, ctx, runtime);
+                return;
+            }
+        }
         // A mode with the 30 fps base (2) gets the 60 fps one; checked on
         // every tick, since FUN_0012e808 sets it again when a mode starts.
         const uint32_t base = FAST_READ32(kBaseInterval);
@@ -164,6 +202,8 @@ namespace ben10::frame_rate_60
             std::fprintf(stderr, "[60fps] logic tick function not found, option not installed\n");
             return;
         }
+        if (const char *file = std::getenv("BEN10_60FPS_SWITCH"); file && *file)
+            g_switchFile = file;
         if (const char *fallback = std::getenv("BEN10_60FPS_FALLBACK"); fallback && std::strcmp(fallback, "0") == 0)
         {
             g_fallback = false;

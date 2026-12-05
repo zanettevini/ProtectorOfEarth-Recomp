@@ -2,6 +2,7 @@
 // See native_recorder.h for what it is for and native_frame.h for the format.
 
 #include "gs/native/native_recorder.h"
+#include "ThreadNaming.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -101,12 +102,97 @@ namespace ben10::native
         }
     }
 
-    Recorder::Recorder() : m_memory(std::make_unique<GSCpuBackend>()) {}
+    Recorder::Recorder() : m_memory(std::make_unique<GSCpuBackend>())
+    {
+        m_mirrorThread = std::thread([this] {
+            ThreadNaming::SetCurrentThreadName("GSMirror");
+            mirrorLoop();
+        });
+    }
 
-    void Recorder::Initialize(uint8_t *vram, uint32_t vramSize) { m_memory->Initialize(vram, vramSize); }
+    Recorder::~Recorder()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mirrorLock);
+            m_mirrorQuit = true;
+        }
+        m_mirrorCv.notify_all();
+        if (m_mirrorThread.joinable())
+            m_mirrorThread.join();
+    }
+
+    void Recorder::mirror(MirrorOp &&op)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mirrorLock);
+            m_mirrorQueue.push_back(std::move(op));
+        }
+        m_mirrorCv.notify_all();
+    }
+
+    void Recorder::mirrorLoop()
+    {
+        for (;;)
+        {
+            MirrorOp op;
+            {
+                std::unique_lock<std::mutex> lock(m_mirrorLock);
+                m_mirrorCv.wait(lock, [this] { return !m_mirrorQueue.empty() || m_mirrorQuit; });
+                if (m_mirrorQueue.empty())
+                    return; // quitting with nothing left
+                op = std::move(m_mirrorQueue.front());
+                m_mirrorQueue.pop_front();
+                m_mirrorBusy = true;
+            }
+            switch (op.kind)
+            {
+            case MirrorOp::Kind::Begin:
+                m_memory->BeginTransfer(op.transfer);
+                break;
+            case MirrorOp::Kind::Upload:
+                m_memory->UploadImage(op.data.data(), static_cast<uint32_t>(op.data.size()));
+                break;
+            case MirrorOp::Kind::Clut:
+                m_memory->LoadClut(op.tex0, op.texclut);
+                break;
+            case MirrorOp::Kind::TextureFlush:
+                m_memory->TextureFlush();
+                break;
+            case MirrorOp::Kind::WriteVram:
+                m_memory->WriteVram(op.psm, op.base, op.bw, op.x, op.y, op.value);
+                break;
+            case MirrorOp::Kind::Sync:
+                m_memory->Sync(op.sync);
+                break;
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_mirrorLock);
+                m_mirrorBusy = false;
+                if (op.kind == MirrorOp::Kind::Upload && m_mirrorBuffers.size() < 16u)
+                {
+                    op.data.clear();
+                    m_mirrorBuffers.push_back(std::move(op.data));
+                }
+            }
+            m_mirrorCv.notify_all();
+        }
+    }
+
+    void Recorder::waitForMirror() const
+    {
+        std::unique_lock<std::mutex> lock(m_mirrorLock);
+        m_mirrorCv.wait(lock, [this] { return m_mirrorQueue.empty() && !m_mirrorBusy; });
+    }
+
+    void Recorder::Initialize(uint8_t *vram, uint32_t vramSize)
+    {
+        waitForMirror();
+        m_memory->Initialize(vram, vramSize);
+    }
 
     void Recorder::Reset()
     {
+        waitForMirror();
         m_memory->Reset();
         std::lock_guard<std::mutex> lock(m_lock);
         m_frame.clear();
@@ -198,7 +284,11 @@ namespace ben10::native
 
     void Recorder::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
     {
-        m_memory->LoadClut(tex0, texclut);
+        MirrorOp op;
+        op.kind = MirrorOp::Kind::Clut;
+        op.tex0 = tex0;
+        op.texclut = texclut;
+        mirror(std::move(op));
         // The renderer decides with CLD whether this loads (as the GS does);
         // only indexed formats can load.
         const uint32_t psm = tex0.psm;
@@ -216,7 +306,10 @@ namespace ben10::native
 
     void Recorder::BeginTransfer(const GSTransferCommand &command)
     {
-        m_memory->BeginTransfer(command);
+        MirrorOp op;
+        op.kind = MirrorOp::Kind::Begin;
+        op.transfer = command;
+        mirror(std::move(op));
         if (command.direction != 0u)
         {
             // Local-to-host and local-to-local: not in the census.
@@ -234,7 +327,18 @@ namespace ben10::native
 
     void Recorder::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     {
-        m_memory->UploadImage(data, sizeBytes);
+        MirrorOp op;
+        op.kind = MirrorOp::Kind::Upload;
+        {
+            std::lock_guard<std::mutex> lock(m_mirrorLock);
+            if (!m_mirrorBuffers.empty())
+            {
+                op.data = std::move(m_mirrorBuffers.back());
+                m_mirrorBuffers.pop_back();
+            }
+        }
+        op.data.assign(data, data + sizeBytes);
+        mirror(std::move(op));
         std::lock_guard<std::mutex> lock(m_lock);
         Command chunk;
         chunk.kind = Command::Kind::TransferData;
@@ -247,7 +351,9 @@ namespace ben10::native
 
     void Recorder::TextureFlush()
     {
-        m_memory->TextureFlush();
+        MirrorOp op;
+        op.kind = MirrorOp::Kind::TextureFlush;
+        mirror(std::move(op));
         std::lock_guard<std::mutex> lock(m_lock);
         Command flush;
         flush.kind = Command::Kind::TextureFlush;
@@ -255,7 +361,13 @@ namespace ben10::native
         m_haveLastKey = false;
     }
 
-    void Recorder::Sync(GSSyncReason reason) { m_memory->Sync(reason); }
+    void Recorder::Sync(GSSyncReason reason)
+    {
+        MirrorOp op;
+        op.kind = MirrorOp::Kind::Sync;
+        op.sync = reason;
+        mirror(std::move(op));
+    }
 
     PresentationFrame Recorder::Present(const GSPresentationRequest &)
     {
@@ -274,23 +386,41 @@ namespace ben10::native
 
     uint32_t Recorder::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
     {
+        waitForMirror();
         return m_memory->ConsumeLocalToHostBytes(dst, maxBytes);
     }
 
     uint32_t Recorder::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
     {
         const_cast<RecorderStats &>(m_stats).vramReads.fetch_add(1, std::memory_order_relaxed);
+        waitForMirror();
         return m_memory->ReadVram(psm, base, bw, x, y);
     }
 
     void Recorder::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
     {
-        m_memory->WriteVram(psm, base, bw, x, y, value);
+        MirrorOp op;
+        op.kind = MirrorOp::Kind::WriteVram;
+        op.psm = psm;
+        op.base = base;
+        op.bw = bw;
+        op.x = x;
+        op.y = y;
+        op.value = value;
+        mirror(std::move(op));
     }
 
-    void Recorder::SnapshotVram(std::vector<uint8_t> &out) const { m_memory->SnapshotVram(out); }
+    void Recorder::SnapshotVram(std::vector<uint8_t> &out) const
+    {
+        waitForMirror();
+        m_memory->SnapshotVram(out);
+    }
 
-    GSTransferSnapshot Recorder::GetTransferSnapshot() const { return m_memory->GetTransferSnapshot(); }
+    GSTransferSnapshot Recorder::GetTransferSnapshot() const
+    {
+        waitForMirror();
+        return m_memory->GetTransferSnapshot();
+    }
 
     void Recorder::takeFrame(Frame &out)
     {

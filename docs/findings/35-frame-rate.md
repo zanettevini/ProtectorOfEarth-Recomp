@@ -209,8 +209,67 @@ each); the native renderer's thread is named NativeRenderer.
 for 60, the game then runs in slow motion, which lets the Linux machine
 test the game's logic at 60 fps.
 
-## 9. Open
+## 10. Where the time goes in fights at 60 fps, and four changes
 
+A Windows profile (`run-profile-60fps.bat`: native renderer at 3x with 2x2
+super-sampling, `BEN10_60FPS_FALLBACK=0`, `BEN10_PROFILE_THREAD=GameThread,
+VIF1Worker,NativeRenderer`), about four minutes of the first level with
+fights, 35-60 frames a second. Windows 8-20 (the fights):
+
+- Game thread: 42.5% of its samples inside `PS2Memory::syncVif1`, waiting
+  for the VIF1 worker; the game's drawing function `FUN_00143d58` 16.6%
+  inclusive; the IOP emulation about 8% (`IopKernel::beginNextReady`
+  3.8% self, the timers, DMA interrupts and callbacks: the IOP scheduler
+  pass ran for 4 IOP cycles at a time); `PS2Memory::advanceEeTimers` 3.6%
+  self (a map lookup of GIF_STAT on every call).
+- VIF1 worker: busy about 55% of the time. 15% of all its samples (a
+  quarter of its busy time) in `Recorder::UploadImage` ->
+  `GSCpuBackend::UploadImage` (the swizzled writes `WriteP8`, `WriteCT32`):
+  the native recorder's CPU copy of GS memory, which the game never
+  reads. Translated VU1 blocks (`b0A68`, `b14F8`, `b3650`, `b0E98`,
+  `b0508`) about 14%, the VU model helpers a few percent, the GS frontend
+  and the recorder the rest.
+- The native renderer's thread 5-8 ms a frame and the window thread 4-5
+  ms: not on the game's path.
+
+So at 60 fps the game's work and the VU1 work of a frame ran one after
+the other for a large part: the drawing function spins until the
+previous frame's VIF1 chain has ended, and the end of a transfer waited
+for the worker to finish running it.
+
+The changes:
+
+1. **Decoupled completion** (patch 0098, on with `BEN10_60FPS`,
+   `BEN10_ASYNC_VU1_DECOUPLED=0/1` overrides): the worker runs a queue of
+   kicks; the cycle limit (s.7), the EE going idle and a new kick complete
+   a transfer for the EE without waiting for the worker (its data was
+   copied at kick time); the game waits for the worker only where its
+   work must be done: the next VBlank start (so a frame's GS work is
+   complete when the VBlank handlers flip and the picture is taken) and
+   accesses to VIF1/GIF/DMA registers, VU1 memory and the GS CSR. A
+   frame's VU1 work now overlaps the game's work on the next frame, as on
+   the console. Checked on Linux (`BEN10_GS_GPU=native`, 60 fps without
+   fallback): menus, New Game, the intro cutscene, the first level and the
+   transformation look right; one game frame per VBlank. The game does
+   not use the GIF DMA channel during the level's frames (traced:
+   `FUN_001bf000`, which kicks it, is not called), so no GIF kick waits.
+2. **The recorder's GS memory on a thread of its own** ("GSMirror",
+   `src/gs/native/native_recorder.*`): uploads, CLUT loads and the rest go
+   to a queue that the mirror thread applies in order; a question about
+   GS memory (`ReadVram`, `SnapshotVram`, local-to-host bytes, the
+   transfer state) waits for the mirror first.
+3. **GIF_STAT's FIFO count** cleared only after a GIF kick set it (patch
+   0099).
+4. **The IOP in batches** of 128 IOP cycles (patch 0100).
+
+## 11. Open
+
+- At 60 fps the character can jump three times and hangs in the air at
+  the first jump (the maintainer, 2026-12-05): jump logic that counts
+  frames or ticks, not time. To find (step 4 of the plan). Tool:
+  `BEN10_60FPS_SWITCH=<file>` keeps the level at the game's own 30 fps
+  settings while that file exists, to compare the same scene at 30 and 60
+  in one run.
 - The left-movement report (s.8).
 - Whether movement, animations, the HUD's timers and cutscenes keep their
   speed at 60 fps.

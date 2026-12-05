@@ -1,0 +1,59 @@
+PS2Recomp patch 0099: GIF FIFO count cleared only after a GIF kick set it
+
+What it is for: Protector of Earth Recomp's 60 fps (findings/35 s.10). In
+a Windows profile of a fight, PS2Memory::advanceEeTimers was 3.6% of the
+game thread. It runs from EeScheduler::accountCycles every few dozen EE
+cycles, and every call looked GIF_STAT up in the I/O register map to clear
+the FIFO count (FQC) that a GIF kick shows.
+
+The change: a flag set where the GIF kick writes FQC; advanceEeTimers
+looks GIF_STAT up and clears FQC only when the flag is set, then clears
+the flag. GIF_STAT reads see the same values as before.
+
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -518,6 +518,7 @@
+     };
+     std::deque<Vif1Job> m_vif1Queue;           // kicks not yet started by the worker (under m_vif1Mutex)
+     bool m_vif1Decoupled = false;
++    bool m_gifFqcShown = false;                // GIF_STAT FQC was set by a GIF kick (advanceEeTimers clears it)
+     std::atomic<bool> m_vif1Busy{false};       // jobs queued or running (written under m_vif1Mutex)
+     bool m_vif1JobDone = true;                 // the queue is empty and the worker idle (under m_vif1Mutex)
+     bool m_vif1Quit = false;
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -415,11 +415,19 @@
+         return 0u;
+     }
+ 
+-    constexpr uint32_t kGifStat = 0x10003020u;
+-    constexpr uint32_t kGifFqcMask = 0x1F000000u;
+-    auto gifStatIt = m_ioRegisters.find(kGifStat);
+-    if (gifStatIt != m_ioRegisters.end())
+-        gifStatIt->second &= ~kGifFqcMask;
++    // The GIF FIFO count shown at a GIF kick lasts until the EE runs on.
++    // Only looked up after a kick set it: this runs for every few dozen EE
++    // cycles, and the map lookup was 3.6% of the game thread (findings/35
++    // s.10).
++    if (m_gifFqcShown)
++    {
++        constexpr uint32_t kGifStat = 0x10003020u;
++        constexpr uint32_t kGifFqcMask = 0x1F000000u;
++        auto gifStatIt = m_ioRegisters.find(kGifStat);
++        if (gifStatIt != m_ioRegisters.end())
++            gifStatIt->second &= ~kGifFqcMask;
++        m_gifFqcShown = false;
++    }
+ 
+     uint32_t interruptMask = 0u;
+     for (size_t index = 0; index < m_eeTimers.size(); ++index)
+@@ -1693,6 +1701,7 @@
+         constexpr uint32_t kGifFqcMask = 0x1F000000u;
+         uint32_t &gifStat = m_ioRegisters[kGifStat];
+         gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
++        m_gifFqcShown = true;
+     }
+ 
+     for (size_t idx = 0; idx < m_pendingGifTransfers.size(); ++idx)

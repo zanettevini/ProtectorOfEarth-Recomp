@@ -1,0 +1,256 @@
+PS2Recomp patch 0098: async VIF1 decoupled completion (a queue of kicks)
+
+What it is for: Protector of Earth Recomp's 60 fps (findings/35 s.10). In
+a Windows profile of a fight at 60 fps, the game thread spent 42% of its
+time in syncVif1, waiting for the VIF1 worker: the game's drawing function
+spins until the previous frame's VIF1 chain has ended (its DMA end
+handler), and with async VIF1 the end of a transfer for the EE waited for
+the worker to finish running it. So a frame's VU1 work and the game's work
+on the next frame ran one after the other for a large part.
+
+The change (only with setAsyncVif1Decoupled(true); without it the
+behaviour is as before):
+- The worker takes kicks from a queue, in order (each with the FBRST value
+  of its kick); vif1Pending() is true while a transfer is not completed for
+  the EE or the worker still has work.
+- syncVif1 for the cycle limit, the EE going idle or a new kick (Other)
+  completes the transfer for the EE (D_STAT, CHCR, QWC, the DMAC cause)
+  without waiting for the worker. The data of a kick was already copied at
+  kick time, so the EE may reuse its buffers.
+- The other points wait for the worker's queue to drain first: register,
+  FIFO, VU1 memory and GS CSR accesses (as before, now also while only the
+  worker is busy), and the next VBlank start (EeScheduler: vif1Pending), so
+  that a frame's GS work is complete when the VBlank handlers run and the
+  picture is taken. The VU1 run's D/T stop is applied there.
+- The I/O register guards and the GIF arbiter drain use vif1Pending().
+- setAsyncVif1(false) waits for the worker as before.
+
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -8,6 +8,7 @@
+ #include <vector>
+ #include <unordered_map>
+ #include <atomic>
++#include <deque>
+ #include <iostream>
+ #include <mutex>
+ #include <condition_variable>
+@@ -367,6 +368,20 @@
+     void setAsyncVif1(bool enabled, uint64_t deliveryCycles);
+     bool asyncVif1Enabled() const { return m_asyncVif1; }
+     bool vif1InFlight() const { return m_vif1InFlight; }
++    // Decoupled completion (with async VIF1): a transfer can be completed
++    // for the EE (the DMA end, at the cycle limit, a new kick or when the
++    // EE idles) while the worker still runs it; the worker keeps a queue of
++    // kicks in order. The EE waits for the worker only where its work must
++    // be finished: an access to state it works on (the registers, VU1
++    // memory, GS CSR... listed above) and the next VBlank start (so a
++    // frame's GS work is complete when the VBlank handlers run). The data
++    // of a kick is copied at kick time, so the EE may reuse its buffers at
++    // once. The VU1 run's D/T stop is applied where the EE waited.
++    void setAsyncVif1Decoupled(bool decoupled) { m_vif1Decoupled = decoupled; }
++    bool asyncVif1Decoupled() const { return m_vif1Decoupled; }
++    // A transfer not yet completed for the EE, or (decoupled) still queued
++    // or running on the worker.
++    bool vif1Pending() const { return m_vif1InFlight || m_vif1Busy.load(std::memory_order_acquire); }
+     uint64_t vif1KickSerial() const { return m_vif1KickSerial; }
+     uint64_t asyncVif1DeliveryCycles() const { return m_vif1DeliveryCycles; }
+     enum class Vif1SyncReason : uint32_t
+@@ -496,9 +511,15 @@
+     std::thread m_vif1Thread;
+     std::mutex m_vif1Mutex;
+     std::condition_variable m_vif1Cv;
+-    std::vector<PendingTransfer> m_vif1Job;
+-    bool m_vif1JobReady = false;
+-    bool m_vif1JobDone = true;
++    struct Vif1Job
++    {
++        std::vector<PendingTransfer> transfers;
++        uint32_t fbrst = 0;
++    };
++    std::deque<Vif1Job> m_vif1Queue;           // kicks not yet started by the worker (under m_vif1Mutex)
++    bool m_vif1Decoupled = false;
++    std::atomic<bool> m_vif1Busy{false};       // jobs queued or running (written under m_vif1Mutex)
++    bool m_vif1JobDone = true;                 // the queue is empty and the worker idle (under m_vif1Mutex)
+     bool m_vif1Quit = false;
+     uint32_t m_vif1JobFbrst = 0;
+     bool m_vif1JobStopValid = false;
+@@ -516,7 +537,7 @@
+     void syncVif1ForIoRegister(uint32_t address, bool write);
+     void syncVif1ForAccess(uint32_t address)
+     {
+-        if (!m_vif1InFlight)
++        if (!vif1Pending())
+             return;
+         // VU1 micro/data memory, and the GS registers GIF packets write
+         // (CSR SIGNAL/FINISH, SIGLBLID) or that govern them (IMR).
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1945,7 +1945,7 @@
+         // Async VIF1 (PS2Memory::setAsyncVif1): a transfer still in flight
+         // ends before the VBlank, so its DMAC handler is queued ahead of the
+         // VBlank handlers, the order the instant model and the console give.
+-        if (m_runtime.memory().vif1InFlight())
++        if (m_runtime.memory().vif1Pending())
+         {
+             m_runtime.memory().syncVif1(PS2Memory::Vif1SyncReason::VBlank);
+             m_runtime.drainCompletedDmacHandlers(m_runtime.memory().getRDRAM());
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1138,7 +1138,7 @@
+ 
+ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+ {
+-    if (m_vif1InFlight)
++    if (vif1Pending())
+         syncVif1ForIoRegister(address, true);
+     size_t timerIndex = 0u;
+     uint32_t timerOffset = 0u;
+@@ -1882,7 +1882,7 @@
+ 
+     // While a VIF1 transfer is in flight the GIF arbiter belongs to the
+     // worker (it drains it at the end of the job); a GIF kick syncs first.
+-    if (m_gifArbiter && !m_vif1InFlight)
++    if (m_gifArbiter && !vif1Pending())
+         m_gifArbiter->drain();
+ 
+     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
+@@ -1941,7 +1941,10 @@
+ void PS2Memory::setAsyncVif1(bool enabled, uint64_t deliveryCycles)
+ {
+     if (!enabled)
++    {
++        m_vif1Decoupled = false; // so that the sync below waits for the worker
+         syncVif1(Vif1SyncReason::Other);
++    }
+     m_asyncVif1 = enabled;
+     m_vif1DeliveryCycles = deliveryCycles;
+ }
+@@ -1971,7 +1974,9 @@
+ // copied here, so that later EE writes cannot change what VIF1 reads.
+ void PS2Memory::startVif1Job()
+ {
+-    syncVif1(Vif1SyncReason::Other); // a transfer still in flight ends first
++    // A transfer still in flight ends first: decoupled, only for the EE
++    // (the worker runs the kicks in order).
++    syncVif1(Vif1SyncReason::Other);
+     std::vector<PendingTransfer> job;
+     job.reserve(m_pendingVif1Transfers.size());
+     for (auto &p : m_pendingVif1Transfers)
+@@ -2017,11 +2022,14 @@
+     const uint32_t fbrst = m_vu1FbrstProvider ? m_vu1FbrstProvider() : 0u;
+     {
+         std::lock_guard<std::mutex> lock(m_vif1Mutex);
+-        m_vif1Job = std::move(job);
+-        m_vif1JobFbrst = fbrst;
+-        m_vif1JobStopValid = false;
+-        m_vif1JobReady = true;
++        Vif1Job queued;
++        queued.transfers = std::move(job);
++        queued.fbrst = fbrst;
++        m_vif1Queue.push_back(std::move(queued));
++        if (!m_vif1Decoupled)
++            m_vif1JobStopValid = false;
+         m_vif1JobDone = false;
++        m_vif1Busy.store(true, std::memory_order_release);
+         if (!m_vif1Thread.joinable())
+         {
+             m_vif1Quit = false;
+@@ -2043,20 +2051,20 @@
+     tl_onVif1Worker = true;
+     for (;;)
+     {
+-        std::vector<PendingTransfer> job;
++        Vif1Job job;
+         {
+             std::unique_lock<std::mutex> lock(m_vif1Mutex);
+             m_vif1Cv.wait(lock, [this]()
+-                          { return m_vif1JobReady || m_vif1Quit; });
++                          { return !m_vif1Queue.empty() || m_vif1Quit; });
+             if (m_vif1Quit)
+                 return;
+-            job = std::move(m_vif1Job);
+-            m_vif1Job.clear();
+-            m_vif1JobReady = false;
++            job = std::move(m_vif1Queue.front());
++            m_vif1Queue.pop_front();
++            m_vif1JobFbrst = job.fbrst; // read by vu1RunFbrst on this thread
+         }
+         try
+         {
+-            for (const auto &p : job)
++            for (const auto &p : job.transfers)
+                 processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+             if (m_gifArbiter)
+                 m_gifArbiter->drain();
+@@ -2067,7 +2075,11 @@
+         }
+         {
+             std::lock_guard<std::mutex> lock(m_vif1Mutex);
+-            m_vif1JobDone = true;
++            if (m_vif1Queue.empty())
++            {
++                m_vif1JobDone = true;
++                m_vif1Busy.store(false, std::memory_order_release);
++            }
+         }
+         m_vif1Cv.notify_all();
+     }
+@@ -2090,8 +2102,17 @@
+ 
+ void PS2Memory::syncVif1(Vif1SyncReason reason)
+ {
+-    if (!m_vif1InFlight)
++    // Decoupled: the cycle limit, the EE idling and a new kick complete
++    // the transfer for the EE without waiting for the worker; the other
++    // points need the worker's work done.
++    const bool waitForWorker = !m_vif1Decoupled ||
++                               (reason != Vif1SyncReason::Cycles && reason != Vif1SyncReason::Idle &&
++                                reason != Vif1SyncReason::Other);
++    const bool wait = waitForWorker;
++    if (!m_vif1InFlight && !(wait && m_vif1Busy.load(std::memory_order_acquire)))
+         return;
++    bool stopValid = false, stopD = false, stopT = false;
++    if (wait)
+     {
+         std::unique_lock<std::mutex> lock(m_vif1Mutex);
+         if (!m_vif1JobDone)
+@@ -2104,10 +2125,16 @@
+             m_vif1WaitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - waitStart).count();
+             ++m_vif1Waits;
+         }
++        stopValid = m_vif1JobStopValid;
++        stopD = m_vif1JobStopD;
++        stopT = m_vif1JobStopT;
++        m_vif1JobStopValid = false;
+     }
++    if (stopValid && m_vu1StopSink)
++        m_vu1StopSink(stopD, stopT);
++    if (!m_vif1InFlight)
++        return; // decoupled: the worker caught up with a transfer already completed for the EE
+     m_vif1InFlight = false;
+-    if (m_vif1JobStopValid && m_vu1StopSink)
+-        m_vu1StopSink(m_vif1JobStopD, m_vif1JobStopT);
+     completeDmaChannel(1u, 0x10009000u);
+     m_vif1Delivered = true;
+ 
+@@ -2160,6 +2187,7 @@
+ {
+     if (tl_onVif1Worker)
+     {
++        std::lock_guard<std::mutex> lock(m_vif1Mutex);
+         m_vif1JobStopValid = true;
+         m_vif1JobStopD = stoppedByD;
+         m_vif1JobStopT = stoppedByT;
+@@ -2544,7 +2572,7 @@
+ 
+ uint32_t PS2Memory::readIORegister(uint32_t address)
+ {
+-    if (m_vif1InFlight)
++    if (vif1Pending())
+         syncVif1ForIoRegister(address, false);
+     size_t timerIndex = 0u;
+     uint32_t timerOffset = 0u;

@@ -13,7 +13,11 @@
 //   (findings/31 s.2), but the frontend can ask (ReadVram, SnapshotVram,
 //   local-to-host transfers). The uploads also go to a GSCpuBackend that
 //   never draws, so GS memory there holds what the game uploaded; what the
-//   renderer drew is not in it (logged when asked for).
+//   renderer drew is not in it (logged when asked for). That backend is
+//   fed by a thread of its own (the "mirror"): swizzling the uploads took
+//   about a quarter of the VIF1 worker's time in fights (findings/35
+//   s.10), and nothing waits for it except a question about GS memory,
+//   which first lets the mirror catch up.
 //
 // CONVERSIONS (native_frame.h): XYOFFSET subtracted, depth clamped to the
 // depth buffer's format and scaled by 2^-32, flat shading resolved to the
@@ -27,8 +31,12 @@
 #include "runtime/gs/gs_cpu_backend.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 namespace ben10::native
 {
@@ -46,6 +54,7 @@ namespace ben10::native
     {
     public:
         Recorder();
+        ~Recorder() override;
 
         void Initialize(uint8_t *vram, uint32_t vramSize) override;
         void Reset() override;
@@ -77,7 +86,38 @@ namespace ben10::native
     private:
         void recordDraw(const GSDrawState &state, const Vertex *vertices, uint32_t count);
 
+        // The mirror (see GS MEMORY above): operations on m_memory, in
+        // order, applied by m_mirrorThread.
+        struct MirrorOp
+        {
+            enum class Kind : uint8_t
+            {
+                Begin,
+                Upload,
+                Clut,
+                TextureFlush,
+                WriteVram,
+                Sync,
+            };
+            Kind kind = Kind::Upload;
+            GSTransferCommand transfer{};
+            GSTex0Reg tex0{};
+            GSTexClutReg texclut{};
+            GSSyncReason sync{};
+            uint32_t psm = 0, base = 0, bw = 0, x = 0, y = 0, value = 0;
+            std::vector<uint8_t> data;
+        };
+        void mirror(MirrorOp &&op);
+        void mirrorLoop();
+        void waitForMirror() const; // the mirror has applied everything queued
         std::unique_ptr<GSCpuBackend> m_memory; // uploads only (see GS MEMORY above)
+        mutable std::mutex m_mirrorLock;
+        mutable std::condition_variable m_mirrorCv;
+        std::deque<MirrorOp> m_mirrorQueue;
+        std::vector<std::vector<uint8_t>> m_mirrorBuffers; // spare upload buffers
+        bool m_mirrorBusy = false;
+        bool m_mirrorQuit = false;
+        std::thread m_mirrorThread;
         mutable std::mutex m_lock;              // m_frame and the snapshot request
         Frame m_frame;
         DrawKey m_lastKey;

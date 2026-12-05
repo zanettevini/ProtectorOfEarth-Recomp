@@ -8,9 +8,12 @@ port's fallback to 30 in fights (VU1 work limits it, s.8). The report
 that the character sometimes would not move left at 60 fps (controller,
 random moments, not at 30) is set aside by the maintainer for now. The
 maintainer's goal: 60 fps everywhere without falling back, then
-widescreen. Done: a quicker fallback (20-VBlank window). **Now:** a
-Windows profile of a fight at 60 fps (GameThread, VIF1Worker,
-NativeRenderer) to see what to speed up.
+widescreen. Done: a quicker fallback (20-VBlank window); the profile of
+a fight (s.10) and four changes: decoupled VIF1 completion (patch 0098),
+the recorder's GS memory on its own thread, GIF FQC (0099), the IOP in
+batches (0100). **Now (Windows, full rebuild: the patch set changed):**
+`run-profile-60fps.bat` again in fights; then the jump bug at 60 fps
+(triple jump, hanging in the air) and the game's speed (step 4).
 
 **Current work: the native renderer (decision D19).** The game's
 primitives drawn as Vulkan triangles (through Granite) at any resolution, as a

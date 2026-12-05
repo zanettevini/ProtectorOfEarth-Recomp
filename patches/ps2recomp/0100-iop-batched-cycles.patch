@@ -1,0 +1,41 @@
+PS2Recomp patch 0100: the IOP runs in batches of 128 cycles
+
+What it is for: Protector of Earth Recomp's 60 fps (findings/35 s.10). In
+a Windows profile of a fight, the IOP emulation took about 8% of the game
+thread, most of it the scheduler pass of IopEmulator::runCycles (DMA
+interrupts, guest callbacks, timers, the ready-thread search) run for 4
+IOP cycles at a time: EeScheduler::accountCycles hands the IOP every few
+dozen EE cycles.
+
+The change: IopEmulator::runEeCycles keeps the EE cycles until at least
+128 IOP cycles (1,024 EE cycles, about 3.5 microseconds) are due, then
+runs them at once. The IOP runs the same total; its events can come up to
+that much later in EE time.
+
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -926,11 +926,21 @@
+ 
+     void IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
+     {
++        // The EE scheduler accounts every few dozen EE cycles; running the
++        // IOP's scheduler pass (interrupts, callbacks, timers, the ready
++        // threads) for 4 IOP cycles at a time cost about 8% of the EE
++        // thread. The IOP runs once at least kIopBatchCycles are due
++        // (about 3.5 microseconds of IOP time), the same total.
++        constexpr uint64_t kIopBatchCycles = 128u;
+         const uint64_t total = m_impl->eeCycleCarry + eeCycles;
++        if (total < kIopBatchCycles * 8u)
++        {
++            m_impl->eeCycleCarry = total;
++            return;
++        }
+         const uint64_t iopCycles = total / 8u;
+         m_impl->eeCycleCarry = total % 8u;
+-        if (iopCycles)
+-            m_impl->runCycles(iopCycles);
++        m_impl->runCycles(iopCycles);
+     }
+ 
+     RpcResult IopEmulator::handleRpc(const RpcRequest &request)

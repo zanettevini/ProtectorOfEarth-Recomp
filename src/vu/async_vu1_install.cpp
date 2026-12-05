@@ -70,6 +70,19 @@ namespace ben10::async_vu1
         if (const char *c = std::getenv("BEN10_ASYNC_VU1_CYCLES"); c != nullptr && c[0] != '\0')
             cycles = std::strtoull(c, nullptr, 10);
         runtime.memory().setAsyncVif1(true, cycles);
+        // Decoupled completion (patch 0098, findings/35 s.10): the DMA end
+        // reaches the game while the worker still runs the transfer; the
+        // game waits for the worker only at the next VBlank or when it
+        // touches what the transfer works on. On with BEN10_60FPS (the
+        // game's work and the VU1 work of a frame then overlap fully);
+        // BEN10_ASYNC_VU1_DECOUPLED=0 or 1 overrides.
+        bool decoupled = sixtyFpsOn();
+        if (const char *d = std::getenv("BEN10_ASYNC_VU1_DECOUPLED"); d != nullptr && d[0] != '\0')
+            decoupled = d[0] != '0';
+        runtime.memory().setAsyncVif1Decoupled(decoupled);
+        if (decoupled)
+            std::fprintf(stderr, "[vif1-async] decoupled completion: the game waits for the worker only at the next "
+                                 "VBlank or when it touches VIF1/VU1/GS state (BEN10_ASYNC_VU1_DECOUPLED)\n");
         if (cycles != 0u)
             std::fprintf(stderr, "[vif1-async] VIF1/VU1 on a worker thread (default; BEN10_ASYNC_VU1=0 turns it off), "
                                  "completion by the next VBlank or %llu EE cycles after a kick\n",
