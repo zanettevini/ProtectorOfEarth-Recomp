@@ -6,9 +6,11 @@
 Works on Windows since patch 0097: 60 fps in menus and quiet parts, the
 port's fallback to 30 in fights (VU1 work limits it, s.8). The report
 that the character sometimes would not move left at 60 fps (controller,
-random moments, not at 30) is set aside by the maintainer for now. Next:
-a quicker fallback (the few seconds of slight slow motion before it
-acts), then faster VU1 code to hold 60 in fights.
+random moments, not at 30) is set aside by the maintainer for now. The
+maintainer's goal: 60 fps everywhere without falling back, then
+widescreen. Done: a quicker fallback (20-VBlank window). **Now:** a
+Windows profile of a fight at 60 fps (GameThread, VIF1Worker,
+NativeRenderer) to see what to speed up.
 
 **Current work: the native renderer (decision D19).** The game's
 primitives drawn as Vulkan triangles (through Granite) at any resolution, as a

@@ -152,11 +152,14 @@ scheduler's loop, which a spinning guest does not do.
   reads 0, so every frame counts as on time. When the port is too slow
   for 60, its VBlanks come late (they follow the EE's clock) and the game
   would run in slow motion. `src/overrides/frame_rate_60.cpp` has its own
-  rule: every 60 VBlanks it measures their host time; below 56 VBlanks a
-  second it holds the on-time count (state+0x14) at 0, so the game's rule
-  flips every second VBlank with two 1/60 s ticks (30 fps at full speed);
-  after 5 s it tries 60 again, each failure doubling the hold up to 80 s,
-  a minute at 60 resetting it. A loading pause can trigger it once.
+  rule: every 20 VBlanks (a third of a second) it measures their host
+  time; below 55 VBlanks a second it holds the on-time count (state+0x14)
+  at 0, so the game's rule flips every second VBlank with two 1/60 s ticks
+  (30 fps at full speed); after 2 s it tries 60 again, each failure
+  doubling the hold up to 30 s, 30 s at 60 resetting it. A loading pause
+  can trigger it once. (First version: 60 VBlanks, 56 a second, 5-80 s
+  holds; it let the game run a few seconds in slight slow motion before
+  acting, s.8.)
 
 Checked on Linux (`BEN10_GS_GPU=cpu`): in the menus and in the first
 level the game finishes one frame per VBlank (the frame-rate log shows as
@@ -196,6 +199,11 @@ worker 6-13 ms; the game waited for the worker about once every two
 frames (5.6-6.9 ms on average). The maintainer uses a controller; the
 movement report happens at random moments at 60 fps, not at 30, and is
 set aside for now.
+
+To see where the time goes in fights, the Windows sampling profiler
+(`BEN10_PROFILE`, findings/21) now takes several threads at once
+(`BEN10_PROFILE_THREAD=GameThread,VIF1Worker,NativeRenderer`, one file
+each); the native renderer's thread is named NativeRenderer.
 
 `BEN10_60FPS_FALLBACK=0` (tests) turns the fallback off: on a PC too slow
 for 60, the game then runs in slow motion, which lets the Linux machine

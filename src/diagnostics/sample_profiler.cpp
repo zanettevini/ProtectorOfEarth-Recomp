@@ -12,7 +12,9 @@
 //   Only when the environment variable BEN10_PROFILE is set: its value is
 //   the output file ("1" means profile.txt in the working directory). A
 //   host thread finds the thread named GameThread (or the name in
-//   BEN10_PROFILE_THREAD) and, about every millisecond:
+//   BEN10_PROFILE_THREAD; several names separated by commas sample each
+//   thread into its own file, profile-<name>.txt) and, about every
+//   millisecond:
 //     - suspends it, reads its registers and walks its stack with the x64
 //       unwind tables (RtlLookupFunctionEntry / RtlVirtualUnwind), up to
 //       kMaxFrames return addresses, into a fixed buffer;
@@ -53,6 +55,7 @@
 #include <tlhelp32.h>
 #include <psapi.h>
 
+#include <algorithm>
 #include <chrono>
 #include <map>
 #include <thread>
@@ -281,10 +284,31 @@ namespace ben10::sample_profiler
         if (value == nullptr)
             return;
         std::string path = (std::string(value) == "1" || *value == '\0') ? "profile.txt" : value;
-        std::wstring name = L"GameThread";
-        if (const char *wanted = std::getenv("BEN10_PROFILE_THREAD"))
-            name.assign(wanted, wanted + std::char_traits<char>::length(wanted));
-        std::thread(run, path, name).detach();
+        // BEN10_PROFILE_THREAD: one name, or several separated by commas,
+        // each sampled into its own file (profile-<name>.txt for
+        // profile.txt).
+        std::string names = "GameThread";
+        if (const char *wanted = std::getenv("BEN10_PROFILE_THREAD"); wanted && *wanted)
+            names = wanted;
+        std::vector<std::string> list;
+        for (size_t start = 0; start <= names.size();)
+        {
+            const size_t comma = std::min(names.find(',', start), names.size());
+            if (comma > start)
+                list.push_back(names.substr(start, comma - start));
+            start = comma + 1;
+        }
+        for (const std::string &name : list)
+        {
+            std::string file = path;
+            if (list.size() > 1)
+            {
+                const size_t dot = file.rfind('.');
+                const std::string suffix = "-" + name;
+                file = dot == std::string::npos ? file + suffix : file.substr(0, dot) + suffix + file.substr(dot);
+            }
+            std::thread(run, file, std::wstring(name.begin(), name.end())).detach();
+        }
         std::fprintf(stderr, "[profile] sampling profiler on (BEN10_PROFILE): waiting for the thread\n");
     }
 }

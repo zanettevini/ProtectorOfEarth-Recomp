@@ -49,6 +49,7 @@
 #include "gs/native/native_renderer.h"
 
 #include "ps2_runtime.h"
+#include "ThreadNaming.h"
 #include "runtime/gs/gs_frontend.h"
 
 #include <algorithm>
@@ -88,7 +89,10 @@ namespace ben10::native
                 : m_runtime(runtime), m_recorder(recorder), m_options(options)
             {
                 m_readyFuture = m_ready.get_future();
-                m_thread = std::thread([this] { run(); });
+                m_thread = std::thread([this] {
+                    ThreadNaming::SetCurrentThreadName("NativeRenderer"); // for profilers (BEN10_PROFILE_THREAD)
+                    run();
+                });
                 m_thread.detach(); // lives until the process exits, as the paraLLEl-GS thread
             }
 

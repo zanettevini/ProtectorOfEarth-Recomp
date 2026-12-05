@@ -66,17 +66,20 @@ namespace ben10::frame_rate_60
     // produce (they read 0), so it never falls back to 30 fps by itself.
     // When the port cannot keep up, its VBlanks come late instead (they
     // follow the EE's clock), and the game would run in slow motion. So
-    // the host time of every 60 VBlanks is measured; when they took longer
-    // than 60/kSlowRate seconds, the on-time count (+0x14) is held at 0 for
-    // a while: the game's own rule then flips every second VBlank with two
-    // 1/60 s ticks per frame (30 fps at full speed). After the hold, 60 fps
-    // is tried again; each failure doubles the hold (5 s up to 80 s), a
-    // minute at 60 fps resets it.
-    constexpr uint32_t kMeasureVBlanks = 60u;
-    constexpr double kSlowRate = 56.0;            // VBlanks per second below which 60 fps is given up
-    constexpr double kFirstHoldSeconds = 5.0;
-    constexpr double kLongestHoldSeconds = 80.0;
-    constexpr double kGoodSecondsToReset = 60.0;
+    // the host time of every 20 VBlanks (a third of a second) is measured;
+    // when they came at fewer than kSlowRate a second, the on-time count
+    // (+0x14) is held at 0 for a while: the game's own rule then flips
+    // every second VBlank with two 1/60 s ticks per frame (30 fps at full
+    // speed). After the hold, 60 fps is tried again; each failure doubles
+    // the hold (2 s up to 30 s), 30 s at 60 fps resets it. The window was
+    // 60 VBlanks first: on Windows the game ran a few seconds in slight
+    // slow motion (52-58 VBlanks a second) before falling back
+    // (findings/35 s.8).
+    constexpr uint32_t kMeasureVBlanks = 20u;
+    constexpr double kSlowRate = 55.0;            // VBlanks per second below which 60 fps is given up
+    constexpr double kFirstHoldSeconds = 2.0;
+    constexpr double kLongestHoldSeconds = 30.0;
+    constexpr double kGoodSecondsToReset = 30.0;
 
     using Clock = std::chrono::steady_clock;
     bool g_sixtyMode = false;                     // the override switched the current mode to 60 fps
@@ -114,7 +117,7 @@ namespace ben10::frame_rate_60
         {
             g_holdUntil = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(g_holdSeconds));
             FAST_WRITE32(kOnTimeFrames, 0u);
-            if (g_fallbacks++ < 8u)
+            if (g_fallbacks++ < 32u)
                 std::fprintf(stderr, "[60fps] %.1f VBlanks per second: 30 fps for %.0f s (BEN10_60FPS)\n", rate, g_holdSeconds);
             g_holdSeconds = std::min(g_holdSeconds * 2.0, kLongestHoldSeconds);
             g_goodSince = g_holdUntil;
