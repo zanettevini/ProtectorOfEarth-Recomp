@@ -22,6 +22,14 @@
 //   BEN10_NATIVE_MIP_BIAS=<n>|auto  mip levels added to the GS's choice
 //                                 (auto: -log2 of the scale, sharper
 //                                 textures at higher resolutions)
+//   BEN10_NATIVE_SCALE_FROM=<V>   tools: 1x until VBlank V, then the
+//                                 options above; or a file's name: 1x until
+//                                 it is written, then the "scale ssaa bias"
+//                                 it holds, each time it changes (slow
+//                                 GPUs, Linux tests)
+//   BEN10_NATIVE_PIXEL=x,y        tools: every 300 VBlanks, the draws over
+//                                 that pixel of their buffer, with their
+//                                 state ([gs-native-pixel] lines)
 //   BEN10_NATIVE_READBACK=async   the picture is copied back without
 //                                 waiting for the GPU (one VBlank later)
 //   BEN10_NATIVE_SHARP=1          one CRT circuit instead of the game's
@@ -46,6 +54,7 @@
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -306,6 +315,13 @@ namespace ben10::native
                                   ? -std::log2(std::max(1.0f, options.scale * float(options.superSampling)))
                                   : std::strtof(bias, nullptr);
         options.mergeCircuits = !envFlag("BEN10_NATIVE_SHARP");
+        if (const char *from = std::getenv("BEN10_NATIVE_SCALE_FROM"); from && *from)
+        {
+            if (std::isdigit(static_cast<unsigned char>(from[0])))
+                options.scaleFromVBlank = std::strtoull(from, nullptr, 10);
+            else
+                options.scaleFromFile = from;
+        }
         if (const char *readback = std::getenv("BEN10_NATIVE_READBACK"); readback && std::strcmp(readback, "async") == 0)
             options.asyncReadback = true;
         options.sixteenBitBuffers = !envFlag("BEN10_NATIVE_FULL_COLOUR");

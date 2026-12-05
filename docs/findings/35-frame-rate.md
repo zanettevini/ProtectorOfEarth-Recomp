@@ -164,11 +164,37 @@ many game frames as VBlanks); the Linux machine reaches about 10 VBlanks
 a second, so the fallback engages and the log shows one frame per two
 VBlanks.
 
-## 8. Open
+## 8. Second Windows test
 
-- The Windows test: whether the PC holds 60 (`[60fps] ... 30 fps for`
-  lines mean it did not), and whether movement, animations, the HUD's
-  timers and cutscenes keep their speed.
+The maintainer's PC (2026-12-05), first level, with paraLLEl-GS and with
+the native renderer at scale 3 and 2x2 super-sampling:
+
+- 60 game frames for 60 VBlanks a second in the menus and in quiet parts
+  of the level: the fix of s.7 works.
+- In fights the VBlanks fell to 46-55 a second and the fallback held
+  30 fps for 5, 10, 20, then 40 s (`[60fps] ... 30 fps for` lines); the
+  frame rate felt uneven at the switches.
+- What limits it: the game thread and the VIF1 worker (the VU1 programs)
+  take 9-16 ms a frame each in fights, and at 60 fps the game waits for
+  the worker (330 waits per 600 transfers, 6-10 ms on average): the
+  frame's VU1 work and the game's work on the next frame no longer
+  overlap enough. Faster VU1 code (native VU1 coverage, findings/20-22)
+  is what would raise it.
+- The maintainer reported that the character did not move left at
+  60 fps. On Linux (`BEN10_60FPS=1 BEN10_60FPS_FALLBACK=0`, keyboard `A`
+  and `D`, Ben and Heatblast in the first level) left and right both
+  work: not reproduced; which input (stick, D-pad, keyboard) and where
+  is asked.
+
+`BEN10_60FPS_FALLBACK=0` (tests) turns the fallback off: on a PC too slow
+for 60, the game then runs in slow motion, which lets the Linux machine
+test the game's logic at 60 fps.
+
+## 9. Open
+
+- The left-movement report (s.8).
+- Whether movement, animations, the HUD's timers and cutscenes keep their
+  speed at 60 fps.
 - If some logic counts frames, find it and scale it, or limit the option
   to what is right.
 - Timer 0: the game times its frames with it; the port does not run it

@@ -48,6 +48,15 @@ namespace ben10::native
         // returns the previous one (one VBlank later on screen, no wait
         // for the GPU).
         bool asyncReadback = false;
+        // Tools (BEN10_NATIVE_SCALE_FROM): when not 0, the renderer draws
+        // at 1x without super-sampling or mip bias until the frame of this
+        // VBlank, then switches to the options above (its surfaces start
+        // again from GS memory). For reaching a scene quickly on a slow
+        // GPU (Mesa's lavapipe) and looking at it at a high scale. With
+        // scaleFromFile set instead, the switch comes each time that file
+        // changes, to the "scale ssaa bias" it holds (empty: these options).
+        uint64_t scaleFromVBlank = 0;
+        std::string scaleFromFile;
     };
 
     // A picture read back from the GPU, R,G,B,A bytes (alpha in the GS's

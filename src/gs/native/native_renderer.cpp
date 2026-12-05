@@ -45,6 +45,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <cstring>
 #include <unordered_map>
 
@@ -233,6 +235,16 @@ namespace ben10::native
                 m_superSampling = std::clamp<uint32_t>(options.superSampling, 1u, 8u);
                 m_scale = m_outputScale * float(m_superSampling);
                 m_lodBias = options.mipBias;
+                if (const char *pixel = std::getenv("BEN10_NATIVE_PIXEL"); pixel && *pixel)
+                    std::sscanf(pixel, "%f,%f", &m_tracePixelX, &m_tracePixelY);
+                if (options.scaleFromVBlank != 0u || !options.scaleFromFile.empty())
+                {
+                    // Tools: 1x until that VBlank (execute switches).
+                    m_outputScale = 1.0f;
+                    m_superSampling = 1u;
+                    m_scale = 1.0f;
+                    m_lodBias = 0.0f;
+                }
                 Util::register_thread_index(0);
                 if (!Vulkan::Context::init_loader(nullptr))
                 {
@@ -300,9 +312,59 @@ namespace ben10::native
 
             std::string description() const override { return m_description; }
 
+            // Tools: another scale from now on; the surfaces start again
+            // from GS memory.
+            void switchScale(uint64_t vblank, float scale, uint32_t superSampling, float bias)
+            {
+                m_device->wait_idle();
+                m_surfaces.clear();
+                m_imagePool.clear();
+                m_outputScale = std::max(0.25f, scale);
+                m_superSampling = std::clamp<uint32_t>(superSampling, 1u, 8u);
+                m_scale = m_outputScale * float(m_superSampling);
+                m_lodBias = bias;
+                std::fprintf(stderr,
+                             "[gs-native] VBlank %llu: scale %.2f, super-sampling %ux%u, mip bias %.2f from now on "
+                             "(BEN10_NATIVE_SCALE_FROM)\n",
+                             static_cast<unsigned long long>(vblank), m_outputScale, m_superSampling, m_superSampling,
+                             m_lodBias);
+            }
+
             void execute(const Frame &frame) override
             {
                 ++m_frameNumber;
+                if (!m_scaleSwitched && m_options.scaleFromVBlank != 0u && frame.vblank >= m_options.scaleFromVBlank)
+                {
+                    // Tools (BEN10_NATIVE_SCALE_FROM=<V>): the requested
+                    // scale from now on.
+                    m_scaleSwitched = true;
+                    switchScale(frame.vblank, m_options.scale, m_options.superSampling, m_options.mipBias);
+                }
+                else if (!m_options.scaleFromFile.empty() && (frame.vblank % 30u) == 0u)
+                {
+                    // Tools (BEN10_NATIVE_SCALE_FROM=<file>): each time the
+                    // file changes, the scale it holds ("scale ssaa bias";
+                    // an empty file: the options).
+                    std::error_code error;
+                    const auto stamp = std::filesystem::last_write_time(m_options.scaleFromFile, error);
+                    if (!error && stamp != m_scaleFileStamp)
+                    {
+                        m_scaleFileStamp = stamp;
+                        float scale = m_options.scale, bias = m_options.mipBias;
+                        unsigned ssaa = m_options.superSampling;
+                        if (FILE *file = std::fopen(m_options.scaleFromFile.c_str(), "r"))
+                        {
+                            if (std::fscanf(file, "%f %u %f", &scale, &ssaa, &bias) < 1)
+                            {
+                                scale = m_options.scale;
+                                ssaa = m_options.superSampling;
+                                bias = m_options.mipBias;
+                            }
+                            std::fclose(file);
+                        }
+                        switchScale(frame.vblank, scale, ssaa, bias);
+                    }
+                }
                 m_cmd = m_device->request_command_buffer();
                 for (const Command &c : frame.commands)
                 {
@@ -1251,11 +1313,41 @@ namespace ben10::native
                 m_cmd->set_scissor({{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}});
             }
 
+            // Tools (BEN10_NATIVE_PIXEL=x,y): on frames whose VBlank is a
+            // multiple of 300, every draw whose bounding box holds that
+            // pixel of its buffer is printed, with its state.
+            void tracePixel(const Frame &frame, const Command &c, const DrawKey &k, const Vertex *v, const char *what)
+            {
+                if (m_tracePixelX < 0 || (frame.vblank % 300u) != 0u)
+                    return;
+                float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+                for (uint32_t i = 0; i < c.count; ++i)
+                {
+                    x0 = std::min(x0, v[i].x);
+                    x1 = std::max(x1, v[i].x);
+                    y0 = std::min(y0, v[i].y);
+                    y1 = std::max(y1, v[i].y);
+                }
+                if (m_tracePixelX < x0 || m_tracePixelX > x1 || m_tracePixelY < y0 || m_tracePixelY > y1)
+                    return;
+                std::fprintf(stderr,
+                             "[gs-native-pixel] vblank %llu %s: fbp 0x%x fbw %u fpsm 0x%x fbmsk %08x zbp 0x%x zmsk %u test %llx "
+                             "alpha %llx abe %u fba %u pabe %u | tme %u fst %u tbp0 0x%x tbw %u psm 0x%x tw %u th %u tcc %u "
+                             "tfx %u tex1 %llx clamp %llx | %u vertices, rgba %08x q %g\n",
+                             static_cast<unsigned long long>(frame.vblank), what, k.fbp, k.fbw, k.fpsm, k.fbmsk, k.zbp,
+                             k.zmsk, static_cast<unsigned long long>(k.test), static_cast<unsigned long long>(k.alpha),
+                             k.abe, k.fba, k.pabe, k.tme, k.fst, uint32_t(k.tex0.tbp0), uint32_t(k.tex0.tbw),
+                             uint32_t(k.tex0.psm), uint32_t(k.tex0.tw), uint32_t(k.tex0.th), uint32_t(k.tex0.tcc),
+                             uint32_t(k.tex0.tfx), static_cast<unsigned long long>(k.tex1),
+                             static_cast<unsigned long long>(k.clamp), c.count, v[0].rgba, v[0].q);
+            }
+
             void draw(const Frame &frame, const Command &c)
             {
                 const DrawKey &k = frame.keys[c.key];
                 const Vertex *vertices = frame.vertices.data() + c.first;
                 ++m_stats.draws;
+                tracePixel(frame, c, k, vertices, "draw");
 
                 const uint64_t test = k.test;
                 const bool zte = (test >> 16) & 1u;
@@ -1354,6 +1446,7 @@ namespace ben10::native
                     {
                         // Reading the buffer being drawn: needs a copy (not done).
                         ++m_stats.feedback;
+                        tracePixel(frame, c, k, vertices, "skipped (feedback)");
                         return;
                     }
                 }
@@ -1369,6 +1462,8 @@ namespace ben10::native
                 beginPass(colour, depth);
                 const uint32_t row = colour ? colourRow : depthRow;
                 prepareDraw(k, colour ? colour : depth, row, k.tme != 0u, sourceSurface != nullptr);
+                if (sourceSurface)
+                    tracePixel(frame, c, k, vertices, "texture from a surface");
                 if (k.tme)
                 {
                     if (sourceSurface)
@@ -1573,10 +1668,14 @@ namespace ben10::native
                 uint64_t imagesCreated = 0;
             };
 
+            float m_tracePixelX = -1.0f, m_tracePixelY = -1.0f; // tools: BEN10_NATIVE_PIXEL
+
             float m_scale = 1.0f;       // surface pixels per PS2 pixel
             float m_outputScale = 1.0f; // presented pixels per PS2 pixel
             uint32_t m_superSampling = 1;
             float m_lodBias = 0.0f;
+            bool m_scaleSwitched = false; // tools: BEN10_NATIVE_SCALE_FROM=<V> done
+            std::filesystem::file_time_type m_scaleFileStamp{}; // tools: BEN10_NATIVE_SCALE_FROM=<file>'s last change
             std::unique_ptr<Vulkan::Context> m_context;
             std::unique_ptr<Vulkan::Device> m_device;
             Vulkan::Program *m_program = nullptr;

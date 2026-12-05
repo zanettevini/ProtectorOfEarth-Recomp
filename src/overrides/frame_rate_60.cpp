@@ -86,6 +86,7 @@ namespace ben10::frame_rate_60
     Clock::time_point g_goodSince{};
     double g_holdSeconds = kFirstHoldSeconds;
     uint32_t g_fallbacks = 0;
+    bool g_fallback = true;                       // BEN10_60FPS_FALLBACK=0 (tests): never fall back
 
     void watchPace(uint8_t *rdram)
     {
@@ -144,7 +145,7 @@ namespace ben10::frame_rate_60
         {
             g_sixtyMode = false;
         }
-        if (g_sixtyMode && FAST_READ32(kBaseInterval) == 1u)
+        if (g_sixtyMode && g_fallback && FAST_READ32(kBaseInterval) == 1u)
             watchPace(rdram);
         g_original(rdram, ctx, runtime);
     }
@@ -159,6 +160,11 @@ namespace ben10::frame_rate_60
         {
             std::fprintf(stderr, "[60fps] logic tick function not found, option not installed\n");
             return;
+        }
+        if (const char *fallback = std::getenv("BEN10_60FPS_FALLBACK"); fallback && std::strcmp(fallback, "0") == 0)
+        {
+            g_fallback = false;
+            std::fprintf(stderr, "[60fps] no fallback to 30 fps (BEN10_60FPS_FALLBACK=0, for tests: a slow PC runs in slow motion)\n");
         }
         runtime.replaceFunction(kTickFunction, &tickFunction);
         std::fprintf(stderr, "[60fps] installed: the game flips every VBlank when it keeps up (BEN10_60FPS)\n");

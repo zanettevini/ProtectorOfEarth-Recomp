@@ -147,17 +147,20 @@ game) and the [README](../README.md#-going-native) board.
   frame-rate settings the game's menus use (flip every VBlank, 1/60 s
   logic step). The first Windows test stayed at 30 fps: each VIF1
   transfer ended only at a VBlank; patch 0097 and a delivery limit fix
-  that (one frame per VBlank on Linux, in guest time), and the port falls
-  back to 30 fps by itself when the PC cannot keep up. Experimental: the
-  Windows frame rate and the game's speed at 60 fps untested.
+  that, and the port falls back to 30 fps by itself when the PC cannot
+  keep up. On Windows: 60 fps in menus and quiet parts of the first
+  level, 30 in fights (the VU1 work limits it). Experimental: the game's
+  speed at 60 fps unchecked; a report of no movement to the left not
+  reproduced.
 - A native renderer (decision D19, findings/33-34): the game's
   primitives drawn as Vulkan triangles through Granite at any scale of
   the PS2's resolution (`BEN10_GS_GPU=native`, `BEN10_NATIVE_SCALE`). On
   Linux it runs the game from boot to the first level; at 1x its pictures
   are within one 5-bit step of the CPU GS's in menus and logos, with 1-3%
   of pixels off by more than 8 in the first level. Opt-in. On Windows
-  (AMD) 30 fps at scale 3 (1920x1344) and 4 with 2x2 super-sampling, the
-  game never waiting for the GPU; the picture not yet reported.
+  (AMD) 30 fps at scale 1, 3 (1920x1344) and 4 with 2x2 super-sampling,
+  the game never waiting for the GPU. Above 1x, render targets tiled as
+  textures were clamped (Heatblast's black hands): fixed on Linux.
 - Higher resolution and anti-aliasing (findings/32), off by default:
   `BEN10_GS_SSAA=8` draws 1280x896 (twice the PS2's) with anti-aliasing
   through paraLLEl-GS's super-sampling, high-resolution scanout and

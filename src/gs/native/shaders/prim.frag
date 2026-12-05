@@ -58,27 +58,47 @@ vec4 fetchTexel(vec2 texel)
 // A render target sampled as a texture (the game's copies, findings/33
 // s.4): it is stored at the renderer's scale, so it is read at that
 // resolution, not on the PS2's texel grid (which would undo the scale).
+// One axis of a render-target texel position, in the surface's pixels,
+// wrapped as the GS wraps that axis (CLAMP's WMS/WMT, GS manual 7.2):
+// REPEAT tiles the texture (a texture drawn by the game and tiled over a
+// model: Heatblast's fire, findings/34 s.6), CLAMP and REGION_CLAMP keep
+// to their edges. REGION_REPEAT is treated as REGION_CLAMP.
+int wrapAxis(int pixel, uint mode, float size, float regionMin, float regionMax, float offset, float scale)
+{
+    if (mode == 0u)
+    {
+        int base = int(floor(offset * scale + 0.5));
+        int period = max(1, int(floor(size * scale + 0.5)));
+        int d = pixel - base; // GLSL's % is undefined for negative operands
+        return base + d - period * int(floor(float(d) / float(period)));
+    }
+    float lo = mode >= 2u ? regionMin : 0.0;
+    float hi = mode >= 2u ? regionMax + 1.0 : size;
+    return clamp(pixel, int((lo + offset) * scale), int((hi + offset) * scale) - 1);
+}
+
+ivec2 wrapRenderTarget(ivec2 pixel, uint wms, uint wmt, ivec2 size)
+{
+    ivec2 w = ivec2(wrapAxis(pixel.x, wms, pc.textureSize.x, pc.regionMin.x, pc.regionMax.x, pc.sourceOffset.x, pc.sourceScale),
+                    wrapAxis(pixel.y, wmt, pc.textureSize.y, pc.regionMin.y, pc.regionMax.y, pc.sourceOffset.y, pc.sourceScale));
+    return clamp(w, ivec2(0), size - 1);
+}
+
 vec4 sampleRenderTarget(vec2 texel)
 {
     ivec2 size = textureSize(uTexture, 0);
     uint wms = (pc.flags >> FLAG_WMS_SHIFT) & 3u;
     uint wmt = (pc.flags >> FLAG_WMT_SHIFT) & 3u;
-    vec2 lo = vec2(wms >= 2u ? pc.regionMin.x : 0.0, wmt >= 2u ? pc.regionMin.y : 0.0);
-    vec2 hi = vec2(wms >= 2u ? pc.regionMax.x + 1.0 : pc.textureSize.x, wmt >= 2u ? pc.regionMax.y + 1.0 : pc.textureSize.y);
-    vec2 p = (clamp(texel, lo, hi) + pc.sourceOffset) * pc.sourceScale;
-    vec2 pmin = (lo + pc.sourceOffset) * pc.sourceScale;
-    vec2 pmax = (hi + pc.sourceOffset) * pc.sourceScale - 1.0;
+    vec2 p = (texel + pc.sourceOffset) * pc.sourceScale;
     if ((pc.flags & FLAG_LINEAR) == 0u)
-        return texelFetch(uTexture, clamp(ivec2(floor(p)), ivec2(pmin), min(ivec2(pmax), size - 1)), 0);
+        return texelFetch(uTexture, wrapRenderTarget(ivec2(floor(p)), wms, wmt, size), 0);
     vec2 q = p - 0.5;
     vec2 f = fract(q);
     ivec2 b = ivec2(floor(q));
-    ivec2 bmin = ivec2(pmin);
-    ivec2 bmax = min(ivec2(pmax), size - 1);
-    vec4 c00 = texelFetch(uTexture, clamp(b, bmin, bmax), 0);
-    vec4 c10 = texelFetch(uTexture, clamp(b + ivec2(1, 0), bmin, bmax), 0);
-    vec4 c01 = texelFetch(uTexture, clamp(b + ivec2(0, 1), bmin, bmax), 0);
-    vec4 c11 = texelFetch(uTexture, clamp(b + ivec2(1, 1), bmin, bmax), 0);
+    vec4 c00 = texelFetch(uTexture, wrapRenderTarget(b, wms, wmt, size), 0);
+    vec4 c10 = texelFetch(uTexture, wrapRenderTarget(b + ivec2(1, 0), wms, wmt, size), 0);
+    vec4 c01 = texelFetch(uTexture, wrapRenderTarget(b + ivec2(0, 1), wms, wmt, size), 0);
+    vec4 c11 = texelFetch(uTexture, wrapRenderTarget(b + ivec2(1, 1), wms, wmt, size), 0);
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 

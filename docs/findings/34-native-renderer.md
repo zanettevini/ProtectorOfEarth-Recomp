@@ -2,8 +2,9 @@
 
 Status: draws the game on Linux (Mesa lavapipe) from boot to the first
 level, at 1x close to the CPU GS and at any scale; opt-in
-(`BEN10_GS_GPU=native`); on Windows (AMD) 30 fps at scale 3 and 4 with 2x2
-super-sampling (s.5), the picture not yet reported.
+(`BEN10_GS_GPU=native`); on Windows (AMD) 30 fps at scale 1, 3 and 4 with
+2x2 super-sampling (s.5). Render targets tiled as textures were clamped
+above 1x (Heatblast's black hands, s.6): fixed.
 
 ## 1. What was asked
 
@@ -58,7 +59,8 @@ The tricks of findings/33 s.4:
   picture into its depth buffer's memory between 3D frames and clears the
   depth before the next.
 - A texture at a colour surface's address samples that surface, at the
-  renderer's scale.
+  renderer's scale, wrapped as the draw's CLAMP register says (REPEAT
+  tiles it; s.6).
 - The images of ended surfaces are kept in a small pool and reused: the
   game uploads textures into the pages of its frame copy (0x173) every
   frame, which ends that surface each time (7 images allocated up to
@@ -166,13 +168,46 @@ The maintainer's PC (AMD RX 6750 XT, Vulkan 1.4.315), 2026-12-05, with
 | 3 | 1920x1344, drawn at 3840x2688 | 30 fps steady (the game's own rate) past VBlank 6000, "game waited 0 times", no primitive skipped, no GS memory read |
 | 4 | 2560x1792, drawn at 5120x3584 | the same, past VBlank 9000 |
 
-The run at scale 1 used an executable built before the renderer (its log
-shows the CPU GS drawing): not tested yet. How the picture looks was not
-reported yet.
+The first run at scale 1 used an executable built before the renderer;
+the second one (the same day) ran at 30 fps from the menus into the first
+level. A video of the first level at scale 3 with `BEN10_60FPS` showed
+Heatblast's hands black (s.6) and black patches elsewhere.
 
-## 6. Open
+## 6. Heatblast's black hands: a tiled render target clamped
 
-- Windows (AMD): scale 1, the picture, the rest of the game.
+Reproduced on Linux at any scale above 1 (1.5 and 2 included, with or
+without super-sampling or mip bias), never at 1. Two tools were added to
+find it (both off unless set):
+
+- `BEN10_NATIVE_SCALE_FROM=<file>`: the renderer draws at 1x, the fast
+  way to reach a scene on lavapipe, and each time the file is written it
+  switches to the "scale ssaa bias" in it (`BEN10_NATIVE_SCALE_FROM=<V>`:
+  to the options, at VBlank V).
+- `BEN10_NATIVE_PIXEL=x,y`: every 300 VBlanks, the draws whose bounding
+  box holds that pixel of their buffer, with their state.
+
+The draws over a hand: Heatblast's body (879 vertices) and hands (45) are
+textured with the 128x128 render target at page 0x169 (TBP0 0x2D20,
+PSMCT32), which the game draws its fire into; CLAMP is 0, REPEAT on both
+axes, and the texture coordinates go beyond one tile. Above 1x such a
+texture is sampled from the surface at its own resolution
+(`sampleRenderTarget`, s.4), which clamped every coordinate to the
+texture's edges: REPEAT was lost and the hands read the tile's black
+edge. At 1x the surface goes through the normal texture path, which
+wraps. Now the render-target path wraps each axis as WMS/WMT say (REPEAT
+tiles, CLAMP and REGION_CLAMP clamp; REGION_REPEAT is clamped to its
+region), for nearest and bilinear sampling. Checked: the hands glow at
+1.5x, 3x and 3x with 2x2 super-sampling as at 1x; `pgs_compare --native`
+at 1x unchanged (first level 0.08% of pixels off by more than 8, worst
+30), at 2x only edge differences.
+
+The other black patches in the video may be the same fault (anything
+else textured from a tiled render target); not checked one by one.
+
+## 7. Open
+
+- Windows (AMD): the picture after the fix of s.6, and whether black
+  patches remain.
 - Fog and points/lines are not drawn (not in the census).
 - The copy back to the window (a shared image instead, D19).
 - Improvements: super-sampling anti-aliasing (`BEN10_NATIVE_SSAA`) and a
