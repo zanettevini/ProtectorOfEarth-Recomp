@@ -35,8 +35,9 @@
 //                    the two GS draw differently from the same start, and
 //                    paraLLEl-GS's memory stays bounded (on lavapipe it
 //                    grows past 6 GB over a long replay; findings/30 s.7)
-//     --tex-rules L  CPU GS texture rules, as BEN10_GS_TEX_RULES (sixteenths,
-//                    mipmaps, all; src/gs/gs_texture_rules.cpp)
+//     --tex-rules L  CPU GS texture rules, as BEN10_GS_TEX_RULES (none,
+//                    sixteenths, mipmaps, all; src/gs/gs_texture_rules.cpp);
+//                    default all, the game's default since findings/30 s.9
 //     --window N     with --every E: paraLLEl-GS runs only for the N VBlanks
 //                    before each compared VBlank (multiples of E, from
 //                    --from on): started and seeded N VBlanks before, closed
@@ -403,7 +404,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (!o.texRules.empty())
+    if (o.texRules.empty())
+        o.texRules = "all"; // as the game (src/gs/gs_texture_rules.cpp)
     {
         GSCpuBackend::TextureRules rules;
         const bool all = o.texRules.find("all") != std::string::npos;

@@ -194,9 +194,9 @@ the CPU GS's picture. `BEN10_GS_GPU=record` with
 `BEN10_GS_GPU_RECORD=<file>` writes the GS's input to a file instead, to
 compare the two GS offline with `ben10_pgs_compare` (tools/pgs_compare,
 findings/30); the file is game data and stays out of the repository.
-`BEN10_GS_TEX_RULES=sixteenths`, `mipmaps` or `all` switches the CPU GS
-to paraLLEl-GS's texture rules, to measure them with the mirror
-(findings/30 s.8); without it the CPU GS keeps its own.
+The CPU GS uses paraLLEl-GS's texture rules (mip levels, sixteenths of a
+texel) by default; `BEN10_GS_TEX_RULES=none`, `sixteenths` or `mipmaps`
+chooses others, for comparisons (findings/30 s.8-9).
 
 ## 7. Tests
 

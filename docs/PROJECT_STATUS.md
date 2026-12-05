@@ -149,8 +149,10 @@ game) and the [README](../README.md#-going-native) board.
   displayed pixels still differ, almost all by one 5-bit step; bilinear
   filtering and fog are the likely sources and need a reference other
   than lavapipe. Patch 0095 makes paraLLEl-GS's texture rules switchable
-  (`BEN10_GS_TEX_RULES`): on lavapipe, mipmapping removes almost every
-  difference larger than one step (findings/30 s.8).
+  (`BEN10_GS_TEX_RULES`); measured with the mirror on a real GPU, both
+  (mip levels and sixteenths of a texel) are now the port's default: the
+  first level's pictures from 10-15% of pixels differing to 0.5-1.7%,
+  the menus to 0% (findings/30 s.9).
 - The picture jumping one line at 60 Hz (maintainer, Windows): the game
   uses interlaced field mode with full frames; the host showed one
   field's lines doubled per VBlank. It now shows the whole frame (patch

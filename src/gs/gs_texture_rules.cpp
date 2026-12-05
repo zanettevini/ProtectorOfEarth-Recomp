@@ -1,25 +1,27 @@
-// gs_texture_rules.cpp: switches the CPU GS's texture rules for comparison with paraLLEl-GS (BEN10_GS_TEX_RULES, findings/30 s.8).
+// gs_texture_rules.cpp: turns on paraLLEl-GS's texture rules in the CPU GS (mipmaps, sixteenths), with BEN10_GS_TEX_RULES to choose (findings/30 s.8-9).
 //
 // Why
-//   In the 3D levels the CPU GS and paraLLEl-GS (the GS on the GPU) differ
-//   in 12-17% of the displayed pixels, paraLLEl-GS mostly one step darker
-//   over textured surfaces (findings/30 s.7b). Two texture rules are the
-//   suspects, and only a real GPU's sampler can tell which matters, so the
-//   CPU GS can switch to paraLLEl-GS's version of each (PS2Recomp patch
-//   0095, GSCpuBackend::TextureRules) and the mirror (BEN10_GS_GPU=mirror)
-//   measures the difference with and without it, in one build.
+//   The CPU GS of PS2Recomp sampled every texture at its full size (no mip
+//   levels) and filtered with full float precision. paraLLEl-GS (the GS on
+//   the GPU, whose rules its author matched against the GS) uses TEX1's
+//   level of detail with the MIPTBP levels, and coordinates and bilinear
+//   weights in sixteenths of a texel. With the mirror on a real GPU
+//   (findings/30 s.9) the first level's pictures went from 10-15% of the
+//   pixels differing to 0.5-1.7% with both rules, and the boot and menu
+//   screens to 0%. PS2Recomp patch 0095 has the rules behind a switch,
+//   off by default; the port turns both on.
 //
 // What this file does
-//   At startup it reads BEN10_GS_TEX_RULES, a comma-separated list:
-//     sixteenths  texture coordinates in sixteenths of a texel, bilinear
-//                 weights in sixteenths, results rounded half to even
+//   At startup it sets GSCpuBackend::TextureRules for every CPU GS backend
+//   (the band threads of gs_async_backend.cpp included): both rules on,
+//   unless BEN10_GS_TEX_RULES says otherwise, a comma-separated list:
+//     none        the CPU GS's own rules (level 0 only, float bilinear)
+//     sixteenths  coordinates and bilinear weights in sixteenths, halves
+//                 rounded to even
 //     mipmaps     TEX1's level of detail chooses the filter and the mip
 //                 level (MIPTBP1/2) for S/T/Q textures
-//     all         both
-//   and sets the rules for every CPU GS backend (the band threads of
-//   gs_async_backend.cpp included). Without the variable the CPU GS keeps
-//   its own rules (the game's default look). It is a measuring switch, not
-//   a setting: which rule is right is still open (findings/30).
+//     all         both (the default)
+//   The log says which rules are on.
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -35,19 +37,23 @@ namespace ben10::gs_texture_rules
 {
     void apply(PS2Runtime &)
     {
-        const char *list = std::getenv("BEN10_GS_TEX_RULES");
-        if (!list || !*list)
-            return;
-        const std::string text = list;
         GSCpuBackend::TextureRules rules;
-        const bool all = text.find("all") != std::string::npos;
-        rules.sixteenths = all || text.find("sixteenths") != std::string::npos;
-        rules.mipmaps = all || text.find("mipmaps") != std::string::npos;
+        rules.sixteenths = true; // the default: both (findings/30 s.9)
+        rules.mipmaps = true;
+        const char *list = std::getenv("BEN10_GS_TEX_RULES");
+        if (list && *list)
+        {
+            const std::string text = list;
+            const bool all = text.find("all") != std::string::npos;
+            rules.sixteenths = all || text.find("sixteenths") != std::string::npos;
+            rules.mipmaps = all || text.find("mipmaps") != std::string::npos;
+        }
         GSCpuBackend::SetTextureRules(rules);
-        std::fprintf(stderr, "[gs-tex] CPU GS texture rules (BEN10_GS_TEX_RULES): sixteenths %s, mipmaps %s\n",
-                     rules.sixteenths ? "on" : "off", rules.mipmaps ? "on" : "off");
+        std::fprintf(stderr, "[gs-tex] CPU GS texture rules: sixteenths %s, mipmaps %s%s\n",
+                     rules.sixteenths ? "on" : "off", rules.mipmaps ? "on" : "off",
+                     (list && *list) ? " (BEN10_GS_TEX_RULES)" : " (default)");
     }
 }
 
-PS2_REGISTER_GAME_OVERRIDE("CPU GS texture rules (BEN10_GS_TEX_RULES)", "SLUS_216.61", 0x00100008u, 0u,
+PS2_REGISTER_GAME_OVERRIDE("CPU GS texture rules: mipmaps and sixteenths (BEN10_GS_TEX_RULES)", "SLUS_216.61", 0x00100008u, 0u,
                            &ben10::gs_texture_rules::apply);

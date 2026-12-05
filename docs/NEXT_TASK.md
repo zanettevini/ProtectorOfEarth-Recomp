@@ -75,7 +75,12 @@
    (Windows, full rebuild):** the mirror through the first level four
    times, with `BEN10_GS_TEX_RULES` unset, `sixteenths`, `mipmaps` and
    `all`; compare the `check` lines; make the rules that win the CPU GS's
-   default (a patch that turns them on and updates the tests). **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
+   default (a patch that turns them on and updates the tests).
+   Done (findings/30 s.9): with both rules the level differs in 0.5-1.7%
+   of pixels (was 10-15%), the menus in 0%; both are the port's default
+   now (src/gs/gs_texture_rules.cpp; PS2Recomp's default stays off).
+   **Next:** D4 step 3 (paraLLEl-GS answers the game's readbacks and
+   events; the CPU GS off). **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
    events; the CPU GS off).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).

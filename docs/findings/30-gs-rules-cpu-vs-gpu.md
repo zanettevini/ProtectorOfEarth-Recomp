@@ -1,6 +1,6 @@
 # 30. The CPU GS and paraLLEl-GS compared offline: Gouraud colour, fog, textures
 
-Status: in progress. Linux (Mesa lavapipe) only.
+Status: in progress. Linux (Mesa lavapipe) and Windows (AMD RDNA2, s.7b, s.9).
 
 ## 1. The question
 
@@ -198,11 +198,44 @@ rounding of s.6, which lavapipe cannot settle; with both switches no
 pixel differs by more than one step. Next: the same table from the mirror
 on a real GPU (Windows), to decide the defaults.
 
+## 9. On a real GPU: both rules on by default
+
+The maintainer ran the mirror on Windows (AMD RDNA2, Vulkan 1.4) four
+times through the menus and the first level up to the second fight, with
+`BEN10_GS_TEX_RULES` unset, `sixteenths`, `mipmaps` and `all` (a check
+every 300 VBlanks; the runs are not frame-aligned, so rows of the same
+VBlank are not the same scene):
+
+| CPU GS rules | Boot, menus (VBlanks 300-1800) | First level (3D) | More than 8 in 3D |
+|---|---|---|---|
+| default | 0.00-0.55% | 10.0-15.1% | 0.00-1.34% |
+| sixteenths | 0.00% | 1.6-4.6% | 0.01-1.41% |
+| mipmaps | 0.01-0.63% (1.2-13% where 3D shows) | 9.1-14.5% | 0.00-0.09% |
+| all | 0.00% | 0.5-1.7% | 0.00-0.01% |
+
+On a real GPU's sampler the sixteenths rule removes most of the one-step
+differences (lavapipe's sampler had pointed the other way, s.6 and s.8),
+mipmapping removes the large ones, and with both the boot and menu
+screens match exactly and the level differs in about 1% of the pixels,
+by one step. The port now turns both rules on by default
+(`src/gs/gs_texture_rules.cpp`); `BEN10_GS_TEX_RULES=none` (or one rule)
+goes back, and `ben10_pgs_compare` uses the same default. PS2Recomp's own
+default stays off (patch 0095), so its tests are unchanged.
+
+GS memory still differs in 316-337 of 512 pages with both rules: render
+targets and buffers that are not displayed, textures uploaded as PSMT8
+with an odd DBW (s.7), and the remaining one-step pixels. Not looked at
+yet.
+
 ## 8. Open
 
-- Fog (s.5) and bilinear rounding (s.6, s.8): need a reference that is
-  not lavapipe. Mipmapping (s.8) is very likely needed; it stays behind
-  the switch until the real-GPU numbers are in.
+- Fog (s.5): needs a reference that is not lavapipe.
+- ~~Bilinear rounding and mipmapping (s.6, s.8)~~: both on by default
+  since s.9.
+- The remaining ~1% of one-step pixels in 3D and the differing GS memory
+  pages with both rules (s.9).
+- Trilinear filtering, MTBA and FST textures under the mipmaps rule
+  (s.8).
 - The game's 3D compared after patch 0094 on a real GPU (the Windows
   mirror, `BEN10_GS_GPU=mirror`): the 12-16% measured before (findings/27
   s.8) against the same numbers after.
