@@ -262,11 +262,40 @@ The changes:
    0099).
 4. **The IOP in batches** of 128 IOP cycles (patch 0100).
 
-## 11. Open
+## 12. The jump at 60 fps (first look)
+
+Linux, first level, `BEN10_60FPS_SWITCH` to compare 30 and 60 fps in one
+run, X presses scheduled by VBlank (the same game time in both modes):
+
+- The player's height is at 0x01457F44 in this run (heap; also copied to
+  0x002B6024 for ray casts). It is integrated by the script call
+  `ass_WallCollision` (-> `FUN_00161b98` -> `FUN_0011db28`).
+- A single jump is the same at 30 and 60 fps: peak 3.11 / 3.21 units over
+  36 / 39 VBlanks. A rise timer at 0x01458080 goes from 1 down by 1/12 a
+  tick at 30 and 1/24 at 60: 0.4 s in both.
+- The game has a double jump. Presses at VBlanks 5, 15, 25: at 30 the
+  third is ignored; at 60 it gives a third jump, and the double jump
+  starts with one tick in which the height does not change (the "hang").
+  So some part of the double-jump logic is per update, not per second.
+- The objects ("strats") run threaded-code scripts: `FUN_00193b00` updates
+  one object, its interpreter calls each instruction word as a function
+  (`entry_00195244`: `jalr` on the word, the object in a0, the argument
+  stack in a1); `ass_*` functions are instructions. Its "wait N updates"
+  instruction keeps N at object + 0x280 (a halfword); while not 0 the
+  update only counts it down. `ass_SetDisplayFramesPerGameFrame` writes
+  the frame state's +0x18 and `ass_SetStratUpdatesPerGameFrame` its +0x20
+  (the scripts choose the level's 30 fps).
+- `frame_rate_60.cpp` now keeps script waits in seconds at 60 fps (the
+  count goes down every second tick). It does not change the double jump.
+- Pad input is read per tick by `FUN_00123348` (libpad); the button words
+  at 0x00267180-0x0026718C (previous, held, pressed, released) are clean
+  at 60 fps: one press is one "pressed" tick.
+
+## 13. Open
 
 - At 60 fps the character can jump three times and hangs in the air at
   the first jump (the maintainer, 2026-12-05): jump logic that counts
-  frames or ticks, not time. To find (step 4 of the plan). Tool:
+  frames or ticks, not time (s.12: the double jump). Tool:
   `BEN10_60FPS_SWITCH=<file>` keeps the level at the game's own 30 fps
   settings while that file exists, to compare the same scene at 30 and 60
   in one run.

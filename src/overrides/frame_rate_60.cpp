@@ -191,6 +191,37 @@ namespace ben10::frame_rate_60
         g_original(rdram, ctx, runtime);
     }
 
+    // Script waits (findings/35 s.12). The game's objects ("strats") run
+    // scripts of threaded code; FUN_00193b00 updates one object each tick,
+    // and its "wait N updates" instruction keeps N in the object at +0x280
+    // (a halfword): while it is not 0 the update only counts it down and
+    // the script does not run. The scripts were written for the levels' 30
+    // updates a second, so at 60 every wait lasted half as long. Here the
+    // count goes down every second tick at 60 fps (the frame counter at
+    // game object + 0x64 tells odd from even), so a wait keeps its length
+    // in seconds; the scripts themselves still run every tick.
+    constexpr uint32_t kStratUpdate = 0x00193B00u;   // FUN_00193b00, one object's update
+    constexpr uint32_t kStratWait = 0x280u;          // halfword: updates left to wait
+    constexpr uint32_t kFrameCounter = kGameObject + 0x64u;
+    PS2Runtime::RecompiledFunction g_originalStratUpdate = nullptr;
+    uint64_t g_waitsStretched = 0;
+
+    void stratUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t object = GPR_U32(ctx, 4);
+        const bool stretch = g_sixtyMode && !g_suspended && (FAST_READ32(kFrameCounter) & 1u) != 0u &&
+                             FAST_READ32(kBaseInterval) == 1u && object != 0u;
+        const uint32_t waitBefore = stretch ? FAST_READ16(object + kStratWait) : 0u;
+        g_originalStratUpdate(rdram, ctx, runtime);
+        // While waiting, the update only counted the wait down: undone on
+        // odd ticks.
+        if (waitBefore != 0u && FAST_READ16(object + kStratWait) == waitBefore - 1u)
+        {
+            FAST_WRITE16(object + kStratWait, waitBefore);
+            ++g_waitsStretched;
+        }
+    }
+
     void apply(PS2Runtime &runtime)
     {
         const char *setting = std::getenv("BEN10_60FPS");
@@ -210,6 +241,11 @@ namespace ben10::frame_rate_60
             std::fprintf(stderr, "[60fps] no fallback to 30 fps (BEN10_60FPS_FALLBACK=0, for tests: a slow PC runs in slow motion)\n");
         }
         runtime.replaceFunction(kTickFunction, &tickFunction);
+        g_originalStratUpdate = runtime.lookupFunction(kStratUpdate);
+        if (g_originalStratUpdate)
+            runtime.replaceFunction(kStratUpdate, &stratUpdate);
+        else
+            std::fprintf(stderr, "[60fps] object update function not found: script waits not stretched\n");
         std::fprintf(stderr, "[60fps] installed: the game flips every VBlank when it keeps up (BEN10_60FPS)\n");
     }
 }
