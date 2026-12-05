@@ -44,6 +44,12 @@
 //     --hires        with --ssaa 4 or more: twice the resolution in the
 //                    scanout (BEN10_GS_HIRES); with --dump, each comparison
 //                    also writes the scanout picture (_scanout.bmp)
+//     --census       count the GS features each primitive uses (types,
+//                    textures, blending, tests, render targets read as
+//                    textures; gs_census.h, findings/33); with --cpu-only
+//                    it is a quick replay through the CPU GS
+//     --passes V     with --census: list the passes (runs of primitives with
+//                    the same buffers and state) between VBlank V-1 and V
 //     --ssaa-textures  with --ssaa: render textures keep their samples
 //                    (BEN10_GS_SSAA_TEXTURES)
 //     --window N     with --every E: paraLLEl-GS runs only for the N VBlanks
@@ -67,6 +73,7 @@
 // ben10_pgs_compare (not part of "build all").
 
 #include "gs/pgs_device.h"
+#include "gs_census.h"
 #include "gs/pgs_view.h"
 
 #include "runtime/gs/gs_cpu_backend.h"
@@ -103,6 +110,8 @@ namespace
         uint64_t ssaa = 1;
         bool hires = false;
         bool ssaaTextures = false;
+        bool census = false;
+        uint64_t passesAt = 0;
     };
 
     bool parse(int argc, char **argv, Options &o)
@@ -132,6 +141,16 @@ namespace
                 continue;
             if (a == "--ssaa" && next(o.ssaa))
                 continue;
+            if (a == "--passes" && next(o.passesAt))
+            {
+                o.census = true;
+                continue;
+            }
+            if (a == "--census")
+            {
+                o.census = true;
+                continue;
+            }
             if (a == "--ssaa-textures")
             {
                 o.ssaaTextures = true;
@@ -412,7 +431,7 @@ int main(int argc, char **argv)
     {
         std::fprintf(stderr, "usage: ben10_pgs_compare FILE [--every N] [--from V] [--to V] [--dump DIR] "
                              "[--cpu-only] [--draws V] [--gpu-from V] [--restart N] [--window N] [--tex-rules L] "
-                             "[--ssaa N] [--ssaa-textures] [--hires]\n");
+                             "[--ssaa N] [--ssaa-textures] [--hires] [--census]\n");
         return 2;
     }
     FILE *file = std::fopen(o.file.c_str(), "rb");
@@ -444,6 +463,13 @@ int main(int argc, char **argv)
     std::vector<uint8_t> cpuVram(pgs::kVramBytes, 0u);
     GS cpu;
     cpu.init(cpuVram.data(), static_cast<uint32_t>(cpuVram.size()), nullptr);
+    census::CensusBackend *censusBackend = nullptr;
+    if (o.census)
+    {
+        auto backend = std::make_unique<census::CensusBackend>();
+        censusBackend = backend.get();
+        cpu.setRasterBackend(std::move(backend));
+    }
 
     std::unique_ptr<pgs::Device> gpu;
     RegisterTracker tracker;
@@ -550,6 +576,21 @@ int main(int argc, char **argv)
                         number, number + o.window);
         }
         lastVBlank = number;
+        if (censusBackend && o.passesAt != 0)
+        {
+            if (number + 1 == o.passesAt)
+                std::printf("passes between VBlank %" PRIu64 " and %" PRIu64 ":\n", number, o.passesAt);
+            if (number == o.passesAt)
+            {
+                censusBackend->setTrace(false);
+                // PMODE, DISPFB1, DISPLAY1, DISPFB2, DISPLAY2 (pgs_device.h order)
+                std::printf("  at VBlank %" PRIu64 ": PMODE 0x%" PRIX64 " DISPFB1 0x%" PRIX64 " DISPLAY1 0x%" PRIX64
+                            " DISPFB2 0x%" PRIX64 " DISPLAY2 0x%" PRIX64 "\n",
+                            number, regs[0], regs[7], regs[8], regs[9], regs[10]);
+                break;
+            }
+            censusBackend->setTrace(number + 1 == o.passesAt);
+        }
         std::copy(std::begin(regs), std::end(regs), lastRegs);
         haveRegs = true;
         if (regs[1] == 0)
@@ -604,6 +645,8 @@ int main(int argc, char **argv)
         std::fflush(stdout);
     }
     std::printf("end: %" PRIu64 " packets, last VBlank %" PRIu64 "\n", packets, lastVBlank);
+    if (censusBackend)
+        censusBackend->print(stdout);
     std::fclose(file);
     return 0;
 }

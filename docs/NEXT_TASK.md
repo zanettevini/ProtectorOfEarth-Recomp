@@ -2,6 +2,14 @@
 
 ## For the agent
 
+**Current work: the native renderer (decision D19).** The game's
+primitives drawn as OpenGL triangles at any resolution, as a
+`GSRasterBackend` in `src/gs/native/`. Done: the census of what the game
+asks of the GS ([findings/33](findings/33-gs-usage-census.md)). **Next:**
+step 1 of D19 (record the frame's work, untextured primitives into the
+right buffers at 1x, compared with the CPU GS in `tools/pgs_compare`).
+paraLLEl-GS's higher resolution (findings/32) stays available meanwhile.
+
 0. **Now: native audio (decisions D18, D12; KNOWN_ISSUES B17).**
    Steps 1 and 2 of D18 are done ([findings/23](findings/23-spu2-model-and-native-libsd.md)):
    the port's SPU2 model (`src/audio/spu2`, `ben10_audio_tests`) and libsd

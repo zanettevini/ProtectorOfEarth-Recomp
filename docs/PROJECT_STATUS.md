@@ -143,6 +143,10 @@ game) and the [README](../README.md#-going-native) board.
   Windows (AMD RDNA2) 30 fps through the first level, a movie, a save and
   a load, picture right. Without a working Vulkan device, or with
   `BEN10_GS_GPU=cpu`, the CPU GS draws.
+- A native renderer is the next GS step (decision D19): the census of
+  the game's GS use is done (findings/33: PSMCT32 buffers, five blend
+  equations, PSMT8/PSMT4/PSMCT32 textures, no fog or lines); no renderer
+  code yet.
 - Higher resolution and anti-aliasing (findings/32), off by default:
   `BEN10_GS_SSAA=8` draws 1280x896 (twice the PS2's) with anti-aliasing
   through paraLLEl-GS's super-sampling, high-resolution scanout and

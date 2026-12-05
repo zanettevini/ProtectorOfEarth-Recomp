@@ -296,3 +296,76 @@ Each decision: what, why, alternatives, and status
   "sample player" that guesses what the game meant (the way PS2Recomp's
   sdrdrv backend works): ALASD's own logic is small and readable, so
   keeping it exact is cheaper than guessing.
+
+## D19. A native renderer: the game's primitives drawn as GPU triangles
+
+- **Status**: accepted (maintainer, 2026-12-05): design written, census
+  done ([findings/33](findings/33-gs-usage-census.md)); no renderer code
+  yet.
+- **Why**: paraLLEl-GS emulates the GS pixel by pixel; its highest
+  resolution is twice the PS2's (1280x896, [findings/32](findings/32-higher-resolution.md))
+  and it costs super-sampling. The project also aims to improve the game:
+  any resolution (1080p, 1440p, 4K), sharper presentation without the
+  anti-flicker blur, better texture filtering, later widescreen. The
+  game uses a small part of the GS (findings/33: PSMCT32 buffers, five
+  blend equations, two alpha tests, PSMT8/PSMT4/PSMCT32 textures, no
+  fog, no lines, no readbacks), so a renderer for this game alone is
+  bounded work.
+- **What**:
+  - **Where it plugs in**: a `GSRasterBackend` (PS2Recomp's interface
+    between its GS frontend and a rasteriser) in `src/gs/native/`. The
+    frontend already parses the GIF stream and hands over each primitive
+    with its full draw state; transfers, CLUT loads and presentation
+    requests go through the same interface. paraLLEl-GS and the CPU GS
+    stay as references and fallbacks (`BEN10_GS_GPU=native|gpu|cpu`); the
+    native renderer is opt-in until it matches them.
+  - **GPU API: OpenGL 3.3 core**, the API of the runtime's window
+    (raylib). The renderer draws into textures of the window's own
+    context, so the picture reaches the screen with no readback (at 4K,
+    copying the picture back from a Vulkan device each frame would cost
+    50 MB a frame), and shaders compile at run time with no shader
+    toolchain in the build. 3.3 has what the census asks for: float
+    render targets, dual-source blending, depth GEQUAL, `noperspective`
+    interpolation. A Vulkan version can come later behind the same
+    backend.
+  - **Threads**: the backend runs where the GS frontend runs (the game's
+    threads); it only records a frame's work (draws, texture uploads,
+    clears) into a command list. At each presentation request the list
+    goes to the window thread, which executes it in OpenGL and draws the
+    displayed buffer. A runtime hook (a PS2Recomp patch) lets the port
+    draw the window instead of the CPU frame texture.
+  - **Buffers**: render targets keyed by frame buffer address, width and
+    format, at the chosen scale (any factor: 2.5x gives 1600x1120, 5x
+    gives 3200x2240); depth buffers keyed by address. The tricks of
+    findings/33 s.4 are recognised by address: colour drawn into a known
+    depth buffer is a depth clear, FBMSK 0xFFFFFF is an alpha-only write,
+    a texture at a render target's address samples that render target.
+  - **Textures**: a CPU copy of GS memory kept by the uploads; textures
+    decoded from it (swizzled PSMT8/PSMT4/PSMCT32, CLUT) into a cache
+    invalidated by uploads to their pages.
+  - **Pixels**: positions from the GS's 1/16-pixel coordinates scaled to
+    the target; S, T, Q interpolated linearly in screen space and divided
+    per pixel (as the GS does); depth = Z / 2^24 with GEQUAL; blending in
+    float targets with the PS2's alpha scale (128 = 1.0); alpha test
+    FB_ONLY in two draws; texture functions and region clamp in the
+    shader.
+  - **Improvements, each an option with the PS2's look as default**: the
+    display buffer kept at 32 bits (no 16-bit dithering), one circuit
+    shown instead of the anti-flicker merge, mipmaps generated with
+    trilinear and anisotropic filtering.
+  - **Checked against the references**: at 1x the native picture is
+    compared with the CPU GS's on the recordings of findings/30
+    (`tools/pgs_compare`), the same way paraLLEl-GS was.
+- **Steps**: (1) the backend records the frame and draws untextured
+  primitives into the right buffers at 1x, compared with the CPU GS;
+  (2) textures and CLUTs; (3) the tricks (clears, render targets as
+  textures, display copy) and presentation in the window; (4) the scale
+  option and the improvements; (5) Windows, then the default.
+- **Instead of**: going further with paraLLEl-GS (twice the resolution
+  at most, findings/32 s.6), or a general PS2 hardware renderer like
+  PCSX2's (years of work for every game's tricks; this game needs a
+  handful).
+- **Risk**: games drawing at 1/16-pixel precision show seams and
+  half-pixel shifts when scaled (PCSX2 has many per-game fixes for this);
+  the copies of s.4 are full-screen sprites aligned to pixels, which may
+  need a special case (copy the render target directly).
