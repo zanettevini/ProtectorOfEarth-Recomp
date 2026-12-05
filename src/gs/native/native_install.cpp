@@ -22,6 +22,8 @@
 //   BEN10_NATIVE_MIP_BIAS=<n>|auto  mip levels added to the GS's choice
 //                                 (auto: -log2 of the scale, sharper
 //                                 textures at higher resolutions)
+//   BEN10_NATIVE_READBACK=async   the picture is copied back without
+//                                 waiting for the GPU (one VBlank later)
 //   BEN10_NATIVE_SHARP=1          one CRT circuit instead of the game's
 //                                 two-line anti-flicker merge
 //   BEN10_NATIVE_FULL_COLOUR=1    the 16-bit display buffer keeps full
@@ -172,21 +174,23 @@ namespace ben10::native
                     if (!changed)
                     {
                         ++m_presentsSkipped;
+                        // Async readback: the picture still in flight is the
+                        // newest; it goes to the window now.
+                        if (m_options.asyncReadback && renderer->takePending(picture))
+                            publish(picture);
                         recycle(std::move(job.frame));
                         continue;
                     }
                     std::memcpy(m_presentedRegs, job.regs, sizeof(m_presentedRegs));
                     m_havePresented = true;
                     const bool shown = renderer->present(job.regs, picture);
+                    if (shown)
+                    {
+                        publish(picture);
+                    }
+                    else if (!m_options.asyncReadback) // async: no picture yet is not "nothing displayed"
                     {
                         std::lock_guard<std::mutex> lock(m_pictureLock);
-                        if (shown)
-                        {
-                            m_picture.width = picture.width;
-                            m_picture.height = picture.height;
-                            m_picture.rgba.swap(picture.rgba);
-                        }
-                        else
                         {
                             // Nothing displayed: a TV shows black.
                             if (m_picture.width == 0u)
@@ -217,6 +221,15 @@ namespace ben10::native
                     }
                     recycle(std::move(job.frame));
                 }
+            }
+
+            void publish(Picture &picture)
+            {
+                std::lock_guard<std::mutex> lock(m_pictureLock);
+                m_picture.width = picture.width;
+                m_picture.height = picture.height;
+                m_picture.rgba.swap(picture.rgba);
+                ++m_pictureSerial;
             }
 
             void recycle(std::unique_ptr<Frame> frame)
@@ -293,6 +306,8 @@ namespace ben10::native
                                   ? -std::log2(std::max(1.0f, options.scale * float(options.superSampling)))
                                   : std::strtof(bias, nullptr);
         options.mergeCircuits = !envFlag("BEN10_NATIVE_SHARP");
+        if (const char *readback = std::getenv("BEN10_NATIVE_READBACK"); readback && std::strcmp(readback, "async") == 0)
+            options.asyncReadback = true;
         options.sixteenBitBuffers = !envFlag("BEN10_NATIVE_FULL_COLOUR");
 
         auto recorder = std::make_unique<Recorder>();

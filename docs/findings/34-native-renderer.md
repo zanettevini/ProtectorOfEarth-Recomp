@@ -105,7 +105,10 @@ shows its display buffer through both circuits one line apart merged 50%
 (findings/28); option: one circuit only. The picture is copied back and
 given to the window (10 MB a frame at 1920x1344 with 4-byte pixels). A
 VBlank with no new work and the same CRT registers keeps the last
-picture without presenting again (the game draws at 30 fps, so about
+picture without presenting again. `BEN10_NATIVE_READBACK=async` copies
+the picture back without waiting: each presentation hands over the
+previous one, and a VBlank with nothing new hands over the copy still in
+flight (the game draws at 30 fps, so about
 every other VBlank). Without Python at configure time (glslang's build
 needs it) the renderer is not built and `BEN10_GS_GPU=native` falls back
 to paraLLEl-GS with a log line.

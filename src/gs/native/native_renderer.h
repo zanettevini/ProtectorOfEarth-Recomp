@@ -44,6 +44,10 @@ namespace ben10::native
         // blend of two lines, findings/28). Off: only the circuit reading
         // the buffer from its first line is shown (sharper, D19).
         bool mergeCircuits = true;
+        // The presented picture is copied back without waiting: present()
+        // returns the previous one (one VBlank later on screen, no wait
+        // for the GPU).
+        bool asyncReadback = false;
     };
 
     // A picture read back from the GPU, R,G,B,A bytes (alpha in the GS's
@@ -78,9 +82,14 @@ namespace ben10::native
         // The CRT output for the privileged registers `regs` (PMODE, SMODE1,
         // SMODE2, SRFSH, SYNCH1, SYNCH2, SYNCV, DISPFB1, DISPLAY1, DISPFB2,
         // DISPLAY2, EXTBUF, EXTDATA, EXTWRITE, BGCOLOR), at the renderer's
-        // scale, read back (waits for the GPU). False when nothing is
-        // displayed.
+        // scale, read back (waits for the GPU; with asyncReadback, returns
+        // the previous call's picture instead). False when there is no
+        // picture to give.
         virtual bool present(const uint64_t (&regs)[15], Picture &out) = 0;
+
+        // With asyncReadback: the picture still being copied back, if any
+        // (for a VBlank that presents nothing new). Waits for it.
+        virtual bool takePending(Picture &out) = 0;
 
         // One line of counters for the log.
         virtual std::string statsLine() const = 0;

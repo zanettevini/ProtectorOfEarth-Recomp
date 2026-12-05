@@ -491,30 +491,66 @@ namespace ben10::native
                                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
                                      VK_ACCESS_2_TRANSFER_READ_BIT);
+                // Two copies in flight at most: the one recorded now and, with
+                // asyncReadback, the previous one, read now.
+                Readback &slot = m_readbacks[m_readbackIndex];
+                m_readbackIndex ^= 1u;
                 const VkDeviceSize bytes = VkDeviceSize(outWidth) * outHeight * 4u;
-                if (!m_presentBuffer || m_presentBuffer->get_create_info().size != bytes)
+                if (!slot.buffer || slot.buffer->get_create_info().size != bytes)
                 {
                     Vulkan::BufferCreateInfo info = {};
                     info.domain = Vulkan::BufferDomain::CachedHost;
                     info.size = bytes;
                     info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-                    m_presentBuffer = m_device->create_buffer(info);
+                    slot.buffer = m_device->create_buffer(info);
                 }
-                m_cmd->copy_image_to_buffer(*m_presentBuffer, *m_output, 0, {0, 0, 0}, {outWidth, outHeight, 1}, 0, 0,
+                m_cmd->copy_image_to_buffer(*slot.buffer, *m_output, 0, {0, 0, 0}, {outWidth, outHeight, 1}, 0, 0,
                                             {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
                 m_cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
                                VK_ACCESS_2_HOST_READ_BIT);
-                Vulkan::Fence fence;
-                m_device->submit(m_cmd, &fence);
+                slot.fence.reset();
+                m_device->submit(m_cmd, &slot.fence);
                 m_cmd.reset();
-                fence->wait();
-                const auto *pixels = static_cast<const uint32_t *>(
-                    m_device->map_host_buffer(*m_presentBuffer, Vulkan::MEMORY_ACCESS_READ_BIT));
-                out.width = outWidth;
-                out.height = outHeight;
-                out.rgba.assign(pixels, pixels + size_t(outWidth) * outHeight);
-                m_device->unmap_host_buffer(*m_presentBuffer, Vulkan::MEMORY_ACCESS_READ_BIT);
+                slot.width = outWidth;
+                slot.height = outHeight;
+                slot.pending = true;
                 ++m_stats.presented;
+                // Wait mode reads this copy; async mode the other slot's,
+                // recorded by the previous call.
+                Readback &ready = m_options.asyncReadback ? m_readbacks[m_readbackIndex] : slot;
+                if (!ready.pending)
+                    return false;
+                return readBack(ready, out);
+            }
+
+            struct Readback
+            {
+                Vulkan::BufferHandle buffer;
+                Vulkan::Fence fence;
+                uint32_t width = 0;
+                uint32_t height = 0;
+                bool pending = false;
+            };
+
+            bool takePending(Picture &out) override
+            {
+                // The newest copy is in the slot written last.
+                Readback &last = m_readbacks[m_readbackIndex ^ 1u];
+                if (!last.pending)
+                    return false;
+                return readBack(last, out);
+            }
+
+            bool readBack(Readback &r, Picture &out)
+            {
+                r.fence->wait();
+                r.pending = false;
+                const auto *pixels =
+                    static_cast<const uint32_t *>(m_device->map_host_buffer(*r.buffer, Vulkan::MEMORY_ACCESS_READ_BIT));
+                out.width = r.width;
+                out.height = r.height;
+                out.rgba.assign(pixels, pixels + size_t(r.width) * r.height);
+                m_device->unmap_host_buffer(*r.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
                 return true;
             }
 
@@ -1573,7 +1609,8 @@ namespace ben10::native
             uint32_t m_pushTargetFlags = 0;
 
             Vulkan::ImageHandle m_output;
-            Vulkan::BufferHandle m_presentBuffer;
+            Readback m_readbacks[2];
+            uint32_t m_readbackIndex = 0;
             Vulkan::BufferHandle m_snapshotBuffer;
             Vulkan::Fence m_snapshotFence;
             bool m_snapshotPending = false;
