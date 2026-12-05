@@ -85,6 +85,28 @@ listed).
 - The maintainer saw the picture right: 3D, text, movies and the save
   menu. The CPU time saved was not compared.
 
+## 4c. CPU time (Windows, 2026-12-05)
+
+Two runs by the maintainer of the same stretch (boot into the first
+level and a fight, about two minutes each, clang build, 10 GS bands
+configured), with `cpu-monitor.ps1` (CPU time per thread every 10 s; it
+lists the 10 busiest threads above 20 ms/s, so the CPU GS figure is a
+lower bound):
+
+| | paraLLEl-GS alone (default) | CPU GS (`BEN10_GS_GPU=cpu`) |
+|---|---|---|
+| Frame rate (mean of the 10 s samples) | 28.9 | 29.3 |
+| CPU time of the listed threads, mean | 0.6 cores (600 ms/s) | 4.3 cores (4,292 ms/s) |
+| CPU time of the listed threads, worst sample | 1.1 cores | 5.3 cores |
+| Window thread ("main") | 50-75 ms/s | 420-455 ms/s |
+| GS band threads | none | 9 threads at 400-720 ms/s each in the level |
+
+With the GPU drawing, the game uses about one seventh of the CPU time it
+used with the CPU GS, at the same frame rate. The window thread also
+drops, because it no longer converts and copies the CPU GS's frame. What
+is left is the game thread (110-430 ms/s) and the VIF1/VU1 worker
+(up to 400 ms/s in fights).
+
 ## 6. The default (decision D4 step 4, 2026-12-05)
 
 With the picture confirmed on Windows (s.4b), paraLLEl-GS becomes the
@@ -112,7 +134,7 @@ threads. The README board counts the four GS pieces as replaced.
 ## 5. Open
 
 - ~~Windows on a real GPU: the first level, the movies, saving and
-  loading, the frame rate~~ (s.4b). The CPU time saved is not measured.
+  loading, the frame rate~~ (s.4b) ~~and the CPU time saved~~ (s.4c).
 - Later levels: any local-to-host transfer or GS event the first level
   did not use.
 - The CPU GS frontend still parses every packet and builds draw batches

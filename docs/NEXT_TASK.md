@@ -95,7 +95,8 @@
    **Now (Windows):** `git pull`, `cmake --preset windows-clang` (the
    option is on by default now), `build-clang.bat`, run with
    `run-clang.bat` (no GS variable): the log must say "paraLLEl-GS draws
-   alone". **Next, in order:** measure the CPU time saved; a lighter GS
+   alone". **Next, in order:** ~~measure the CPU time saved~~ (findings/31 s.4c:
+   0.6 cores against 4.3); a lighter GS
    frontend when the GPU draws alone; options (higher resolution through
    paraLLEl-GS's super-sampling, off by default); B18 (the third level);
    the IOP modules still interpreted (pad, multitap, SIO2, memory card). **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
