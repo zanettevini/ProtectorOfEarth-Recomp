@@ -8,13 +8,17 @@ primitives drawn as Vulkan triangles (through Granite) at any resolution, as a
 asks of the GS ([findings/33](findings/33-gs-usage-census.md)); steps 1-3
 on Linux ([findings/34](findings/34-native-renderer.md)): recorder,
 renderer, textures, the game's buffer tricks, presentation;
-`BEN10_GS_GPU=native` with `BEN10_NATIVE_SCALE`. **Now (Windows, full
-rebuild: the CMake file changed and glslang is fetched once):** run with
-`BEN10_GS_GPU=native` at scale 1 and 3 through the menus and the first
-level; check the picture, the frame rate and the `[gs-native]` lines.
-**Next:** mipmaps, the outline-edge differences (findings/34 s.5), a
-shared image instead of the copy back, then the improvements (filtering,
-widescreen). paraLLEl-GS's higher resolution (findings/32) stays
+`BEN10_GS_GPU=native` with `BEN10_NATIVE_SCALE`, `BEN10_NATIVE_SSAA`,
+`BEN10_NATIVE_MIP_BIAS`, `BEN10_NATIVE_SHARP`, `BEN10_NATIVE_FULL_COLOUR`;
+mipmaps; at 1x within 0.08% of the CPU GS's pixels (more than 8 off) in
+the first level. **Now (Windows, full rebuild: the CMake file changed
+and glslang is fetched once; Python 3 needed):** run with
+`BEN10_GS_GPU=native` at scale 1 (compare with paraLLEl-GS) and at scale 3
+with `BEN10_NATIVE_SSAA=2` through the menus and the first level; check
+the picture, the frame rate and the `[gs-native]` lines (a configure
+warning about Python means the renderer was not built). **Next:** a
+shared image instead of the copy back, widescreen (needs the game's
+projection, not the renderer), then the default. paraLLEl-GS's higher resolution (findings/32) stays
 available meanwhile.
 
 0. **Now: native audio (decisions D18, D12; KNOWN_ISSUES B17).**
