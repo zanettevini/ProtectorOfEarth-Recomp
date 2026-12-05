@@ -5,10 +5,17 @@
 **Current work: the native renderer (decision D19).** The game's
 primitives drawn as Vulkan triangles (through Granite) at any resolution, as a
 `GSRasterBackend` in `src/gs/native/`. Done: the census of what the game
-asks of the GS ([findings/33](findings/33-gs-usage-census.md)). **Next:**
-step 1 of D19 (record the frame's work, untextured primitives into the
-right buffers at 1x, compared with the CPU GS in `tools/pgs_compare`).
-paraLLEl-GS's higher resolution (findings/32) stays available meanwhile.
+asks of the GS ([findings/33](findings/33-gs-usage-census.md)); steps 1-3
+on Linux ([findings/34](findings/34-native-renderer.md)): recorder,
+renderer, textures, the game's buffer tricks, presentation;
+`BEN10_GS_GPU=native` with `BEN10_NATIVE_SCALE`. **Now (Windows, full
+rebuild: the CMake file changed and glslang is fetched once):** run with
+`BEN10_GS_GPU=native` at scale 1 and 3 through the menus and the first
+level; check the picture, the frame rate and the `[gs-native]` lines.
+**Next:** mipmaps, the outline-edge differences (findings/34 s.5), a
+shared image instead of the copy back, then the improvements (filtering,
+widescreen). paraLLEl-GS's higher resolution (findings/32) stays
+available meanwhile.
 
 0. **Now: native audio (decisions D18, D12; KNOWN_ISSUES B17).**
    Steps 1 and 2 of D18 are done ([findings/23](findings/23-spu2-model-and-native-libsd.md)):

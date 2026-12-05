@@ -143,10 +143,13 @@ game) and the [README](../README.md#-going-native) board.
   Windows (AMD RDNA2) 30 fps through the first level, a movie, a save and
   a load, picture right. Without a working Vulkan device, or with
   `BEN10_GS_GPU=cpu`, the CPU GS draws.
-- A native renderer is the next GS step (decision D19): the census of
-  the game's GS use is done (findings/33: PSMCT32 buffers, five blend
-  equations, PSMT8/PSMT4/PSMCT32 textures, no fog or lines); no renderer
-  code yet.
+- A native renderer (decision D19, findings/33-34): the game's
+  primitives drawn as Vulkan triangles through Granite at any scale of
+  the PS2's resolution (`BEN10_GS_GPU=native`, `BEN10_NATIVE_SCALE`). On
+  Linux it runs the game from boot to the first level; at 1x its pictures
+  are within one 5-bit step of the CPU GS's in menus and logos, with 1-3%
+  of pixels off by more than 8 in the first level. Opt-in; Windows
+  untested.
 - Higher resolution and anti-aliasing (findings/32), off by default:
   `BEN10_GS_SSAA=8` draws 1280x896 (twice the PS2's) with anti-aliasing
   through paraLLEl-GS's super-sampling, high-resolution scanout and

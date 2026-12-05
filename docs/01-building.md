@@ -207,6 +207,19 @@ drawing (`gpu` or `show`); off by default, the game keeps the PS2's
 | `BEN10_FULLSCREEN=1` | starts in borderless fullscreen; **F11** switches at any time |
 | `BEN10_PRESENT_FILTER=nearest` | sharp pixels when the picture is scaled to the window (default: bilinear with super-sampling, nearest without) |
 
+The native renderer (decision D19, findings/34) draws the game's
+primitives as Vulkan triangles at any resolution; it is still being
+built and is off by default:
+
+| Variable | Effect |
+|---|---|
+| `BEN10_GS_GPU=native` | the native renderer draws instead of paraLLEl-GS |
+| `BEN10_NATIVE_SCALE=3` | resolution as a multiple of the PS2's: `2.5` is 1600x1120, `3` is 1920x1344, `5` is 3200x2240 (default 1) |
+| `BEN10_NATIVE_SHARP=1` | one CRT circuit instead of the game's two-line anti-flicker blend |
+| `BEN10_NATIVE_FULL_COLOUR=1` | the 16-bit display buffer keeps full colour (no dithering) |
+
+`BEN10_WINDOW`, `BEN10_FULLSCREEN` and F11 work the same way with it.
+
 `BEN10_GS_GPU_READBACK=async` takes each picture one VBlank later without
 waiting for the GPU (findings/29). The CPU GS uses paraLLEl-GS's texture
 rules (mip levels, sixteenths of a texel) by default;

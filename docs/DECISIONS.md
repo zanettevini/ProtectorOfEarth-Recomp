@@ -299,9 +299,10 @@ Each decision: what, why, alternatives, and status
 
 ## D19. A native renderer: the game's primitives drawn as GPU triangles
 
-- **Status**: accepted (maintainer, 2026-12-05): design written, census
-  done ([findings/33](findings/33-gs-usage-census.md)); no renderer code
-  yet.
+- **Status**: accepted (maintainer, 2026-12-05). Census done
+  ([findings/33](findings/33-gs-usage-census.md)); steps 1-3 built on
+  Linux ([findings/34](findings/34-native-renderer.md)): the game runs
+  with `BEN10_GS_GPU=native` at any scale (`BEN10_NATIVE_SCALE`); opt-in.
 - **Why**: paraLLEl-GS emulates the GS pixel by pixel; its highest
   resolution is twice the PS2's (1280x896, [findings/32](findings/32-higher-resolution.md))
   and it costs super-sampling. The project also aims to improve the game:
