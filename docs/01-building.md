@@ -222,6 +222,10 @@ built and is off by default:
 
 `BEN10_WINDOW`, `BEN10_FULLSCREEN` and F11 work the same way with it.
 
+`BEN10_60FPS=1` runs the levels at 60 frames per second when the PC keeps
+up (findings/35): the game's own frame-rate setting, as its menus use it.
+Experimental: whether everything keeps its speed is not checked yet.
+
 `BEN10_GS_GPU_READBACK=async` takes each picture one VBlank later without
 waiting for the GPU (findings/29). The CPU GS uses paraLLEl-GS's texture
 rules (mip levels, sixteenths of a texel) by default;

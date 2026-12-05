@@ -143,6 +143,10 @@ game) and the [README](../README.md#-going-native) board.
   Windows (AMD RDNA2) 30 fps through the first level, a movie, a save and
   a load, picture right. Without a working Vulkan device, or with
   `BEN10_GS_GPU=cpu`, the CPU GS draws.
+- 60 fps option (findings/35): `BEN10_60FPS=1` gives the levels the
+  frame-rate settings the game's menus use (flip every VBlank, 1/60 s
+  logic step); the game's own rule falls back to 30 fps when late.
+  Experimental: speed at 60 fps untested.
 - A native renderer (decision D19, findings/33-34): the game's
   primitives drawn as Vulkan triangles through Granite at any scale of
   the PS2's resolution (`BEN10_GS_GPU=native`, `BEN10_NATIVE_SCALE`). On

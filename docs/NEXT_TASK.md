@@ -2,6 +2,12 @@
 
 ## For the agent
 
+**60 fps** ([findings/35](findings/35-frame-rate.md)): the game paces
+itself by a per-mode flip interval and a time step; `BEN10_60FPS=1` gives
+the levels the menus' 60 fps settings. **Now (Windows):** play the first
+level with `BEN10_60FPS=1 BEN10_FPS_LOG=1`; check the frame rate and
+whether movement, animations and cutscenes keep their speed.
+
 **Current work: the native renderer (decision D19).** The game's
 primitives drawn as Vulkan triangles (through Granite) at any resolution, as a
 `GSRasterBackend` in `src/gs/native/`. Done: the census of what the game
