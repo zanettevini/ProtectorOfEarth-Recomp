@@ -4,12 +4,11 @@
 
 **60 fps** ([findings/35](findings/35-frame-rate.md)): `BEN10_60FPS=1`.
 Works on Windows since patch 0097: 60 fps in menus and quiet parts, the
-port's fallback to 30 in fights (VU1 work limits it, s.8). **Now:** the
-maintainer's report that the character would not move left at 60 fps was
-not reproduced on Linux with the keyboard; ask which input and where,
-then reproduce (`BEN10_60FPS_FALLBACK=0` runs the logic at 60 on Linux).
-Then check the game's speed at 60 fps. Raising the fights to 60 needs
-faster VU1 code.
+port's fallback to 30 in fights (VU1 work limits it, s.8). The report
+that the character sometimes would not move left at 60 fps (controller,
+random moments, not at 30) is set aside by the maintainer for now. Next:
+a quicker fallback (the few seconds of slight slow motion before it
+acts), then faster VU1 code to hold 60 in fights.
 
 **Current work: the native renderer (decision D19).** The game's
 primitives drawn as Vulkan triangles (through Granite) at any resolution, as a

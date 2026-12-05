@@ -186,6 +186,17 @@ the native renderer at scale 3 and 2x2 super-sampling:
   work: not reproduced; which input (stick, D-pad, keyboard) and where
   is asked.
 
+A third run (native renderer at scale 3 with 2x2 super-sampling, after
+the fix of findings/34 s.6), about two and a half minutes of the first
+level: 60 fps for stretches of 10-40 s, 30 fps held by the fallback in
+fights. Before the fallback acts, the game ran at 52-58 VBlanks a second
+for a few seconds (slightly slow motion: frames equal VBlanks but fewer
+than 60 a second). The game thread took 8-15 ms a frame and the VIF1
+worker 6-13 ms; the game waited for the worker about once every two
+frames (5.6-6.9 ms on average). The maintainer uses a controller; the
+movement report happens at random moments at 60 fps, not at 30, and is
+set aside for now.
+
 `BEN10_60FPS_FALLBACK=0` (tests) turns the fallback off: on a PC too slow
 for 60, the game then runs in slow motion, which lets the Linux machine
 test the game's logic at 60 fps.
