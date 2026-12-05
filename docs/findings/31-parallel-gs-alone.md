@@ -1,7 +1,7 @@
 # 31. paraLLEl-GS draws alone (decision D4 step 3)
 
-Status: built and run on Linux (Mesa lavapipe, boot screens); Windows
-untested.
+Status: works on Linux (Mesa lavapipe, boot screens) and on Windows (AMD
+RDNA2, the first level with a movie, a save and a load).
 
 ## 1. What was asked
 
@@ -63,11 +63,31 @@ lines count 0 copies of GPU memory for the CPU side and 0 direct writes.
 lavapipe is too slow and grows too large to reach the level (findings/29,
 findings/30). The default run (no variable) still starts its band threads.
 
+## 4b. Windows (2026-12-04)
+
+Run by the maintainer with `BEN10_GS_GPU=gpu` on an AMD RDNA2 GPU (Vulkan
+1.4, clang build), about 10.5 minutes: boot, the first level, a movie, a
+save and a load (the log shows the memory card directory read and
+listed).
+
+- The game ran at 30 frames a second: mean 30.3 over 621 one-second
+  samples, 3 seconds below 29, none below 25. The CPU-GS run of
+  2026-12-03 (`run-clang.bat`, same build options otherwise) had 25
+  seconds below 29 and 4 below 25 over 535.
+- The GPU kept up: the game waited for it 0 times, the queue was empty
+  at every status line; 28.6 million packets (37.6 GB) in all, none
+  ending inside a GIFtag, no runtime shortcut bypassing the tap.
+- The scanout readback waited 1.84 ms on average per VBlank (worst
+  15.6 ms); the window uploaded 95% of the scanouts.
+- GPU memory copied for the CPU side: 0 times; direct GS memory writes
+  not seen by the GPU: 0. Saving and loading read nothing back from the
+  GS either.
+- The maintainer saw the picture right (3D, text, movies, menus).
+
 ## 5. Open
 
-- Windows on a real GPU: the whole first level, the movies, saving and
-  loading (a save thumbnail would be a local-to-host read: the status
-  line's copy counter shows it), the frame rate and the CPU time saved.
+- ~~Windows on a real GPU: the first level, the movies, saving and
+  loading, the frame rate~~ (s.4b). The CPU time saved is not measured.
 - Later levels: any local-to-host transfer or GS event the first level
   did not use.
 - The CPU GS frontend still parses every packet and builds draw batches

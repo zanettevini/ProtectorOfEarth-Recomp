@@ -87,7 +87,9 @@
    check the picture, the frame rate, the CPU use against `run-clang.bat`,
    and the `[gs-gpu]` lines (`GPU memory copied for the CPU side`,
    `direct writes not seen by the GPU`). Then decide whether the GPU GS
-   becomes the default. **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
+   becomes the default.
+   Done on Windows (findings/31 s.4b): 30 fps steadier than the CPU GS,
+   0 GPU waits, 0 copies, 0 direct writes, picture right. **Then:** D4 step 3 (paraLLEl-GS answers readbacks and
    events; the CPU GS off).
    Earlier VU history: the complete VU block rewrite (findings/21 s.30,
    steps 1-8 of D17); steps 1-6 done (s.31-34), step 8 started (s.35-38).
