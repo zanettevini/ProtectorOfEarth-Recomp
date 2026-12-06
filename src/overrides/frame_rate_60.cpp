@@ -33,9 +33,10 @@
 //   full speed), then tries 60 again (findings/35 s.7). The VIF1 transfers
 //   must also end within a VBlank: with BEN10_60FPS the async VIF1 worker
 //   gets a delivery limit (src/vu/async_vu1_install.cpp, patch 0097).
-//   Without the variable nothing is installed. Untested on gameplay timing: logic that counts frames
-//   instead of using the time step would run twice as fast (findings/35
-//   s.4).
+//   Without the variable nothing is installed. Logic that counts updates
+//   instead of using the time step runs twice as often at 60 (findings/35
+//   s.4); two such places are handled below: script waits (s.12) and the
+//   distance at which a rising object still counts as on the ground (s.14).
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -49,6 +50,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <unordered_map>
 
 namespace ben10::frame_rate_60
 {
@@ -191,6 +193,56 @@ namespace ben10::frame_rate_60
         g_original(rdram, ctx, runtime);
     }
 
+    // Leaving the ground (findings/35 s.14). The player's script decides
+    // each update whether the object stands on the ground by comparing its
+    // height (+0x1A4, the scripts' object property 0x12) with the height
+    // of the ground under it found by ass_GroundCollision (+0x36C, property
+    // 0x45, read through FUN_00185ba0): on the ground while
+    // height < ground + 0.3. At 30 updates a second a jump's take-off
+    // update lifts the object 0.36, so the check (later in the same update)
+    // sees it in the air; at 60 the take-off lifts it 0.19, the check finds
+    // it "on the ground" and the script takes its landing path at once
+    // (landing animation and sound) while the object keeps rising. The
+    // jump counter then starts again: a third jump in the air, and a
+    // stalled update at the double jump. A rule that gives the same answer
+    // at both rates: while the object is rising, the distance counts per
+    // update, so at 60 it is half (0.15). When the script of a rising
+    // object reads its ground height while it is 0.15-0.3 above it (the
+    // only case where the two rules differ), the value it gets is 0.15
+    // lower. Rising: higher than at the start of this update, or this
+    // update started higher than the previous one. Falling and standing
+    // objects keep 0.3 (landings and small steps down stay as they were);
+    // the object's own ground height is not changed.
+    constexpr uint32_t kStratHeight = 0x1A4u;        // float: position y
+    constexpr float kGroundDistance = 0.3f;          // the scripts' constant (the player's physics subroutine)
+    constexpr float kGroundDistanceHalf = kGroundDistance * 0.5f;
+    struct LastHeight
+    {
+        float height = 0.0f;        // the height when the object's update of `tick` started
+        uint32_t tick = 0;
+        bool startedHigher = false; // that update started higher than the one of the tick before
+    };
+    std::unordered_map<uint32_t, LastHeight> g_lastHeight;
+    uint64_t g_groundLowered = 0;
+    constexpr uint32_t kObjectProperty = 0x00185BA0u; // FUN_00185ba0(object, result*, -, property number)
+    constexpr uint32_t kPropertyGroundHeight = 0x45u;
+    PS2Runtime::RecompiledFunction g_originalObjectProperty = nullptr;
+
+    float readFloat(uint8_t *rdram, uint32_t address)
+    {
+        const uint32_t bits = FAST_READ32(address);
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+
+    uint32_t floatBits(float value)
+    {
+        uint32_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    }
+
     // Script waits (findings/35 s.12). The game's objects ("strats") run
     // scripts of threaded code; FUN_00193b00 updates one object each tick,
     // and its "wait N updates" instruction keeps N in the object at +0x280
@@ -206,13 +258,60 @@ namespace ben10::frame_rate_60
     PS2Runtime::RecompiledFunction g_originalStratUpdate = nullptr;
     uint64_t g_waitsStretched = 0;
 
+    // The scripts' object property read (opcode 0x42, first table): a0 the
+    // object, a1 where the value goes, a3 the property number.
+    void objectProperty(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t object = GPR_U32(ctx, 4);
+        const uint32_t result = GPR_U32(ctx, 5);
+        const uint32_t property = GPR_U32(ctx, 7);
+        g_originalObjectProperty(rdram, ctx, runtime);
+        if (property != kPropertyGroundHeight || object == 0u || result == 0u)
+            return;
+        if (!g_sixtyMode || g_suspended || FAST_READ32(kBaseInterval) != 1u)
+            return;
+        const auto entry = g_lastHeight.find(object);
+        if (entry == g_lastHeight.end() || entry->second.tick != FAST_READ32(kFrameCounter))
+            return;                                   // not an object updated this tick
+        const float height = readFloat(rdram, object + kStratHeight);
+        const bool rising = entry->second.startedHigher || height > entry->second.height + 1.0e-4f;
+        const float ground = readFloat(rdram, result);
+        const float above = height - ground;
+        if (!rising || above < kGroundDistanceHalf || above >= kGroundDistance)
+            return;
+        FAST_WRITE32(result, floatBits(ground - kGroundDistanceHalf));
+        if (g_groundLowered++ < 4u)
+            std::fprintf(stderr, "[60fps] object 0x%08X rising %.2f above the ground: ground distance 0.15 for its script (findings/35 s.14)\n",
+                         object, above);
+    }
+
     void stratUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t object = GPR_U32(ctx, 4);
         const bool stretch = g_sixtyMode && !g_suspended && (FAST_READ32(kFrameCounter) & 1u) != 0u &&
                              FAST_READ32(kBaseInterval) == 1u && object != 0u;
         const uint32_t waitBefore = stretch ? FAST_READ16(object + kStratWait) : 0u;
+
+        // Leaving the ground at 60 fps (see above): note where the update
+        // starts. The update does not always finish inside this call (the
+        // script interpreter can continue from the EE scheduler), so the
+        // property read below finds the object's entry by address and tick.
+        const bool sixty = g_sixtyMode && !g_suspended && FAST_READ32(kBaseInterval) == 1u && object != 0u;
+        if (sixty && g_originalObjectProperty)
+        {
+            const uint32_t tick = FAST_READ32(kFrameCounter);
+            const float height = readFloat(rdram, object + kStratHeight);
+            LastHeight &last = g_lastHeight[object];
+            if (last.tick != tick)
+            {
+                last.startedHigher = last.tick + 1u == tick && height > last.height + 1.0e-4f;
+                last.height = height;
+                last.tick = tick;
+            }
+        }
+
         g_originalStratUpdate(rdram, ctx, runtime);
+
         // While waiting, the update only counted the wait down: undone on
         // odd ticks.
         if (waitBefore != 0u && FAST_READ16(object + kStratWait) == waitBefore - 1u)
@@ -246,6 +345,11 @@ namespace ben10::frame_rate_60
             runtime.replaceFunction(kStratUpdate, &stratUpdate);
         else
             std::fprintf(stderr, "[60fps] object update function not found: script waits not stretched\n");
+        g_originalObjectProperty = runtime.lookupFunction(kObjectProperty);
+        if (g_originalObjectProperty)
+            runtime.replaceFunction(kObjectProperty, &objectProperty);
+        else
+            std::fprintf(stderr, "[60fps] object property function not found: the jump may land at once (findings/35 s.14)\n");
         std::fprintf(stderr, "[60fps] installed: the game flips every VBlank when it keeps up (BEN10_60FPS)\n");
     }
 }

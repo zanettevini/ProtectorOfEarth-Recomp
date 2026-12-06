@@ -15,9 +15,11 @@ batches (0100). The maintainer's run after these: mostly 60, short dips
 to 50-57 with the sound breaking up (s.13). Then one frame of VIF1/VU1
 slack at the VBlank with the native renderer presenting one VBlank late
 (patch 0101, `BEN10_VBLANK_SLACK`) and audio rate adaptation (s.13).
-**Now (Windows, full rebuild: the patch set changed):**
-`run-profile-60fps.bat` again in fights (dips, sound); then the jump bug
-at 60 fps (triple jump, hanging in the air) and the game's speed (step 4).
+The maintainer's run after that: 60 everywhere except one 5 s stretch at
+53-55, sound good, no added input delay. The triple jump at 60 fps: a
+ground-distance check in the player's script (s.14), fixed on Linux.
+**Now (Windows):** the jump at 60 fps (double jump, no third jump, no
+stall at take-off) and other moves of Ben and the aliens; then widescreen.
 
 **Current work: the native renderer (decision D19).** The game's
 primitives drawn as Vulkan triangles (through Granite) at any resolution, as a

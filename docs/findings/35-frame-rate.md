@@ -280,7 +280,8 @@ run, X presses scheduled by VBlank (the same game time in both modes):
 - The objects ("strats") run threaded-code scripts: `FUN_00193b00` updates
   one object, its interpreter calls each instruction word as a function
   (`entry_00195244`: `jalr` on the word, the object in a0, the argument
-  stack in a1); `ass_*` functions are instructions. Its "wait N updates"
+  stack in a1); `ass_*` functions are instructions (corrected in s.14:
+  a bytecode interpreter that calls `ass_*` functions). Its "wait N updates"
   instruction keeps N at object + 0x280 (a halfword); while not 0 the
   update only counts it down. `ass_SetDisplayFramesPerGameFrame` writes
   the frame state's +0x18 and `ass_SetStratUpdatesPerGameFrame` its +0x20
@@ -321,14 +322,76 @@ Two changes:
   slower (linear interpolation) to stay there; after an underrun it waits
   for 25 ms of sound before playing again.
 
-## 14. Open
+The maintainer reports no added input delay with the picture one VBlank
+later. Next run (about 21 minutes, first level, fights): after the menus,
+every second at 60 game frames for 60 VBlanks except one stretch of 5 s
+at 53-55 VBlanks a second (both the game thread and the VIF1 worker about
+80% busy); the sound had no gap except about 0.2 s in that stretch.
 
-- At 60 fps the character can jump three times and hangs in the air at
-  the first jump (the maintainer, 2026-12-05): jump logic that counts
-  frames or ticks, not time (s.12: the double jump). Tool:
-  `BEN10_60FPS_SWITCH=<file>` keeps the level at the game's own 30 fps
-  settings while that file exists, to compare the same scene at 30 and 60
-  in one run.
+## 14. The jump at 60 fps: leaving the ground
+
+The objects' scripts are bytecode, not threaded calls as s.12 said:
+`FUN_00193b00` reads one 32-bit instruction at a time from the object's
+script position (object + 0x1F0); the top byte is the opcode (a table of
+256 handlers in `FUN_00193b00`), the low three bytes name operands, slots
+of 4 bytes in banks of 256 slots (the bank base at object + 0x1F8; one
+opcode chooses which bank each operand byte uses). Some opcodes call a
+native function whose address is the next word (`ass_*`, with the object
+in a0 and pointers to the result and argument slots in a1/a2); one reads
+an object property by number (`FUN_00185ba0`: 0x12 the height at
++0x1A4, 0x45 the ground height at +0x36C written by `ass_GroundCollision`
+-> `FUN_00161ad8`, a ray from 1 unit above the object down 100 units).
+
+How it was found: the player object is the a0 of `ass_WallCollision`
+(gdb breakpoint on the recompiled function); a gdb breakpoint on
+`dispatchGuestBranch` filtered to the VM's four call sites and that object
+listed the `ass_*` calls of each update with their results and script
+positions, at 30 and at 60 fps. At 30 a jump plays its take-off animation
+for 8 updates, then the air loop, then the landing animation and sound on
+landing. At 60 the second update already plays the air loop and then the
+landing animation and sound, with the player still rising: the script's
+"in the air" flag (a slot set to the negation of the result of its
+physics subroutine) was never set. In that subroutine the object counts
+as on the ground while height < ground height + 0.3. After the jump's
+first update the player is 0.36 above the ground at 30 updates a second
+and 0.19 at 60. Writing 0.15 into that constant in the running game made
+the 60 fps jump match 30: in the air from the second update, no landing,
+the third press ignored, peak 4.85 (4.82 at 30), landing after the same
+time.
+
+The fix (`src/overrides/frame_rate_60.cpp`): at 60 fps, when a script
+reads the ground height (property 0x45, through a wrapper of
+`FUN_00185ba0`) of an object that is rising (higher than at the start of
+its update, or its update started higher than the previous one) and is
+0.15-0.3 above the ground, the value it gets is 0.15 lower. For a rising
+object the rule "leaves the ground when one update lifts it 0.3" becomes
+a speed (9 units a second), the same at both rates; falling and standing
+objects keep the 0.3 distance, so landings and small steps down behave as
+before. The script data and the object's own ground height are not
+changed. The wrapper of `FUN_00193b00` notes each object's height at the
+start of its update: the update does not always end inside that call (the
+interpreter's instructions can continue from the EE scheduler, seen in a
+backtrace of the property read), so the note is kept per object and tick.
+A first try that lowered the stored ground height around the update call
+did nothing for that reason, and because the take-off and the check
+happen in the same update.
+
+Result on Linux (presses scheduled by VBlank at 5, 15, 25): Ben's double
+jump peaks at 4.85 (4.82 at 30 fps), the third press is ignored, no
+update without movement at the double jump, landing after 60 VBlanks
+(about 60 at 30). Four Arms' first update lifts it 0.47 (already above
+0.3 at 60): double jump peak 6.58 (6.63 at 30), third press ignored at
+both rates.
+
+## 15. Open
+
+- The triple jump and the stalled update at the first jump at 60 fps
+  (the maintainer, 2026-12-05): fixed on Linux (s.14), to be checked on
+  Windows. Tool: `BEN10_60FPS_SWITCH=<file>` keeps the level at the
+  game's own 30 fps settings while that file exists, to compare the same
+  scene at 30 and 60 in one run.
+- Other scripts may compare per-update distances or counts the same way;
+  the aliens' moves are not checked yet.
 - The left-movement report (s.8).
 - Whether movement, animations, the HUD's timers and cutscenes keep their
   speed at 60 fps.
