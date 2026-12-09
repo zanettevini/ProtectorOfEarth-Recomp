@@ -65,23 +65,27 @@ namespace ben10::frame_rate_60
     PS2Runtime::RecompiledFunction g_original = nullptr;
     uint32_t g_reported = 0;
 
-    // The port's own late-frame rule (findings/35 s.7). The game decides
-    // that frames are late from EE Timer 0 times that the port does not
-    // produce (they read 0), so it never falls back to 30 fps by itself.
+    // The port's own late-frame rule (findings/35 s.7, s.16). The game
+    // decides that frames are late from EE Timer 0 times that the port does
+    // not produce (they read 0), so it never falls back to 30 fps by itself.
     // When the port cannot keep up, its VBlanks come late instead (they
     // follow the EE's clock), and the game would run in slow motion. So
-    // the host time of every 20 VBlanks (a third of a second) is measured;
-    // when they came at fewer than kSlowRate a second, the on-time count
+    // the host time of every 30 VBlanks (half a second) is measured; a
+    // window under kSlowRate VBlanks a second is slow. When 3 of the last 4
+    // windows were slow (about 2 s of slow motion), the on-time count
     // (+0x14) is held at 0 for a while: the game's own rule then flips
     // every second VBlank with two 1/60 s ticks per frame (30 fps at full
     // speed). After the hold, 60 fps is tried again; each failure doubles
-    // the hold (2 s up to 30 s), 30 s at 60 fps resets it. The window was
-    // 60 VBlanks first: on Windows the game ran a few seconds in slight
-    // slow motion (52-58 VBlanks a second) before falling back
-    // (findings/35 s.8).
-    constexpr uint32_t kMeasureVBlanks = 20u;
-    constexpr double kSlowRate = 55.0;            // VBlanks per second below which 60 fps is given up
-    constexpr double kFirstHoldSeconds = 2.0;
+    // the hold (4 s up to 30 s), 30 s at 60 fps resets it. History: one
+    // window of 60 VBlanks ran a few seconds in slight slow motion before
+    // falling back (s.8); one window of 20 VBlanks fell back on every
+    // short hitch (a level loading, a busy frame), for 2, 4, 8, 16, 30 s,
+    // and most of a widescreen run went at 30 (s.16).
+    constexpr uint32_t kMeasureVBlanks = 30u;
+    constexpr double kSlowRate = 54.0;            // VBlanks per second below which a window is slow
+    constexpr uint32_t kSlowWindowsToFall = 3u;   // slow windows among the last kWindowsKept
+    constexpr uint32_t kWindowsKept = 4u;
+    constexpr double kFirstHoldSeconds = 4.0;
     constexpr double kLongestHoldSeconds = 30.0;
     constexpr double kGoodSecondsToReset = 30.0;
 
@@ -93,6 +97,7 @@ namespace ben10::frame_rate_60
     Clock::time_point g_goodSince{};
     double g_holdSeconds = kFirstHoldSeconds;
     uint32_t g_fallbacks = 0;
+    uint32_t g_recentWindows = 0;                 // one bit per window, 1 = slow (newest in bit 0)
     bool g_fallback = true;                       // BEN10_60FPS_FALLBACK=0 (tests): never fall back
 
     void watchPace(uint8_t *rdram)
@@ -116,9 +121,17 @@ namespace ben10::frame_rate_60
         g_measureStart = now;
         g_measureStartVBlank = vblank;
         if (holding)
-            return;
-        if (rate < kSlowRate)
         {
+            g_recentWindows = 0;
+            return;
+        }
+        g_recentWindows = ((g_recentWindows << 1) | (rate < kSlowRate ? 1u : 0u)) & ((1u << kWindowsKept) - 1u);
+        uint32_t slowWindows = 0;
+        for (uint32_t bits = g_recentWindows; bits != 0u; bits &= bits - 1u)
+            ++slowWindows;
+        if (slowWindows >= kSlowWindowsToFall)
+        {
+            g_recentWindows = 0;
             g_holdUntil = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(g_holdSeconds));
             FAST_WRITE32(kOnTimeFrames, 0u);
             if (g_fallbacks++ < 32u)
@@ -126,7 +139,7 @@ namespace ben10::frame_rate_60
             g_holdSeconds = std::min(g_holdSeconds * 2.0, kLongestHoldSeconds);
             g_goodSince = g_holdUntil;
         }
-        else if (std::chrono::duration<double>(now - g_goodSince).count() >= kGoodSecondsToReset)
+        else if (rate >= kSlowRate && std::chrono::duration<double>(now - g_goodSince).count() >= kGoodSecondsToReset)
         {
             g_holdSeconds = kFirstHoldSeconds;
         }

@@ -395,7 +395,29 @@ processing. Tested on Linux for correctness (the game to the first
 level, ctest); the time saved is not measured (the Linux test machine
 is not representative), to be seen in the next Windows profile.
 
-## 16. Open
+## 16. The fall-back to 30 fps on short hitches
+
+The maintainer's first widescreen run (2026-12-09,
+`run-widescreen-1080p-60fps.bat`: 60 fps, widescreen, 3x scale, 2x2
+anti-aliasing, the fall-back on) was felt as much slower than before:
+of about 90 seconds most went at 30 fps. The log shows the fall-back of
+s.7: windows of 20 VBlanks (a third of a second) at 48-52 VBlanks a
+second, each followed by a hold at 30 fps of 2, 4, 8, 16 and 30 s; the
+first came right after the level loaded. The earlier long run (s.13)
+had the fall-back off (`BEN10_60FPS_FALLBACK=0`), so short dips there
+stayed short. The game thread (about 400 ms a second) and the VIF1
+worker (about 350) were not saturated in those windows; where the time
+went (the GPU at 6x the PS2's pixels with the wider widescreen view is
+one candidate) is not measured.
+
+The rule now (`src/overrides/frame_rate_60.cpp`): windows of 30 VBlanks;
+a window under 54 VBlanks a second is slow; the fall-back comes when 3
+of the last 4 windows were slow (about 2 s of slow motion), with holds
+of 4 s doubling to 30 s. A hitch of one window (a level loading, a busy
+moment) no longer falls back. Tested on Linux only for the code path
+(the test machine is always slow: it falls back as before).
+
+## 17. Open
 
 - The triple jump and the stalled update at the first jump at 60 fps
   (the maintainer, 2026-12-05): fixed (s.14), confirmed on Windows by the
