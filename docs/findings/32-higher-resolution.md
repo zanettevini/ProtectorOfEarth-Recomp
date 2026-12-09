@@ -97,7 +97,8 @@ of the game (menus, movies, other levels) at the higher resolution.
 - Windows: speed with 8 and 16 samples on the AMD GPU; any part of the
   game that looks wrong at the higher resolution (half-pixel lines at
   the edge of copied buffers, blurred or shifted HUD).
-- The picture's aspect ratio: the runtime scales by the source's ratio
-  (10:7 for 640x448 and 1280x896); a TV showed it at 4:3. A 4:3 option
-  would make it 1440x1080 on a 1080p screen.
+- ~~The picture's aspect ratio: the runtime scaled by the source's ratio
+  (10:7 for 640x448 and 1280x896); a TV showed it at 4:3.~~ Now shown at
+  4:3 (1440x1080 on a 1080p screen), or 16:9 in the widescreen mode
+  (findings/36, patch 0102); `BEN10_ASPECT=source` keeps the 10:7.
 - More than twice the resolution is not in paraLLEl-GS.

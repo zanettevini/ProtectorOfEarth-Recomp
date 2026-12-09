@@ -109,6 +109,7 @@ fix and how it was found.
 | `0099-gif-fqc-clear-on-demand.patch` | `advanceEeTimers` looks GIF_STAT up to clear the FIFO count only after a GIF kick set it (the lookup ran every few dozen EE cycles) | findings/35 s.10 |
 | `0100-iop-batched-cycles.patch` | IOP: `runEeCycles` keeps EE cycles until 128 IOP cycles are due, then runs them at once (the scheduler pass ran every 4 IOP cycles) | findings/35 s.10 |
 | `0101-async-vif1-vblank-slack.patch` | Async VIF1, opt-in `setAsyncVif1VBlankSlack` (with decoupled completion): at a VBlank start the EE waits only for the kicks made before the previous VBlank start (one frame of slack for the worker); `markVif1VBlank` | findings/35 s.13 |
+| `0102-display-aspect.patch` | `PS2Runtime::setDisplayAspect`: the ratio of the picture in the window (4:3, 16:9; 0 keeps the pixels' ratio, the default) | findings/36 |
 
 Patches 0002-0010, 0012, 0015, 0017, 0054-0056, 0064, 0077-0081, 0083, 0084 fix PS2 behaviour (0011 is a keyboard-mapping fix of the runtime, 0013, 0014, 0016 and 0019-0022 and 0024-0031, 0033, 0035-0042, 0044, 0045, 0047, 0049, 0050, 0052, 0053, 0057-0062, 0065, 0067-0074 speed-ups, 0034 an optional speed-up that moves the end of VIF1 transfers later in EE time, 0023 and 0063 MSVC build fixes with the same results, 0018, 0032, 0046 and 0048 hooks for translated VU code, 0075 a hook for a port's own VU model, 0076, 0082 and 0085 hooks for native IOP import libraries and RPC servers, 0051 a hook for the port's banded GS renderer) and should also go to upstream
 PS2Recomp.

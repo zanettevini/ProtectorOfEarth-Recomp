@@ -233,6 +233,13 @@ game frames as VBlanks. With the native renderer, a frame's VU1/GS work may
 run into the next frame and the picture is shown one VBlank (16.7 ms) late
 (findings/35 s.13); `BEN10_VBLANK_SLACK=0` turns that off.
 
+`BEN10_WIDESCREEN=1` turns on the game's own 16:9 mode (findings/36): the
+3D shows more at the sides, the HUD, menus and text keep their shape, and
+the picture is shown at 16:9 (4:3 movies at 4:3). Without it the picture
+is shown at 4:3, as on a 4:3 TV; `BEN10_ASPECT=source` shows it with the
+ratio of its pixels instead (10:7 for 640x448). In a window that is not
+16:9 a 16:9 picture has black bars; fullscreen on a 16:9 monitor fills it.
+
 `BEN10_GS_GPU_READBACK=async` takes each picture one VBlank later without
 waiting for the GPU (findings/29). The CPU GS uses paraLLEl-GS's texture
 rules (mip levels, sixteenths of a texel) by default;

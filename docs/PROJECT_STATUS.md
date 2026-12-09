@@ -148,10 +148,18 @@ game) and the [README](../README.md#-going-native) board.
   logic step). The first Windows test stayed at 30 fps: each VIF1
   transfer ended only at a VBlank; patch 0097 and a delivery limit fix
   that, and the port falls back to 30 fps by itself when the PC cannot
-  keep up. On Windows: 60 fps in menus and quiet parts of the first
-  level, 30 in fights (the VU1 work limits it). Experimental: the game's
-  speed at 60 fps unchecked; a report of no movement to the left not
-  reproduced.
+  keep up. On Windows, after patches 0098-0101 (s.10-13): 60 fps
+  through about 21 minutes of the first level with fights, one 5 s dip
+  to 53-55, sound good. Script waits in seconds (s.12) and the jump's
+  ground check (s.14, confirmed on Windows). Not yet checked: the speed
+  of every other part of the game at 60; a report of no movement to the
+  left not reproduced.
+- Widescreen option (findings/36): `BEN10_WIDESCREEN=1` turns on the
+  game's own complete 16:9 mode (a settings flag no code sets, and the
+  console's TV type) and shows the picture at 16:9, 4:3 movies at 4:3;
+  nothing stretched in the menus, the first level, the HUD and the
+  movies seen on Linux. Without it the picture is now shown at 4:3
+  (patch 0102). Windows untested.
 - A native renderer (decision D19, findings/33-34): the game's
   primitives drawn as Vulkan triangles through Granite at any scale of
   the PS2's resolution (`BEN10_GS_GPU=native`, `BEN10_NATIVE_SCALE`). On

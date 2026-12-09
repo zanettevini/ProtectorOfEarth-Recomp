@@ -386,8 +386,8 @@ both rates.
 ## 15. Open
 
 - The triple jump and the stalled update at the first jump at 60 fps
-  (the maintainer, 2026-12-05): fixed on Linux (s.14), to be checked on
-  Windows. Tool: `BEN10_60FPS_SWITCH=<file>` keeps the level at the
+  (the maintainer, 2026-12-05): fixed (s.14), confirmed on Windows by the
+  maintainer (2026-12-09). Tool: `BEN10_60FPS_SWITCH=<file>` keeps the level at the
   game's own 30 fps settings while that file exists, to compare the same
   scene at 30 and 60 in one run.
 - Other scripts may compare per-update distances or counts the same way;

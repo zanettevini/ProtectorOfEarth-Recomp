@@ -1,0 +1,53 @@
+PS2Recomp patch 0102: the shown picture's aspect ratio
+
+What it is for: Protector of Earth Recomp's display shape and widescreen
+(findings/36). The host window drew the PS2's picture with the ratio of
+its pixels (10:7 for 640x448), while a TV showed it at 4:3, or at 16:9
+when the console's TV type was 16:9 and the game drew for a TV that
+stretches it (the game's own widescreen mode).
+
+The change: PS2Runtime::setDisplayAspect(width / height) sets the ratio
+of the picture in the window (letterboxed or pillarboxed in it);
+0, the default, keeps the pixels' ratio as before.
+
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -333,6 +333,11 @@
+     // Bilinear (true) or nearest-pixel (false, the default) scaling of the
+     // picture to the window.
+     void setPresentationFilter(bool linear) { m_presentLinear.store(linear, std::memory_order_relaxed); }
++    // Width / height of the picture in the window: 4/3 for a 4:3 TV, 16/9
++    // for a game in its widescreen mode; 0 (the default) keeps the ratio
++    // of the source's pixels (10:7 for 640x448).
++    void setDisplayAspect(float aspect) { m_displayAspect.store(aspect > 0.0f ? aspect : 0.0f, std::memory_order_relaxed); }
++    [[nodiscard]] float displayAspect() const { return m_displayAspect.load(std::memory_order_relaxed); }
+     // Resizes the window (client area, in screen pixels); ignored while
+     // the window is borderless fullscreen.
+     void setHostWindowSize(int width, int height)
+@@ -580,6 +585,7 @@
+     // Window requests (setPresentationFilter, setHostWindowSize,
+     // setHostFullscreen): 0 / -1 mean "none pending".
+     std::atomic<bool> m_presentLinear{false};
++    std::atomic<float> m_displayAspect{0.0f};
+     std::atomic<uint64_t> m_requestedWindowSize{0};
+     std::atomic<int> m_requestedFullscreen{-1};
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2574,9 +2574,11 @@
+         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
+         const float screenWidth = static_cast<float>(GetScreenWidth());
+         const float screenHeight = static_cast<float>(GetScreenHeight());
+-        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
+-        const float dstWidth = srcWidth * scale;
+-        const float dstHeight = srcHeight * scale;
++        // The shown picture's ratio: setDisplayAspect, else the pixels'.
++        const float requestedAspect = m_displayAspect.load(std::memory_order_relaxed);
++        const float shownAspect = requestedAspect > 0.0f ? requestedAspect : srcWidth / srcHeight;
++        const float dstHeight = std::min(screenHeight, screenWidth / shownAspect);
++        const float dstWidth = dstHeight * shownAspect;
+         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
+         const Rectangle dstRect{
+             (screenWidth - dstWidth) * 0.5f,
