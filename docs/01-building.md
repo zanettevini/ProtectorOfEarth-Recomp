@@ -183,7 +183,7 @@ one per line, `name = value`, `#` for comments: short names for the
 common ones (`widescreen`, `fps60`, `fps60_fallback`, `renderer`,
 `scale`, `antialiasing`, `mip_bias`, `no_flicker_blur`, `full_colour`,
 `fullscreen`, `window`, `present_filter`, `aspect`, `save_folder`,
-`fps_log`) and the variable's own name for any other. The file is looked
+`fps_log`, `player2`) and the variable's own name for any other. The file is looked
 for in this order: the path in `BEN10_SETTINGS`, `ben10_poe.ini` in the
 current folder, `ben10_poe.ini` next to the executable. When there is
 none, a commented one (every option off) is written next to the
@@ -254,6 +254,11 @@ the picture is shown at 16:9 (4:3 movies at 4:3). Without it the picture
 is shown at 4:3, as on a 4:3 TV; `BEN10_ASPECT=source` shows it with the
 ratio of its pixels instead (10:7 for 640x448). In a window that is not
 16:9 a 16:9 picture has black bars; fullscreen on a 16:9 monitor fills it.
+
+`BEN10_PLAYER2=1` makes a second gamepad the controller of player 2 (the
+game's co-op) while it is connected; the keyboard and the first gamepad
+stay with player 1. Off by default: a device the system wrongly reports
+as a gamepad would otherwise join as player 2.
 
 `BEN10_GS_GPU_READBACK=async` takes each picture one VBlank later without
 waiting for the GPU (findings/29). The CPU GS uses paraLLEl-GS's texture

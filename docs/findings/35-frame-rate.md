@@ -383,7 +383,19 @@ update without movement at the double jump, landing after 60 VBlanks
 0.3 at 60): double jump peak 6.58 (6.63 at 30), third press ignored at
 both rates.
 
-## 15. Open
+## 15. Recycled chain buffers
+
+In the dip windows of s.13 the game thread spent about a tenth of its
+time in `startVif1Job` and the DMA chain walk allocating and growing
+vectors (one insert per chain tag into a new vector, and a new vector
+for each normal transfer of a kick). Patch 0103 keeps a pool of cleared
+buffers (capacity kept, at most 64, none above 4 MiB): the chain walk
+and `startVif1Job` take one, the VIF1 worker gives them back after
+processing. Tested on Linux for correctness (the game to the first
+level, ctest); the time saved is not measured (the Linux test machine
+is not representative), to be seen in the next Windows profile.
+
+## 16. Open
 
 - The triple jump and the stalled update at the first jump at 60 fps
   (the maintainer, 2026-12-05): fixed (s.14), confirmed on Windows by the

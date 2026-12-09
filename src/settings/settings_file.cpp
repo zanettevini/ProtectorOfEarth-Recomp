@@ -74,6 +74,7 @@ namespace ben10::settings
         {"present_filter", "BEN10_PRESENT_FILTER"},         // findings/32: nearest or bilinear
         {"save_folder", "BEN10_SAVE_DIR"},                  // src/saves/save_location.cpp
         {"fps_log", "BEN10_FPS_LOG"},                       // findings/35
+        {"player2", "BEN10_PLAYER2"},                       // src/overrides/second_player.cpp
     };
 
     const char *kDefaultFile =
@@ -109,6 +110,9 @@ namespace ben10::settings
         "# Borderless fullscreen (F11 switches), or the window's size.\n"
         "# fullscreen = 1\n"
         "# window = 1920x1080\n"
+        "\n"
+        "# A second gamepad as player 2's controller (co-op).\n"
+        "# player2 = 1\n"
         "\n"
         "# Where the memory cards are kept (default: saves/ in the game's folder).\n"
         "# save_folder = C:\\Games\\ben10_saves\n";

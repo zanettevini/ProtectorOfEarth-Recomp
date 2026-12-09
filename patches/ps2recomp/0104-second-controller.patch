@@ -1,0 +1,116 @@
+PS2Recomp patch 0104: an optional second controller in port 1
+
+What it is for: Protector of Earth Recomp's local co-op (AGENTS.md s.6,
+two players). Patch 0015 gave port 0 the keyboard and the first host
+gamepad and reported no controller anywhere else (every port used to
+read player 1's input).
+
+The change: PSPadBackend::setSecondController(true) makes port 1, slot 0
+a controller while host gamepad 1 is connected; PSPadBackend::readState
+reads that gamepad for port 1 and leaves the keyboard to port 0.
+hasHostController (Kernel/Stubs/Pad.cpp) asks PSPadBackend::hasController.
+Off by default, so nothing changes unless a game turns it on (the port
+does with BEN10_PLAYER2=1).
+
+diff --git a/ps2xRuntime/include/runtime/ps2_pad.h b/ps2xRuntime/include/runtime/ps2_pad.h
+--- a/ps2xRuntime/include/runtime/ps2_pad.h
++++ b/ps2xRuntime/include/runtime/ps2_pad.h
+@@ -11,6 +11,15 @@
+     ~PSPadBackend() = default;
+ 
+     bool readState(int port, int slot, uint8_t *data, size_t size);
++
++    // A second player: with this on, a second host gamepad (gamepad 1) is
++    // the controller in port 1 (the keyboard stays with port 0). Off by
++    // default: a device the system wrongly reports as a gamepad would
++    // otherwise appear as player 2.
++    static void setSecondController(bool enabled);
++    // Port 0 always has a controller (the keyboard and gamepad 0); port 1
++    // only with setSecondController(true) and gamepad 1 connected.
++    static bool hasController(int port, int slot);
+ };
+ 
+ #endif
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -27,10 +27,31 @@
+     constexpr uint16_t PAD_L2 = 0x0100u;
+ }
+ 
+-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
++namespace
++{
++    std::atomic<bool> g_secondController{false};
++}
++
++void PSPadBackend::setSecondController(bool enabled)
++{
++    g_secondController.store(enabled, std::memory_order_relaxed);
++}
++
++bool PSPadBackend::hasController(int port, int slot)
++{
++    if (slot != 0)
++        return false;
++    if (port == 0)
++        return true;
++    return port == 1 && g_secondController.load(std::memory_order_relaxed) && IsGamepadAvailable(1);
++}
++
++bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
+ {
+     if (!data || size < 32)
+         return false;
++    // Port 1 (a second player, setSecondController): gamepad 1 only.
++    const bool firstPort = port == 0;
+ 
+     std::memset(data, 0, 32);
+     data[0] = 0x01;
+@@ -40,7 +61,7 @@
+     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
+ 
+     uint16_t btns = 0xFFFFu;
+-    constexpr int kGamepad = 0;
++    const int kGamepad = firstPort ? 0 : 1;
+     const bool useGamepad = IsGamepadAvailable(kGamepad);
+     auto clearBit = [&btns](uint16_t mask)
+     { btns &= ~mask; };
+@@ -48,7 +69,13 @@
+     // Say once which host gamepad, if any, drives the pad (keyboard input
+     // works either way, see below).
+     static std::atomic<bool> s_reported{false};
+-    if (!s_reported.exchange(true))
++    static std::atomic<bool> s_reportedSecond{false};
++    if (!firstPort && !s_reportedSecond.exchange(true))
++    {
++        const char *name = useGamepad ? GetGamepadName(kGamepad) : nullptr;
++        std::fprintf(stderr, "[pad] port 1 (player 2): gamepad 1: %s\n", useGamepad ? (name ? name : "(no name)") : "not connected");
++    }
++    if (firstPort && !s_reported.exchange(true))
+     {
+         if (useGamepad)
+         {
+@@ -108,6 +135,8 @@
+     // gamepad (or a device the system reports as one) used to switch the
+     // keyboard off completely. A key and a gamepad button for the same PS2
+     // button both press it; a WASD key overrides the gamepad's left stick axis.
++    // The keyboard is player 1's only (port 0).
++    if (firstPort)
+     {
+         // Arrows: the D-pad. WASD: the left analog stick (full tilt), as the keyboard map in
+         // Kernel/Stubs/Pad.cpp documents. This backend always reports analog (DualShock) mode,
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -274,7 +274,9 @@
+         // face button in the first level).
+         bool hasHostController(int port, int slot)
+         {
+-            return port == 0 && slot == 0;
++            // Port 1: a second host gamepad, only when enabled
++            // (PSPadBackend::setSecondController).
++            return PSPadBackend::hasController(port, slot);
+         }
+ 
+         bool readPadPortData(int port, int slot, PS2Runtime *runtime, uint8_t *outData, uint32_t dataAddr)

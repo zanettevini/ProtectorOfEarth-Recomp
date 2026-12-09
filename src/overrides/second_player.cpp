@@ -1,0 +1,37 @@
+// second_player.cpp: a second host gamepad as player 2's controller, on request (BEN10_PLAYER2).
+//
+// WHAT IT IS FOR
+//   The game has local co-op for two players (findings/20 s.9: its co-op
+//   pause menu, "Drop Player One"). The runtime gives port 0 the keyboard
+//   and the first host gamepad and, since patch 0015, reports no
+//   controller in port 1: before, every port read player 1's input and
+//   the game saw a second player pressing the same buttons.
+//
+// WHAT IT DOES
+//   With BEN10_PLAYER2=1 (settings file: player2 = 1), port 1 has a
+//   controller while a second host gamepad (gamepad 1) is connected, read
+//   from that gamepad only (patch 0104, PSPadBackend::setSecondController).
+//   Off by default: a device that the system wrongly reports as a gamepad
+//   would otherwise appear as player 2.
+
+#include "ps2_runtime.h"
+#include "game_overrides.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace ben10::second_player
+{
+    void apply(PS2Runtime &runtime)
+    {
+        (void)runtime;
+        const char *value = std::getenv("BEN10_PLAYER2");
+        if (!value || !*value || std::strcmp(value, "0") == 0)
+            return;
+        PSPadBackend::setSecondController(true);
+        std::fprintf(stderr, "[pad] player 2: a second gamepad, when connected, is the controller in port 1 (BEN10_PLAYER2)\n");
+    }
+}
+
+PS2_REGISTER_GAME_OVERRIDE("Second player's gamepad", "SLUS_216.61", 0x00100008u, 0u, &ben10::second_player::apply);

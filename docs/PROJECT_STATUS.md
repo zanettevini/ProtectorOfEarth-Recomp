@@ -163,6 +163,9 @@ game) and the [README](../README.md#-going-native) board.
 - Settings file: `ben10_poe.ini` (current folder or next to the
   executable) sets the options without a .bat file; the environment
   wins (docs/01-building.md s.6).
+- Player 2: `BEN10_PLAYER2=1` makes a second host gamepad the controller
+  in port 1 (patch 0104); off by default. Untested with real gamepads
+  (the Linux test machine has none).
 - A native renderer (decision D19, findings/33-34): the game's
   primitives drawn as Vulkan triangles through Granite at any scale of
   the PS2's resolution (`BEN10_GS_GPU=native`, `BEN10_NATIVE_SCALE`). On

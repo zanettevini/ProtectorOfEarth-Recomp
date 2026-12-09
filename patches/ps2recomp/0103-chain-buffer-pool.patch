@@ -1,0 +1,89 @@
+PS2Recomp patch 0103: recycled DMA chain buffers
+
+What it is for: Protector of Earth Recomp's 60 fps (findings/35 s.13).
+In the busy stretches of the maintainer's profile about a tenth of the
+game thread was allocation and vector growth: each DMA chain was copied
+into a new vector (one insert per tag), and each async VIF1 kick copied
+its normal transfers into new vectors too.
+
+The change: the chain walk and startVif1Job take their buffer from a
+small pool (cleared, capacity kept); the VIF1 worker gives its buffers
+back after processing them (at most 64 kept, none above 4 MiB). Buffers
+of other channels are freed as before.
+
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -548,6 +548,14 @@
+     Vu1StopSink m_vu1StopSink;
+     void startVif1Job();
+     void vif1WorkerLoop();
++    // Recycled DMA chain buffers: a kick's copy of its chain reuses the
++    // memory of an earlier kick's instead of growing a new vector (the
++    // allocation and growth took about a tenth of the EE thread in busy
++    // frames). The VIF1 worker gives its buffers back.
++    std::mutex m_chainBufferMutex;
++    std::vector<std::vector<uint8_t>> m_chainBuffers;
++    std::vector<uint8_t> takeChainBuffer();
++    void giveBackChainBuffer(std::vector<uint8_t> &&buffer);
+     void completeDmaChannel(uint32_t channelBit, uint32_t channelBase);
+     void syncVif1ForIoRegister(uint32_t address, bool write);
+     void syncVif1ForAccess(uint32_t address)
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1369,7 +1369,7 @@
+                     uint32_t asp = (chcr >> 4) & 0x3u;
+                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
+                     const int kMaxChainTags = 4096;
+-                    std::vector<uint8_t> chainBuf;
++                    std::vector<uint8_t> chainBuf = takeChainBuffer();
+ 
+                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+                     {
+@@ -1981,6 +1981,28 @@
+ // Hands m_pendingVif1Transfers to the worker. Transfers that read RAM or
+ // the scratchpad directly (not a chain, which was copied at kick time) are
+ // copied here, so that later EE writes cannot change what VIF1 reads.
++std::vector<uint8_t> PS2Memory::takeChainBuffer()
++{
++    std::lock_guard<std::mutex> lock(m_chainBufferMutex);
++    if (m_chainBuffers.empty())
++        return {};
++    std::vector<uint8_t> buffer = std::move(m_chainBuffers.back());
++    m_chainBuffers.pop_back();
++    buffer.clear(); // keeps its capacity
++    return buffer;
++}
++
++void PS2Memory::giveBackChainBuffer(std::vector<uint8_t> &&buffer)
++{
++    constexpr size_t kMaxKept = 64;              // a few frames of kicks
++    constexpr size_t kMaxBytes = 4u * 1024u * 1024u; // larger ones are freed
++    if (buffer.capacity() == 0 || buffer.capacity() > kMaxBytes)
++        return;
++    std::lock_guard<std::mutex> lock(m_chainBufferMutex);
++    if (m_chainBuffers.size() < kMaxKept)
++        m_chainBuffers.push_back(std::move(buffer));
++}
++
+ void PS2Memory::startVif1Job()
+ {
+     // A transfer still in flight ends first: decoupled, only for the EE
+@@ -2006,6 +2028,7 @@
+             const uint32_t limit = p.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+             const uint8_t *base = p.fromScratchpad ? m_scratchpad : m_rdram;
+             PendingTransfer copy;
++            copy.chainData = takeChainBuffer();
+             while (bytesLeft > 0)
+             {
+                 if (srcPhys >= limit)
+@@ -2083,6 +2106,8 @@
+         {
+             std::fprintf(stderr, "[vif1-async] VIF1 worker: %s\n", e.what());
+         }
++        for (auto &p : job.transfers)
++            giveBackChainBuffer(std::move(p.chainData));
+         {
+             std::lock_guard<std::mutex> lock(m_vif1Mutex);
+             m_vif1DoneSerial = job.serial;

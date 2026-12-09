@@ -24,7 +24,14 @@ Widescreen (findings/36): the game's own 16:9 mode turned on with
 `run-widescreen-1080p-60fps.bat` (menus, the level, the movies, the
 HUD); then the rest of the road to a first release: the whole game from
 start to end (B18 at the third level), saves as files, controller
-options, packaging. Done on Linux: the settings file `ben10_poe.ini`.
+options, packaging. Done on Linux: the settings file `ben10_poe.ini`;
+an optional second gamepad for player 2 (`BEN10_PLAYER2`, patch 0104);
+recycled DMA chain buffers for the 60 fps dips (patch 0103). Open for the
+controllers: vibration (raylib's desktop backend has none: SDL3 or
+XInput needed), button remapping. Packaging needs a decision first: the
+build needs Ghidra's function list of the game (`functions.csv`), which
+is not in the repository (AGENTS.md s.2); every player would have to run
+Ghidra, or the list would have to be published.
 
 **Current work: the native renderer (decision D19).** The game's
 primitives drawn as Vulkan triangles (through Granite) at any resolution, as a
