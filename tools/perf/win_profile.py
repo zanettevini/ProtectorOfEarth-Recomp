@@ -5,7 +5,7 @@ linker map of the same build (ben10_poe.map, written next to ben10_poe.exe),
 and prints where the sampled thread spent its time.
 
 Usage:
-  python3 tools/perf/win_profile.py profile.txt ben10_poe.map [--windows A-B] [--top N]
+  python3 tools/perf/win_profile.py profile.txt ben10_poe.map [--windows A-B] [--top N] [--waits]
 
   --windows A-B  only the 10-second windows A to B (the list of windows with
                  their sample counts and top function is printed first, to
@@ -124,6 +124,8 @@ def main():
     ap.add_argument("mapfile")
     ap.add_argument("--windows", default=None)
     ap.add_argument("--top", type=int, default=40)
+    ap.add_argument("--waits", action="store_true",
+                    help="also list, for samples inside system DLLs (waits, locks), the port's function that called them")
     args = ap.parse_args()
 
     rvas, raw_names = parse_map(args.mapfile)
@@ -182,6 +184,7 @@ def main():
         chosen = [w for w in windows if lo <= w[0] <= hi]
     self_t = collections.Counter()
     incl_t = collections.Counter()
+    waits = collections.Counter()
     groups = collections.Counter()
     total = 0
     for _, _, _, stacks in chosen:
@@ -192,6 +195,10 @@ def main():
             groups[group_of(leaf)] += c
             for n in set(name_of(fr) for fr in frames):
                 incl_t[n] += c
+            if leaf.startswith("["):
+                # The first two frames of our own code above the DLL frames.
+                ours = [name_of(fr) for fr in frames if not name_of(fr).startswith("[")][:2]
+                waits[" <- ".join(ours) if ours else "(no frame of ours)"] += c
     if total == 0:
         print("no samples in the chosen windows")
         return
@@ -205,6 +212,11 @@ def main():
     print(f"\ninclusive time, top {args.top}:")
     for n, c in incl_t.most_common(args.top):
         print(f"  {100 * c / total:5.1f}%  {n[:150]}")
+    if args.waits:
+        inside = sum(waits.values())
+        print(f"\ninside system DLLs ({100.0 * inside / total:.1f}%), by the port's caller, top {args.top}:")
+        for n, c in waits.most_common(args.top):
+            print(f"  {100.0 * c / total:6.1f}%  {n[:150]}")
 
 
 if __name__ == "__main__":

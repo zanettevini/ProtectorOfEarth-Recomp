@@ -417,6 +417,20 @@ of 4 s doubling to 30 s. A hitch of one window (a level loading, a busy
 moment) no longer falls back. Tested on Linux only for the code path
 (the test machine is always slow: it falls back as before).
 
+The next run (`run-profile-widescreen-60fps.bat`, fall-back off,
+widescreen, 3x scale, 2x2 anti-aliasing; GPU use about 70% by the
+maintainer's reading): 45-60 VBlanks a second in the level. The game
+thread's profile (`win_profile.py --waits`, which names the port's
+function above the system calls): 31% of its time inside the native
+renderer's VBlank hook (`native_install.cpp`, `onVBlank`), waiting for
+room in the renderer's queue (3 VBlanks); the renderer's log: "game
+waited" on about 60% of the VBlanks, 8,000 draws and up to 60 render
+passes a VBlank. The renderer is the limit: each presented picture is
+drawn, then copied back from the GPU while the renderer thread waits for
+it (10 MB at 1920x1344), so the GPU and the CPU take turns. The wider
+widescreen view draws more. Next measure: `BEN10_NATIVE_READBACK=async`
+(the copy of the previous picture is read while the next one is drawn).
+
 ## 17. Open
 
 - The triple jump and the stalled update at the first jump at 60 fps
