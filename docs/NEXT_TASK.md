@@ -20,7 +20,13 @@ The maintainer's run after that: 60 everywhere except one 5 s stretch at
 ground-distance check in the player's script (s.14), fixed on Linux.
 The jump at 60 fps confirmed on Windows (the maintainer, 2026-12-09).
 Widescreen (findings/36): the game's own 16:9 mode turned on with
-`BEN10_WIDESCREEN=1`; works on Linux. **Now (Windows):**
+`BEN10_WIDESCREEN=1`; works on Linux. The maintainer's widescreen run at
+3x scale with 2x2 anti-aliasing dipped to 45-60: the renderer's copy back
+of every picture was the limit (findings/35 s.16). The picture is now
+shown straight from the GPU (findings/37, patch 0105) when the window's
+OpenGL can import Vulkan images. **Now (Windows):** a full rebuild, then
+`run-profile-widescreen-60fps.bat`: the log line `[gs-native]
+presentation: ...` (which path), the VBlank rate and GPU use; then
 `run-widescreen-1080p-60fps.bat` (menus, the level, the movies, the
 HUD); then the rest of the road to a first release: the whole game from
 start to end (B18 at the third level), saves as files, controller
@@ -45,9 +51,10 @@ mipmaps; at 1x within 0.08% of the CPU GS's pixels (more than 8 off) in
 the first level. On Windows (AMD) 30 fps at scale 1, 3 and 4 with
 `BEN10_NATIVE_SSAA=2`, the game never waiting (findings/34 s.5). Above 1x
 tiled render targets were clamped (Heatblast's black hands, s.6): fixed.
-**Now (Windows):** the picture after that fix, other black patches. **Next:** a
-shared image instead of the copy back, widescreen (needs the game's
-projection, not the renderer), then the default. paraLLEl-GS's higher resolution (findings/32) stays
+**Now (Windows):** the picture after that fix, other black patches.
+Done: widescreen through the game's own mode (findings/36); the picture
+shown from a shared image instead of the copy back (findings/37,
+Windows untested). **Next:** the default. paraLLEl-GS's higher resolution (findings/32) stays
 available meanwhile.
 
 0. **Now: native audio (decisions D18, D12; KNOWN_ISSUES B17).**

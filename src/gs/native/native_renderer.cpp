@@ -431,7 +431,10 @@ namespace ben10::native
                 return true;
             }
 
-            bool present(const uint64_t (&regs)[15], Picture &out) override
+            // Records the CRT output for `regs` into m_output (left in
+            // TRANSFER_SRC_OPTIMAL, m_cmd still open). False when nothing
+            // is displayed (no command buffer then).
+            bool drawOutput(const uint64_t (&regs)[15], uint32_t &outWidthResult, uint32_t &outHeightResult)
             {
                 const uint64_t pmode = regs[0];
                 struct Circuit
@@ -553,6 +556,17 @@ namespace ben10::native
                                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
                                      VK_ACCESS_2_TRANSFER_READ_BIT);
+                outWidthResult = outWidth;
+                outHeightResult = outHeight;
+                return true;
+            }
+
+            bool present(const uint64_t (&regs)[15], Picture &out) override
+            {
+                uint32_t outWidth = 0;
+                uint32_t outHeight = 0;
+                if (!drawOutput(regs, outWidth, outHeight))
+                    return false;
                 // Two copies in flight at most: the one recorded now and, with
                 // asyncReadback, the previous one, read now.
                 Readback &slot = m_readbacks[m_readbackIndex];
@@ -593,6 +607,128 @@ namespace ben10::native
                 uint32_t height = 0;
                 bool pending = false;
             };
+
+            SharedDevice sharedDevice() const override
+            {
+                SharedDevice d;
+                const auto &features = m_device->get_device_features();
+                d.available = features.supports_external;
+                std::memcpy(d.uuid, features.vk11_props.deviceUUID, sizeof(d.uuid));
+                std::memcpy(d.luid, features.vk11_props.deviceLUID, sizeof(d.luid));
+                d.luidValid = features.vk11_props.deviceLUIDValid == VK_TRUE;
+                return d;
+            }
+
+            static intptr_t handleValue(const Vulkan::ExternalHandle &h)
+            {
+#ifdef _WIN32
+                return reinterpret_cast<intptr_t>(h.handle);
+#else
+                return intptr_t(h.handle);
+#endif
+            }
+
+            static bool handleValid(const Vulkan::ExternalHandle &h)
+            {
+#ifdef _WIN32
+                return h.handle != nullptr;
+#else
+                return h.handle >= 0;
+#endif
+            }
+
+            bool presentShared(const uint64_t (&regs)[15], uint32_t slotIndex, bool windowReleased,
+                               SharedPicture &out, bool &failed) override
+            {
+                failed = false;
+                out = SharedPicture{};
+                if (slotIndex >= kSharedSlots)
+                {
+                    failed = true;
+                    return false;
+                }
+                uint32_t outWidth = 0;
+                uint32_t outHeight = 0;
+                if (!drawOutput(regs, outWidth, outHeight))
+                    return false;
+                SharedSlot &slot = m_shared[slotIndex];
+                if (!slot.image || slot.image->get_width() != outWidth || slot.image->get_height() != outHeight)
+                {
+                    auto info = Vulkan::ImageCreateInfo::render_target(outWidth, outHeight, VK_FORMAT_R8G8B8A8_UNORM);
+                    info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                    info.misc = Vulkan::IMAGE_MISC_EXTERNAL_MEMORY_BIT;
+                    slot.image = m_device->create_image(info);
+                    slot.done.reset(); // a new image: nothing of the window's to wait for
+                    windowReleased = false;
+                    if (!slot.image)
+                    {
+                        m_device->submit_discard(m_cmd);
+                        failed = true;
+                        return false;
+                    }
+                    const Vulkan::ExternalHandle memory = slot.image->export_handle();
+                    if (!handleValid(memory))
+                    {
+                        slot.image.reset();
+                        m_device->submit_discard(m_cmd);
+                        failed = true;
+                        return false;
+                    }
+                    out.newImage = true;
+                    out.memoryHandle = handleValue(memory);
+                    out.memorySize = slot.image->get_allocation().get_size();
+                }
+                // The window's last sampling of this image comes first.
+                if (windowReleased && slot.done)
+                    m_device->add_wait_semaphore(Vulkan::CommandBuffer::Type::Generic, std::move(slot.done),
+                                                 VK_PIPELINE_STAGE_2_COPY_BIT, true);
+                slot.done.reset();
+                m_cmd->image_barrier(*slot.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                m_cmd->copy_image(*slot.image, *m_output);
+                // To the window's OpenGL (the external queue family), in the
+                // layout it is told when it waits (GL_LAYOUT_SHADER_READ_ONLY_EXT).
+                m_cmd->release_image_barrier(*slot.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                             VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                m_device->submit(m_cmd);
+                m_cmd.reset();
+
+                // Ready: signalled after the copy (submitted after it on the same queue).
+                slot.ready = m_device->request_semaphore_external(VK_SEMAPHORE_TYPE_BINARY,
+                                                                  Vulkan::ExternalHandle::get_opaque_semaphore_handle_type());
+                if (!slot.ready)
+                {
+                    failed = true;
+                    return false;
+                }
+                m_device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr, slot.ready.get());
+                const Vulkan::ExternalHandle ready = slot.ready->export_to_handle();
+                // Done: the window signals it; the next copy into this image waits for it.
+                slot.done = m_device->request_semaphore_external(VK_SEMAPHORE_TYPE_BINARY,
+                                                                 Vulkan::ExternalHandle::get_opaque_semaphore_handle_type());
+                if (!slot.done || !handleValid(ready))
+                {
+                    failed = true;
+                    return false;
+                }
+                slot.done->signal_external();
+                const Vulkan::ExternalHandle done = slot.done->export_to_handle();
+                if (!handleValid(done))
+                {
+                    failed = true;
+                    return false;
+                }
+                out.width = outWidth;
+                out.height = outHeight;
+                out.readyHandle = handleValue(ready);
+                out.doneHandle = handleValue(done);
+                ++m_stats.presented;
+                return true;
+            }
 
             bool takePending(Picture &out) override
             {
@@ -1709,6 +1845,13 @@ namespace ben10::native
 
             Vulkan::ImageHandle m_output;
             Readback m_readbacks[2];
+            struct SharedSlot
+            {
+                Vulkan::ImageHandle image;
+                Vulkan::Semaphore ready; // kept until the slot is drawn again
+                Vulkan::Semaphore done;
+            };
+            SharedSlot m_shared[kSharedSlots];
             uint32_t m_readbackIndex = 0;
             Vulkan::BufferHandle m_snapshotBuffer;
             Vulkan::Fence m_snapshotFence;

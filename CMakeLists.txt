@@ -452,9 +452,15 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         endforeach()
         add_custom_target(ben10_native_shaders DEPENDS ${BEN10_NATIVE_SHADER_HEADERS})
         add_library(ben10_native STATIC
+            "${CMAKE_SOURCE_DIR}/src/gs/native/gl_present.cpp"
             "${CMAKE_SOURCE_DIR}/src/gs/native/native_install.cpp"
             "${CMAKE_SOURCE_DIR}/src/gs/native/native_recorder.cpp"
             "${CMAKE_SOURCE_DIR}/src/gs/native/native_renderer.cpp")
+        # gl_present.cpp declares Windows' CloseHandle itself and loads
+        # OpenGL through GLFW (findings/37): kept out of unity batches.
+        set_source_files_properties("${CMAKE_SOURCE_DIR}/src/gs/native/gl_present.cpp" PROPERTIES
+            SKIP_UNITY_BUILD_INCLUSION ON
+            SKIP_PRECOMPILE_HEADERS ON)
         add_dependencies(ben10_native ben10_native_shaders)
         target_include_directories(ben10_native PRIVATE "${CMAKE_SOURCE_DIR}/src" "${BEN10_NATIVE_SHADER_OUT}")
         target_link_libraries(ben10_native PRIVATE granite-vulkan ps2_runtime)

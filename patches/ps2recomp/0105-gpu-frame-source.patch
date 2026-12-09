@@ -1,0 +1,118 @@
+PS2Recomp patch 0105: a GPU picture source for the window
+
+What it is for: Protector of Earth Recomp's native renderer shows its
+picture without copying it back to the CPU (findings/37). The window
+took a picture only as pixels (setHostFrameSource), so every frame of
+a GPU renderer was drawn, waited for, copied back (10 MB at 1920x1344)
+and uploaded again: in the maintainer's profile the game thread then
+spent 31% of its time waiting for the renderer.
+
+The change: PS2Runtime::setHostGpuFrameSource. Before each draw the
+window thread asks it for an OpenGL texture of its own context (the
+renderer's image, imported); with one, that texture is drawn instead of
+the uploaded pixels (same placement, filter and aspect). Without a
+source, or when it has nothing, the pixel path runs as before.
+
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -327,6 +327,13 @@
+     void setHostFrameSource(HostFrameSource source, void *userData);
+     [[nodiscard]] HostFrameSource hostFrameSource() const { return m_hostFrameSource; }
+     [[nodiscard]] void *hostFrameSourceUserData() const { return m_hostFrameSourceUserData; }
++    // A picture the port keeps in an OpenGL texture of the window's own
++    // context (a GPU renderer that shares its image with OpenGL instead of
++    // copying it back). Called on the window thread, with the context
++    // current, before each draw: true and the texture's name and size to
++    // draw it; false to use the pixel source (setHostFrameSource) instead.
++    using HostGpuFrameSource = bool (*)(unsigned int &glTexture, uint32_t &width, uint32_t &height, void *userData);
++    void setHostGpuFrameSource(HostGpuFrameSource source, void *userData);
+ 
+     // Host window presentation. Any thread may call these; the window
+     // thread applies them at its next frame.
+@@ -582,6 +589,8 @@
+     // Set before run() starts; read only by the window thread.
+     HostFrameSource m_hostFrameSource = nullptr;
+     void *m_hostFrameSourceUserData = nullptr;
++    HostGpuFrameSource m_hostGpuFrameSource = nullptr;
++    void *m_hostGpuFrameSourceUserData = nullptr;
+     // Window requests (setPresentationFilter, setHostWindowSize,
+     // setHostFullscreen): 0 / -1 mean "none pending".
+     std::atomic<bool> m_presentLinear{false};
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -556,6 +556,13 @@
+     m_hostFrameSourceUserData = userData;
+ }
+ 
++void PS2Runtime::setHostGpuFrameSource(HostGpuFrameSource source, void *userData)
++{
++    // Meant to be set before run(); the window thread reads it each frame.
++    m_hostGpuFrameSource = source;
++    m_hostGpuFrameSourceUserData = userData;
++}
++
+ void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
+                                      DebugUiCallback drawCallback,
+                                      DebugUiCallback shutdownCallback,
+@@ -2496,6 +2503,7 @@
+ 
+     uint64_t tick = 0;
+     int appliedFilter = 0; // TEXTURE_FILTER_POINT, raylib's default
++    unsigned int appliedFilterTexture = 0u;
+     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
+     {
+         PS2_IF_AGRESSIVE_LOGS({
+@@ -2555,16 +2563,37 @@
+ #endif
+         uint32_t presentWidth = FB_WIDTH;
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+-        const unsigned int textureBefore = frameTex.id;
+-        UploadFrame(frameTex, this, presentWidth, presentHeight);
++        // A port's OpenGL texture (setHostGpuFrameSource), else the pixels.
++        Texture2D drawTex = frameTex;
++        unsigned int gpuTexture = 0u;
++        uint32_t gpuWidth = 0u;
++        uint32_t gpuHeight = 0u;
++        if (m_hostGpuFrameSource &&
++            m_hostGpuFrameSource(gpuTexture, gpuWidth, gpuHeight, m_hostGpuFrameSourceUserData) &&
++            gpuTexture != 0u && gpuWidth != 0u && gpuHeight != 0u)
++        {
++            drawTex.id = gpuTexture;
++            drawTex.width = static_cast<int>(gpuWidth);
++            drawTex.height = static_cast<int>(gpuHeight);
++            drawTex.mipmaps = 1;
++            drawTex.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
++            presentWidth = gpuWidth;
++            presentHeight = gpuHeight;
++        }
++        else
++        {
++            UploadFrame(frameTex, this, presentWidth, presentHeight);
++            drawTex = frameTex;
++        }
+         {
+             // Nearest-pixel (raylib's default) or bilinear scaling
+-            // (setPresentationFilter); a grown texture needs it again.
++            // (setPresentationFilter); a new texture needs it again.
+             const int filter = m_presentLinear.load(std::memory_order_relaxed) ? 1 : 0;
+-            if (filter != appliedFilter || frameTex.id != textureBefore)
++            if (filter != appliedFilter || drawTex.id != appliedFilterTexture)
+             {
+-                SetTextureFilter(frameTex, filter ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
++                SetTextureFilter(drawTex, filter ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
+                 appliedFilter = filter;
++                appliedFilterTexture = drawTex.id;
+             }
+         }
+ 
+@@ -2585,7 +2614,7 @@
+             (screenHeight - dstHeight) * 0.5f,
+             dstWidth,
+             dstHeight};
+-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        DrawTexturePro(drawTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+         if (m_debugUiInitialized && m_debugUiDrawCallback)
+         {
+             m_debugUiDrawCallback(*this, m_debugUiUserData);

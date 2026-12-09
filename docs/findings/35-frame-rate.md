@@ -431,6 +431,9 @@ it (10 MB at 1920x1344), so the GPU and the CPU take turns. The wider
 widescreen view draws more. Next measure: `BEN10_NATIVE_READBACK=async`
 (the copy of the previous picture is read while the next one is drawn).
 
+Follow-up: the copy back is gone when the window's OpenGL can import the
+renderer's images; the picture then never leaves the GPU (findings/37).
+
 ## 17. Open
 
 - The triple jump and the stalled update at the first jump at 60 fps

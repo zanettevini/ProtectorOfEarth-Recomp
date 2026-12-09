@@ -68,6 +68,31 @@ namespace ben10::native
         std::vector<uint32_t> rgba;
     };
 
+    // Presentation straight from the GPU (findings/37): the picture is
+    // copied, on the GPU, into one of kSharedSlots images whose memory the
+    // window's OpenGL context imports, with semaphores between the two
+    // APIs instead of a copy back to the CPU. Handles are file descriptors
+    // (Linux, -1 = none) or Windows HANDLEs (0 = none); whoever receives
+    // one owns it.
+    constexpr uint32_t kSharedSlots = 3;
+    struct SharedDevice
+    {
+        bool available = false;     // the device can export memory and semaphores
+        uint8_t uuid[16] = {};      // VkPhysicalDeviceIDProperties::deviceUUID
+        uint8_t luid[8] = {};
+        bool luidValid = false;
+    };
+    struct SharedPicture
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        bool newImage = false;      // the slot's image was (re)created: import memoryHandle
+        uint64_t memorySize = 0;
+        intptr_t memoryHandle = -1; // the image's memory (only with newImage)
+        intptr_t readyHandle = -1;  // binary semaphore: signalled when the picture is in the image
+        intptr_t doneHandle = -1;   // binary semaphore the window signals when it stops sampling it
+    };
+
     class Renderer
     {
     public:
@@ -99,6 +124,16 @@ namespace ben10::native
         // With asyncReadback: the picture still being copied back, if any
         // (for a VBlank that presents nothing new). Waits for it.
         virtual bool takePending(Picture &out) = 0;
+
+        // Presentation straight from the GPU (see SharedPicture).
+        virtual SharedDevice sharedDevice() const = 0;
+        // Like present(), but into slot `slot`'s image. `windowReleased`:
+        // the window signalled the slot's done semaphore (its last
+        // picture was sampled), so the copy waits for it; false when the
+        // window never took that picture. False when nothing is displayed
+        // or the image could not be made (`failed` then set).
+        virtual bool presentShared(const uint64_t (&regs)[15], uint32_t slot, bool windowReleased,
+                                   SharedPicture &out, bool &failed) = 0;
 
         // One line of counters for the log.
         virtual std::string statsLine() const = 0;
