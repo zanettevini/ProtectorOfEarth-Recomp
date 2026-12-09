@@ -175,6 +175,21 @@ The game reaches its first level, but runs at about 5-6 frames per second
 (KNOWN_ISSUES B13). Set `BEN10_FPS_LOG=1` to print the frame rate about once
 a second (findings/19 s.2).
 
+### The settings file
+
+Every option below is an environment variable (`BEN10_...`). They can
+also be written in `ben10_poe.ini` (`src/settings/settings_file.cpp`),
+one per line, `name = value`, `#` for comments: short names for the
+common ones (`widescreen`, `fps60`, `fps60_fallback`, `renderer`,
+`scale`, `antialiasing`, `mip_bias`, `no_flicker_blur`, `full_colour`,
+`fullscreen`, `window`, `present_filter`, `aspect`, `save_folder`,
+`fps_log`) and the variable's own name for any other. The file is looked
+for in this order: the path in `BEN10_SETTINGS`, `ben10_poe.ini` in the
+current folder, `ben10_poe.ini` next to the executable. When there is
+none, a commented one (every option off) is written next to the
+executable. A variable set in the environment wins over the file; the
+log lists what the file set (`[settings] ...`).
+
 ### The GPU GS (paraLLEl-GS, the default, D4)
 
 The game draws with paraLLEl-GS, the GS on the GPU through Vulkan

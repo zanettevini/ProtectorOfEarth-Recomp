@@ -24,7 +24,7 @@ Widescreen (findings/36): the game's own 16:9 mode turned on with
 `run-widescreen-1080p-60fps.bat` (menus, the level, the movies, the
 HUD); then the rest of the road to a first release: the whole game from
 start to end (B18 at the third level), saves as files, controller
-options, a settings file, packaging.
+options, packaging. Done on Linux: the settings file `ben10_poe.ini`.
 
 **Current work: the native renderer (decision D19).** The game's
 primitives drawn as Vulkan triangles (through Granite) at any resolution, as a

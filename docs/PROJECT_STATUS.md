@@ -160,6 +160,9 @@ game) and the [README](../README.md#-going-native) board.
   nothing stretched in the menus, the first level, the HUD and the
   movies seen on Linux. Without it the picture is now shown at 4:3
   (patch 0102). Windows untested.
+- Settings file: `ben10_poe.ini` (current folder or next to the
+  executable) sets the options without a .bat file; the environment
+  wins (docs/01-building.md s.6).
 - A native renderer (decision D19, findings/33-34): the game's
   primitives drawn as Vulkan triangles through Granite at any scale of
   the PS2's resolution (`BEN10_GS_GPU=native`, `BEN10_NATIVE_SCALE`). On
