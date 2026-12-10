@@ -65,6 +65,12 @@ set(PS2X_ENABLE_DEBUG_UI OFF CACHE BOOL "")
 # (findings/09 s.7), but it is not known yet whether it has videos. Off
 # until needed (so FFmpeg does not have to be installed).
 set(PS2X_ENABLE_FFMPEG OFF CACHE BOOL "")
+# The window, keyboard, gamepads and sound on SDL3 instead of raylib
+# (patch 0106, findings/38): the picture goes to the window through a
+# Vulkan swapchain (src/host/vk_presenter.cpp), with SDL's 2D renderer as
+# the fallback where Vulkan does not work. Downloads SDL3 (zlib licence)
+# into the build folder at configure time.
+set(PS2X_HOST_SDL3 ON CACHE BOOL "" FORCE)
 
 # Our PS2Recomp fixes (patches/ps2recomp/, each with a header: what broke,
 # why, the fix, how it was found). Applied here, in order: the submodule
@@ -387,8 +393,10 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
     # The paraLLEl-GS side (src/gs/pgs_*) is the ben10_pgs object library
     # below, built only with BEN10_PARALLEL_GS.
     list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/gs/pgs_[^/]*\\.cpp$")
-    # The native renderer (src/gs/native, D19) is the ben10_native library.
+    # The native renderer (src/gs/native, D19) and the window's Vulkan
+    # presenter (src/host, findings/38) are the ben10_native library.
     list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/gs/native/")
+    list(FILTER BEN10_PORT_SOURCES EXCLUDE REGEX "/src/host/")
 
     add_executable(ben10_poe
         ${BEN10_GENERATED_SOURCES}
@@ -428,23 +436,33 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         file(MAKE_DIRECTORY "${BEN10_NATIVE_SHADER_OUT}")
         set(BEN10_NATIVE_SHADER_HEADERS)
         # name;source;variable;extra defines
+        # name;source;variable;extra defines (sources in src/gs/native/shaders,
+        # or src/host/shaders for the window's presenter)
+        set(BEN10_HOST_SHADER_DIR "${CMAKE_SOURCE_DIR}/src/host/shaders")
         foreach(spec
                 "prim_vert|prim.vert|kPrimVert|"
                 "prim_frag|prim.frag|kPrimFrag|"
                 "prim_frag_tex|prim.frag|kPrimFragTextured|-DTEXTURED"
                 "present_vert|present.vert|kPresentVert|"
-                "present_frag|present.frag|kPresentFrag|")
+                "present_frag|present.frag|kPresentFrag|"
+                "blit_vert|host:blit.vert|kBlitVert|"
+                "blit_frag|host:blit.frag|kBlitFrag|")
             string(REPLACE "|" ";" parts "${spec}")
             list(GET parts 0 out_name)
             list(GET parts 1 source)
             list(GET parts 2 variable)
             list(GET parts 3 defines)
+            set(shader_dir "${BEN10_NATIVE_SHADER_DIR}")
+            if(source MATCHES "^host:")
+                string(SUBSTRING "${source}" 5 -1 source)
+                set(shader_dir "${BEN10_HOST_SHADER_DIR}")
+            endif()
             set(out_file "${BEN10_NATIVE_SHADER_OUT}/${out_name}.h")
             add_custom_command(OUTPUT "${out_file}"
                 COMMAND $<TARGET_FILE:glslang-standalone> -V --target-env vulkan1.1
                         -I${BEN10_NATIVE_SHADER_DIR} ${defines} --vn ${variable}
-                        -o "${out_file}" "${BEN10_NATIVE_SHADER_DIR}/${source}"
-                DEPENDS glslang-standalone "${BEN10_NATIVE_SHADER_DIR}/${source}"
+                        -o "${out_file}" "${shader_dir}/${source}"
+                DEPENDS glslang-standalone "${shader_dir}/${source}"
                         "${BEN10_NATIVE_SHADER_DIR}/prim_constants.glsl"
                 COMMENT "SPIR-V: ${out_name}"
                 VERBATIM)
@@ -452,15 +470,10 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         endforeach()
         add_custom_target(ben10_native_shaders DEPENDS ${BEN10_NATIVE_SHADER_HEADERS})
         add_library(ben10_native STATIC
-            "${CMAKE_SOURCE_DIR}/src/gs/native/gl_present.cpp"
+            "${CMAKE_SOURCE_DIR}/src/host/vk_presenter.cpp"
             "${CMAKE_SOURCE_DIR}/src/gs/native/native_install.cpp"
             "${CMAKE_SOURCE_DIR}/src/gs/native/native_recorder.cpp"
             "${CMAKE_SOURCE_DIR}/src/gs/native/native_renderer.cpp")
-        # gl_present.cpp declares Windows' CloseHandle itself and loads
-        # OpenGL through GLFW (findings/37): kept out of unity batches.
-        set_source_files_properties("${CMAKE_SOURCE_DIR}/src/gs/native/gl_present.cpp" PROPERTIES
-            SKIP_UNITY_BUILD_INCLUSION ON
-            SKIP_PRECOMPILE_HEADERS ON)
         add_dependencies(ben10_native ben10_native_shaders)
         target_include_directories(ben10_native PRIVATE "${CMAKE_SOURCE_DIR}/src" "${BEN10_NATIVE_SHADER_OUT}")
         target_link_libraries(ben10_native PRIVATE granite-vulkan ps2_runtime)

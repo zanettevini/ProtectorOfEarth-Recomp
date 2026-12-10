@@ -23,10 +23,13 @@ Widescreen (findings/36): the game's own 16:9 mode turned on with
 `BEN10_WIDESCREEN=1`; works on Linux. The maintainer's widescreen run at
 3x scale with 2x2 anti-aliasing dipped to 45-60: the renderer's copy back
 of every picture was the limit (findings/35 s.16). The picture is now
-shown straight from the GPU (findings/37, patch 0105) when the window's
-OpenGL can import Vulkan images. **Now (Windows):** a full rebuild, then
-`run-profile-widescreen-60fps.bat`: the log line `[gs-native]
-presentation: ...` (which path), the VBlank rate and GPU use; then
+shown straight from the GPU (findings/37): 60 VBlanks a second on
+Windows. The window then moved from raylib (OpenGL) to SDL3 with a
+Vulkan swapchain (findings/38, patch 0106; Linux-tested). **Now
+(Windows):** a full rebuild (SDL3 is downloaded at configure time), then
+`run-profile-widescreen-60fps.bat`: the `[host] presenter: ...` and
+`[gs-native] presentation: ...` lines, the VBlank rate, GPU use, the
+keyboard, the gamepad, the sound, F11 and resizing the window; then
 `run-widescreen-1080p-60fps.bat` (menus, the level, the movies, the
 HUD); then the rest of the road to a first release: the whole game from
 start to end (B18 at the third level), saves as files, controller

@@ -39,9 +39,10 @@
 //   BEN10_NATIVE_PRESENT=readback the picture is copied back to the CPU
 //                                 and uploaded again, as before findings/37
 //                                 (default: shown straight from the GPU
-//                                 when the window's OpenGL can import it,
-//                                 unless the last run died trying: see
-//                                 kTrialFile; =gpu tries it anyway)
+//                                 when the window's Vulkan presenter can
+//                                 import it, unless the last run died
+//                                 trying: see kTrialFile; =gpu tries it
+//                                 anyway)
 //   Defaults: the PS2's picture (AGENTS.md s.6).
 //
 // THREADS
@@ -49,28 +50,29 @@
 //   waits (counted in the status line), so it never runs further ahead of
 //   the picture than that.
 //
-// PRESENTATION STRAIGHT FROM THE GPU (findings/37)
-//   The window's first frame (window thread, OpenGL context current)
-//   initialises a GlPresenter: OpenGL must import Vulkan memory and
-//   semaphores and run on the same GPU. When it can, the renderer stops
-//   copying pictures back: each picture goes into one of kSharedSlots
-//   images (Renderer::presentShared) that the window draws as a texture
-//   (PS2Runtime::setHostGpuFrameSource, patch 0105). A slot is in one of
-//   four states, all under m_pictureLock:
+// PRESENTATION STRAIGHT FROM THE GPU (findings/37, findings/38 s.4)
+//   The window's Vulkan presenter (src/host/vk_presenter.cpp, its own
+//   device) asks, once this renderer exists, whether pictures may go to it
+//   straight from GPU memory (decideSharing: both devices can export and
+//   import, the same GPU, no BEN10_NATIVE_PRESENT=readback, no trial marker
+//   left by a crash). When they may, the renderer stops copying pictures
+//   back: each picture goes into one of kSharedSlots images
+//   (Renderer::presentShared) that the presenter imports and draws. A slot
+//   is in one of four states, all under m_pictureLock:
 //     Free       the renderer may draw into it (nothing to wait for);
-//     Published  holds the newest picture, not yet taken by the window;
-//     Displayed  the window draws it (renderer must not touch it);
-//     Released   the window stopped drawing it and signalled its done
+//     Published  holds the newest picture, not yet taken by the presenter;
+//     Displayed  the presenter draws it (renderer must not touch it);
+//     Released   the presenter stopped drawing it and gave back a done
 //                semaphore: the renderer's next copy into it waits for it.
 //   With three slots one is always Free or Released (one Displayed, one
-//   Published at most). A Published picture the window never took is
-//   replaced by a newer one (its semaphores closed, its new memory kept
-//   for the slot's next picture). When anything fails the renderer goes
-//   back to copying pictures back, with a log line saying why.
+//   Published at most). A Published picture the presenter never took is
+//   replaced by a newer one (its semaphore closed, its new memory kept for
+//   the slot's next picture). When anything fails the renderer goes back
+//   to copying pictures back, with a log line saying why.
 
 #include "gs/native/native_install.h"
 
-#include "gs/native/gl_present.h"
+#include "host/vk_presenter.h"
 
 #include "gs/native/native_recorder.h"
 #include "gs/native/native_renderer.h"
@@ -112,7 +114,7 @@ namespace ben10::native
             uint64_t number = 0;
         };
 
-        class Installation
+        class Installation final : public host::SharedPictureSource
         {
         public:
             Installation(PS2Runtime &runtime, Recorder &recorder, const RendererOptions &options)
@@ -179,94 +181,91 @@ namespace ben10::native
                 return true;
             }
 
-            // The window thread (PS2Runtime::HostGpuFrameSource), OpenGL
-            // context current: the texture to draw, or false for the pixel
-            // path (takePicture).
-            bool takeGpuPicture(unsigned int &texture, uint32_t &width, uint32_t &height)
+            // ---- host::SharedPictureSource (window thread) ----
+
+            bool decideSharing(const SharedDevice &presenter, bool &decided) override
             {
-                const int path = m_gpuPath.load(std::memory_order_acquire);
-                if (path < 0)
-                    return false;
-                if (path == 0)
+                decided = false;
+                if (!m_rendererReady.load(std::memory_order_acquire))
+                    return false; // asked again with the next frame
+                decided = true;
+                std::string why;
+                std::error_code error;
+                if (!m_gpuWanted)
+                    why = "BEN10_NATIVE_PRESENT=readback";
+                else if (!m_sharedDevice.available)
+                    why = "the native renderer's Vulkan device cannot export memory and semaphores";
+                else if (!presenter.available)
+                    why = "the presenter's Vulkan device cannot import memory and semaphores";
+                else if (std::memcmp(presenter.uuid, m_sharedDevice.uuid, sizeof(presenter.uuid)) != 0)
+                    why = "the window's presenter and the native renderer run on different GPUs";
+                else if (!m_gpuForced && std::filesystem::exists(kTrialFile, error))
+                    why = std::string("the last run stopped while trying presentation from the GPU (") + kTrialFile +
+                          " is there; delete it or set BEN10_NATIVE_PRESENT=gpu to try again)";
+                if (!why.empty())
                 {
-                    // First frame: can OpenGL import the renderer's images?
-                    std::string why;
-                    std::error_code error;
-                    if (!m_gpuWanted)
-                        why = "BEN10_NATIVE_PRESENT=readback";
-                    else if (!m_gpuForced && std::filesystem::exists(kTrialFile, error))
-                        why = std::string("the last run stopped while trying presentation from the GPU (") + kTrialFile +
-                              " is there; delete it or set BEN10_NATIVE_PRESENT=gpu to try again)";
-                    else if (m_presenter.init(m_sharedDevice, why))
-                    {
-                        // The marker stays until enough pictures were shown:
-                        // a driver crash meanwhile leaves it, and the next
-                        // run copies pictures back instead (findings/37 s.6).
-                        if (std::FILE *trial = std::fopen(kTrialFile, "w"))
-                        {
-                            std::fputs("Presentation from the GPU (findings/37) was being tried when the game stopped.\n"
-                                       "While this file exists the picture is copied back to the CPU instead.\n"
-                                       "Delete it, or set BEN10_NATIVE_PRESENT=gpu, to try again.\n",
-                                       trial);
-                            std::fclose(trial);
-                        }
-                        std::fprintf(stderr,
-                                     "[gs-native] presentation: straight from the GPU (Vulkan images drawn by OpenGL, no "
-                                     "copy back%s; BEN10_NATIVE_PRESENT=readback turns it off)\n",
-                                     m_presenter.deviceChecked() ? "" : "; same GPU not checked: the driver cannot tell");
-                        m_gpuPath.store(1, std::memory_order_release);
-                        return false; // the renderer's next picture comes this way
-                    }
                     std::fprintf(stderr, "[gs-native] presentation: copied back to the CPU (%s)\n", why.c_str());
                     m_gpuPath.store(-1, std::memory_order_release);
                     return false;
                 }
+                // The marker stays until enough pictures were shown: a
+                // driver crash meanwhile leaves it, and the next run copies
+                // pictures back instead (findings/37 s.6).
+                if (std::FILE *trial = std::fopen(kTrialFile, "w"))
+                {
+                    std::fputs("Presentation from the GPU (findings/37) was being tried when the game stopped.\n"
+                               "While this file exists the picture is copied back to the CPU instead.\n"
+                               "Delete it, or set BEN10_NATIVE_PRESENT=gpu, to try again.\n",
+                               trial);
+                    std::fclose(trial);
+                }
+                std::fprintf(stderr, "[gs-native] presentation: straight from the GPU (the renderer's images drawn by "
+                                     "the window's Vulkan presenter, no copy back; BEN10_NATIVE_PRESENT=readback "
+                                     "turns it off)\n");
+                m_gpuPath.store(1, std::memory_order_release);
+                return true;
+            }
 
-                int take = -1;
-                SharedPicture picture;
+            int takeShared(uint32_t &slot, SharedPicture &picture) override
+            {
+                std::lock_guard<std::mutex> lock(m_pictureLock);
+                if (!m_gpuNewest)
+                    return 0; // the newest picture is pixels (nothing displayed: black)
+                if (m_publishedSlot < 0)
+                    return 1;
+                slot = uint32_t(m_publishedSlot);
+                picture = m_sharedPictures[slot];
+                m_sharedPictures[slot] = SharedPicture{};
+                m_publishedSlot = -1;
+                m_slotState[slot] = SlotState::Displayed;
+                if (++m_gpuShown == kTrialPictures)
                 {
-                    std::lock_guard<std::mutex> lock(m_pictureLock);
-                    if (!m_gpuNewest)
-                    {
-                        // The newest picture is pixels (nothing displayed:
-                        // black): let go of the GPU one.
-                        releaseDisplayedLocked();
-                        return false;
-                    }
-                    if (m_publishedSlot >= 0)
-                    {
-                        take = m_publishedSlot;
-                        picture = m_sharedPictures[take];
-                        m_sharedPictures[take] = SharedPicture{};
-                        m_publishedSlot = -1;
-                        m_slotState[take] = SlotState::Displayed;
-                    }
+                    std::error_code error;
+                    std::filesystem::remove(kTrialFile, error);
+                    std::fprintf(stderr, "[gs-native] presentation from the GPU: %u pictures shown, trial passed\n",
+                                 kTrialPictures);
                 }
-                if (take >= 0)
+                return 2;
+            }
+
+            void releaseShared(uint32_t slot, intptr_t doneHandle) override
+            {
+                std::lock_guard<std::mutex> lock(m_pictureLock);
+                if (slot >= kSharedSlots)
                 {
-                    std::string why;
-                    if (!m_presenter.take(uint32_t(take), picture, why))
-                    {
-                        gpuFailed(why);
-                        return false;
-                    }
-                    if (++m_gpuShown == kTrialPictures)
-                    {
-                        std::error_code error;
-                        std::filesystem::remove(kTrialFile, error);
-                        std::fprintf(stderr, "[gs-native] presentation from the GPU: %u pictures shown, trial passed\n",
-                                     kTrialPictures);
-                    }
-                    std::lock_guard<std::mutex> lock(m_pictureLock);
-                    releaseDisplayedLocked();
-                    m_displayedSlot = take;
+                    host::closeSharedHandle(doneHandle);
+                    return;
                 }
-                if (m_displayedSlot < 0)
-                    return false;
-                texture = m_presenter.texture(uint32_t(m_displayedSlot));
-                width = m_presenter.width(uint32_t(m_displayedSlot));
-                height = m_presenter.height(uint32_t(m_displayedSlot));
-                return texture != 0u;
+                host::closeSharedHandle(m_doneHandles[slot]); // none expected
+                m_doneHandles[slot] = doneHandle;
+                m_slotState[slot] = SlotState::Released;
+            }
+
+            void sharingFailed(const std::string &why) override
+            {
+                std::fprintf(stderr, "[gs-native] presentation from the GPU failed (%s): copied back to the CPU from now\n",
+                             why.c_str());
+                m_gpuPath.store(-1, std::memory_order_release);
             }
 
         private:
@@ -283,32 +282,6 @@ namespace ben10::native
                 Released,
             };
 
-            // Window thread, m_pictureLock held: the displayed slot's done
-            // semaphore is signalled; the renderer may reuse the slot.
-            void releaseDisplayedLocked()
-            {
-                if (m_displayedSlot < 0)
-                    return;
-                std::string why;
-                const uint32_t slot = uint32_t(m_displayedSlot);
-                m_displayedSlot = -1;
-                if (!m_presenter.release(slot, why))
-                {
-                    m_slotState[slot] = SlotState::Free;
-                    gpuFailed(why);
-                    return;
-                }
-                m_slotState[slot] = SlotState::Released;
-            }
-
-            // Window thread: OpenGL failed; back to copying pictures back.
-            void gpuFailed(const std::string &why)
-            {
-                std::fprintf(stderr, "[gs-native] presentation from the GPU failed (%s): copied back to the CPU from now\n",
-                             why.c_str());
-                m_gpuPath.store(-1, std::memory_order_release);
-            }
-
             // Renderer thread: the picture into a shared image. False when
             // the readback path has to run instead (`nothingShown`: nothing
             // was displayed, which the readback path shows as black).
@@ -316,7 +289,7 @@ namespace ben10::native
             {
                 nothingShown = false;
                 int slot = -1;
-                bool released = false;
+                intptr_t done = -1;
                 {
                     std::lock_guard<std::mutex> lock(m_pictureLock);
                     for (int i = 0; i < int(kSharedSlots) && slot < 0; ++i)
@@ -324,17 +297,18 @@ namespace ben10::native
                             slot = i;
                     if (slot < 0)
                         return false; // cannot happen with three slots
-                    released = m_slotState[slot] == SlotState::Released;
-                    m_slotState[slot] = SlotState::Free; // its done semaphore is waited for below
+                    done = m_doneHandles[slot]; // Released: the presenter's last read, waited for below
+                    m_doneHandles[slot] = -1;
+                    m_slotState[slot] = SlotState::Free;
                 }
                 SharedPicture picture;
                 bool failed = false;
-                if (!renderer->presentShared(regs, uint32_t(slot), released, picture, failed))
+                if (!renderer->presentShared(regs, uint32_t(slot), done, picture, failed))
                 {
                     if (failed)
                     {
-                        std::fprintf(stderr, "[gs-native] the renderer could not share its picture with OpenGL: copied "
-                                             "back to the CPU from now\n");
+                        std::fprintf(stderr, "[gs-native] the renderer could not share its picture with the "
+                                             "presenter: copied back to the CPU from now\n");
                         m_gpuPath.store(-1, std::memory_order_release);
                         return false;
                     }
@@ -344,10 +318,9 @@ namespace ben10::native
                 std::lock_guard<std::mutex> lock(m_pictureLock);
                 if (m_gpuPath.load(std::memory_order_acquire) < 0)
                 {
-                    // The window gave up meanwhile: nobody will import it.
-                    GlPresenter::closeHandle(picture.memoryHandle);
-                    GlPresenter::closeHandle(picture.readyHandle);
-                    GlPresenter::closeHandle(picture.doneHandle);
+                    // The presenter gave up meanwhile: nobody will import it.
+                    host::closeSharedHandle(picture.memoryHandle);
+                    host::closeSharedHandle(picture.readyHandle);
                     return false;
                 }
                 if (m_publishedSlot >= 0)
@@ -356,11 +329,10 @@ namespace ben10::native
                     // A new image's memory is kept for that slot's next
                     // picture (the window has not imported it).
                     SharedPicture &old = m_sharedPictures[m_publishedSlot];
-                    GlPresenter::closeHandle(old.readyHandle);
-                    GlPresenter::closeHandle(old.doneHandle);
+                    host::closeSharedHandle(old.readyHandle);
                     if (old.newImage)
                     {
-                        GlPresenter::closeHandle(m_keptMemory[m_publishedSlot].memoryHandle);
+                        host::closeSharedHandle(m_keptMemory[m_publishedSlot].memoryHandle);
                         m_keptMemory[m_publishedSlot] = old;
                     }
                     old = SharedPicture{};
@@ -377,7 +349,7 @@ namespace ben10::native
                         picture.memorySize = kept.memorySize;
                     }
                     else
-                        GlPresenter::closeHandle(kept.memoryHandle);
+                        host::closeSharedHandle(kept.memoryHandle);
                     kept = SharedPicture{};
                 }
                 m_sharedPictures[slot] = picture;
@@ -400,7 +372,8 @@ namespace ben10::native
                     return;
                 }
                 std::fprintf(stderr, "[gs-native] native renderer on %s\n", renderer->description().c_str());
-                m_sharedDevice = renderer->sharedDevice(); // the window checks it (GlPresenter::init)
+                m_sharedDevice = renderer->sharedDevice(); // the presenter checks it (decideSharing)
+                m_rendererReady.store(true, std::memory_order_release);
                 m_ready.set_value(true);
 
                 Picture picture;
@@ -549,17 +522,17 @@ namespace ben10::native
 
             // Presentation from the GPU (see the header comment).
             bool m_gpuWanted = true;                // false: BEN10_NATIVE_PRESENT=readback or no export
-            SharedDevice m_sharedDevice;            // set before m_ready
-            std::atomic<int> m_gpuPath{0};          // 0 window not asked yet, 1 on, -1 off
-            GlPresenter m_presenter;                // window thread only
+            SharedDevice m_sharedDevice;            // set before m_rendererReady
+            std::atomic<bool> m_rendererReady{false};
+            std::atomic<int> m_gpuPath{0};          // 0 not decided yet, 1 on, -1 off
+            intptr_t m_doneHandles[kSharedSlots] = {-1, -1, -1}; // Released slots' done semaphores
             SlotState m_slotState[kSharedSlots] = {SlotState::Free, SlotState::Free, SlotState::Free};
             SharedPicture m_sharedPictures[kSharedSlots]; // Published slots' pictures
             SharedPicture m_keptMemory[kSharedSlots];     // a dropped picture's new memory
             int m_publishedSlot = -1;
-            int m_displayedSlot = -1;               // window thread writes, under the lock
             bool m_gpuNewest = false;               // the newest picture is a shared one
             bool m_gpuForced = false;               // BEN10_NATIVE_PRESENT=gpu: ignore the trial marker
-            uint32_t m_gpuShown = 0;                // window thread: pictures taken
+            uint32_t m_gpuShown = 0;                // pictures the presenter took
             uint64_t m_gpuPresented = 0;
             uint64_t m_gpuDropped = 0;
 
@@ -582,10 +555,6 @@ namespace ben10::native
             return static_cast<Installation *>(userData)->takePicture(rgba, width, height);
         }
 
-        bool takeGpuPicture(unsigned int &texture, uint32_t &width, uint32_t &height, void *userData)
-        {
-            return static_cast<Installation *>(userData)->takeGpuPicture(texture, width, height);
-        }
 
         bool envFlag(const char *name)
         {
@@ -640,7 +609,7 @@ namespace ben10::native
             g_installation->disableGpu();
         else if (present && std::strcmp(present, "gpu") == 0)
             g_installation->forceGpu();
-        runtime.setHostGpuFrameSource(&takeGpuPicture, g_installation);
+        host::setSharedPictureSource(g_installation);
         // A picture larger than the PS2's is scaled to the window
         // bilinearly, and the window opens at up to twice the PS2's size
         // (BEN10_WINDOW and BEN10_FULLSCREEN override it).

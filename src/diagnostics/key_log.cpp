@@ -3,8 +3,8 @@
 // Why
 //   On a Windows PC the keyboard did nothing in the game (findings/20 s.16)
 //   while the same build ran normally. The pad stubs read the keyboard with
-//   raylib's IsKeyDown, whose state the window thread updates when it polls
-//   its events (EndDrawing). This log shows whether raylib sees the keys at
+//   the host's IsKeyDown, whose state the window thread updates when it polls
+//   its events. This log shows whether the host sees the keys at
 //   all, and whether the window has the keyboard focus.
 //
 // What this file does
@@ -15,12 +15,12 @@
 //   change:
 //     [keys] focused=1 down: ENTER X
 //   Without the variable nothing is started and nothing changes. Reading
-//   raylib's key state from another thread is what the pad stubs already
+//   the host's key state from another thread is what the pad stubs already
 //   do on the game thread.
 
 #include "ps2_runtime.h"
 #include "game_overrides.h"
-#include "raylib.h"
+#include "ps2_host_backend.h" // IsKeyDown & co. (SDL3 host: ps2_host_sdl3.h)
 
 #include <chrono>
 #include <cstdio>

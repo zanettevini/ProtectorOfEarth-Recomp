@@ -68,10 +68,11 @@ namespace ben10::native
         std::vector<uint32_t> rgba;
     };
 
-    // Presentation straight from the GPU (findings/37): the picture is
-    // copied, on the GPU, into one of kSharedSlots images whose memory the
-    // window's OpenGL context imports, with semaphores between the two
-    // APIs instead of a copy back to the CPU. Handles are file descriptors
+    // Presentation straight from the GPU (findings/37, findings/38 s.4): the
+    // picture is copied, on the GPU, into one of kSharedSlots images whose
+    // memory the window's Vulkan presenter (src/host/vk_presenter.cpp, a
+    // device of its own) imports, with semaphores between the two devices
+    // instead of a copy back to the CPU. Handles are file descriptors
     // (Linux, -1 = none) or Windows HANDLEs (0 = none); whoever receives
     // one owns it.
     constexpr uint32_t kSharedSlots = 3;
@@ -90,7 +91,6 @@ namespace ben10::native
         uint64_t memorySize = 0;
         intptr_t memoryHandle = -1; // the image's memory (only with newImage)
         intptr_t readyHandle = -1;  // binary semaphore: signalled when the picture is in the image
-        intptr_t doneHandle = -1;   // binary semaphore the window signals when it stops sampling it
     };
 
     class Renderer
@@ -127,12 +127,13 @@ namespace ben10::native
 
         // Presentation straight from the GPU (see SharedPicture).
         virtual SharedDevice sharedDevice() const = 0;
-        // Like present(), but into slot `slot`'s image. `windowReleased`:
-        // the window signalled the slot's done semaphore (its last
-        // picture was sampled), so the copy waits for it; false when the
-        // window never took that picture. False when nothing is displayed
-        // or the image could not be made (`failed` then set).
-        virtual bool presentShared(const uint64_t (&regs)[15], uint32_t slot, bool windowReleased,
+        // Like present(), but into slot `slot`'s image. `doneHandle`: the
+        // presenter's exported semaphore, signalled after its last read of
+        // the slot's previous picture; the copy waits for it (consumed;
+        // -1 / 0 when the presenter never took that picture). False when
+        // nothing is displayed or the image could not be made (`failed`
+        // then set).
+        virtual bool presentShared(const uint64_t (&regs)[15], uint32_t slot, intptr_t doneHandle,
                                    SharedPicture &out, bool &failed) = 0;
 
         // One line of counters for the log.

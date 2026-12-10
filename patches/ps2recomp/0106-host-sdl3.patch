@@ -1,0 +1,974 @@
+PS2Recomp patch 0106: an SDL3 desktop host, with a presenter hook
+
+What it is for: Protector of Earth Recomp shows its picture through a
+Vulkan swapchain (findings/38). The runtime's window was raylib's, which
+always opens an OpenGL context: a Vulkan renderer had to hand its picture
+to OpenGL (copied back to the CPU, or shared between the two APIs, which
+crashed in one OpenGL driver, findings/37 s.6). On Windows one window
+cannot have both an OpenGL context and a Vulkan swapchain.
+
+The change (option PS2X_HOST_SDL3, off by default; the raylib host is
+unchanged without it):
+- CMake: downloads SDL 3.4.22 (pinned commit, static, no tests) instead of
+  raylib; ps2_host_backend links SDL3 and defines PS2X_HOST_SDL3. The
+  debug UI (rlImGui) needs raylib and is left out.
+- ps2_host_sdl3.h/.cpp: the window (SDL_WINDOW_VULKAN when the system has
+  Vulkan), its events, F11 borderless fullscreen, the keyboard and the
+  gamepads, under raylib's names and numbers (IsKeyDown(KEY_X),
+  IsGamepadButtonDown(0, GAMEPAD_BUTTON_RIGHT_FACE_DOWN), ...), so the pad
+  code is unchanged; plus gamepad rumble (ps2HostRumble).
+- ps2_host_presenter.h, PS2Runtime::setHostPresenter: what draws the
+  picture into the window (a program's Vulkan swapchain). Without one, or
+  when it cannot start or fails, SDL's 2D renderer draws the runtime's
+  pixels (with vertical sync).
+- run(): under SDL3, the window loop pumps SDL's events, applies the
+  window requests (setHostWindowSize, setHostFullscreen, F11) and calls
+  the presenter (or the 2D renderer) with the pixel source, the display
+  aspect and the filter. Where vertical sync does not pace the loop it
+  runs at most 240 times a second.
+- ps2_audio.cpp: the runtime's raylib sound playback has no SDL3 version
+  (as on the Vita); a program plays its own sound through SDL audio.
+
+How it was found: the port's GPU presentation through OpenGL
+(findings/37) and the maintainer's request for Vulkan only.
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -16,6 +16,11 @@
+ option(PS2X_STRICT_RETURN_DIAGNOSTICS "Route generated JR $ra returns through runtime branch diagnostics" OFF)
+ option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" ON)
+ option(PS2X_ENABLE_DEBUG_UI "Build the desktop runtime debug UI" ON)
++# The desktop host on SDL3 instead of raylib (window, events, keyboard,
++# gamepads; a program draws with a presenter, ps2_host_presenter.h). The
++# raylib-only parts are left out: the debug UI and the runtime's own
++# raylib sound playback.
++option(PS2X_HOST_SDL3 "Desktop host on SDL3 instead of raylib" OFF)
+ 
+ if(PS2X_ENABLE_SCCACHE)
+     find_program(PS2X_SCCACHE_PROGRAM sccache)
+@@ -75,6 +80,29 @@
+         set(PLATFORM "Android" CACHE STRING "" FORCE)
+     endif()
+ 
++    if(PS2X_HOST_SDL3)
++        # SDL 3.4.22 (zlib licence), static, without its tests and examples.
++        set(SDL_SHARED OFF CACHE BOOL "" FORCE)
++        set(SDL_STATIC ON CACHE BOOL "" FORCE)
++        set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
++        set(SDL_TESTS OFF CACHE BOOL "" FORCE)
++        set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
++        set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
++        # Optional X11 extensions SDL fails the configure for when their
++        # headers are missing (on Linux it stops for any it cannot find):
++        # screensaver inhibition (also done through D-Bus) and XTest
++        # (synthetic input), neither of which the runtime uses.
++        set(SDL_X11_XSCRNSAVER OFF CACHE BOOL "" FORCE)
++        set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)
++        FetchContent_Declare(
++            SDL3
++            GIT_REPOSITORY "https://github.com/libsdl-org/SDL.git"
++            GIT_TAG 4efb4a0d95e8187a77f2574d197e6843e483c5bf # release-3.4.22
++            GIT_PROGRESS TRUE
++        )
++        FetchContent_MakeAvailable(SDL3)
++        set(PS2X_ENABLE_DEBUG_UI OFF) # rlImGui needs raylib
++    else()
+     FetchContent_Declare(
+         raylib
+         GIT_REPOSITORY "https://github.com/raysan5/raylib.git"
+@@ -82,6 +110,7 @@
+         GIT_PROGRESS TRUE
+     )
+     FetchContent_MakeAvailable(raylib)
++    endif()
+ 
+     if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
+         FetchContent_Declare(
+@@ -234,6 +263,9 @@
+         c
+         pthread
+     )
++elseif(PS2X_HOST_SDL3)
++    target_compile_definitions(ps2_host_backend INTERFACE PS2X_HOST_SDL3=1)
++    target_link_libraries(ps2_host_backend INTERFACE SDL3::SDL3-static)
+ else()
+     target_link_libraries(ps2_host_backend INTERFACE raylib)
+ 
+@@ -395,6 +427,9 @@
+     src/lib/vu/ps2_vu1_lower.cpp
+     src/lib/games_database.cpp
+ )
++if(PS2X_HOST_SDL3)
++    target_sources(ps2_runtime PRIVATE src/lib/ps2_host_sdl3.cpp)
++endif()
+ 
+ if(PS2X_ENABLE_RUNTIME_LOGS)
+     target_compile_definitions(ps2_runtime PUBLIC
+--- a/ps2xRuntime/include/ps2_host_backend.h
++++ b/ps2xRuntime/include/ps2_host_backend.h
+@@ -1,3 +1,9 @@
+ #pragma once
+ 
++// The host library: raylib, or SDL3 with raylib's input names kept
++// (PS2X_HOST_SDL3, ps2_host_sdl3.h).
++#if defined(PS2X_HOST_SDL3)
++#include "ps2_host_sdl3.h"
++#else
+ #include "raylib.h"
++#endif
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -42,6 +42,7 @@
+ }
+ 
+ class PS2IopHostAdapter;
++class PS2HostPresenter; // ps2_host_presenter.h (SDL3 host)
+ class PS2IopTransport;
+ class EeScheduler;
+ struct EeEvent;
+@@ -334,6 +335,10 @@
+     // draw it; false to use the pixel source (setHostFrameSource) instead.
+     using HostGpuFrameSource = bool (*)(unsigned int &glTexture, uint32_t &width, uint32_t &height, void *userData);
+     void setHostGpuFrameSource(HostGpuFrameSource source, void *userData);
++    // The SDL3 host's presenter (PS2X_HOST_SDL3, ps2_host_presenter.h):
++    // what draws the picture into the window, e.g. a Vulkan swapchain.
++    // Set before run(); without one the host uses SDL's 2D renderer.
++    void setHostPresenter(PS2HostPresenter *presenter) { m_hostPresenter = presenter; }
+ 
+     // Host window presentation. Any thread may call these; the window
+     // thread applies them at its next frame.
+@@ -591,6 +596,7 @@
+     void *m_hostFrameSourceUserData = nullptr;
+     HostGpuFrameSource m_hostGpuFrameSource = nullptr;
+     void *m_hostGpuFrameSourceUserData = nullptr;
++    PS2HostPresenter *m_hostPresenter = nullptr;
+     // Window requests (setPresentationFilter, setHostWindowSize,
+     // setHostFullscreen): 0 / -1 mean "none pending".
+     std::atomic<bool> m_presentLinear{false};
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -12,6 +12,10 @@
+ #include "Kernel/Stubs/GS.h"
+ #include "Kernel/Stubs/MPEG.h"
+ #include "ps2_host_backend.h"
++#if defined(PS2X_HOST_SDL3)
++#include "ps2_host_presenter.h"
++#include <SDL3/SDL.h>
++#endif
+ #include "ps2_iop_host.h"
+ #include "ps2x/iop/iop_subsystem.h"
+ 
+@@ -373,6 +377,43 @@
+     }
+ }
+ 
++#if defined(PS2X_HOST_SDL3)
++// The newest picture as R8G8B8A8 pixels (SDL3 host): the port's frame
++// source (setHostFrameSource), or the CPU GS's frame latched once per
++// VSync. True only for a new picture. Magenta when the GS has nothing to
++// show, as the raylib host does.
++static bool FetchFramePixels(PS2Runtime &rt, std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height)
++{
++    static uint64_t s_lastTick = std::numeric_limits<uint64_t>::max();
++    if (PS2Runtime::HostFrameSource source = rt.hostFrameSource())
++    {
++        return source(rgba, width, height, rt.hostFrameSourceUserData()) && width != 0u && height != 0u &&
++               rgba.size() >= static_cast<size_t>(width) * height * 4u;
++    }
++    const uint64_t tick = rt.eeScheduler().currentVSyncTick();
++    if (tick == s_lastTick)
++        return false;
++    s_lastTick = tick;
++    rt.gs().latchHostPresentationFrame();
++    uint32_t displayFbp = 0u;
++    uint32_t sourceFbp = 0u;
++    bool preferred = false;
++    if (!rt.gs().copyLatchedHostPresentationFrame(rgba, width, height, &displayFbp, &sourceFbp, &preferred))
++    {
++        width = FB_WIDTH;
++        height = DEFAULT_DISPLAY_HEIGHT;
++        rgba.assign(static_cast<size_t>(width) * height * 4u, 0u);
++        for (size_t i = 0; i < rgba.size(); i += 4u)
++        {
++            rgba[i] = 255u;     // R
++            rgba[i + 2] = 255u; // B
++            rgba[i + 3] = 255u; // A
++        }
++        return true;
++    }
++    return width != 0u && height != 0u && rgba.size() >= static_cast<size_t>(width) * height * 4u;
++}
++#else
+ // The window texture starts at FB_WIDTH x FB_HEIGHT and grows when a host
+ // frame source supplies a larger picture (a GPU GS at a higher resolution).
+ static void GrowFrameTexture(Texture2D &tex, uint32_t width, uint32_t height, std::vector<uint8_t> &uploadBuffer)
+@@ -515,6 +556,7 @@
+     outHeight = height;
+     s_hasUploadedFrame = true;
+ }
++#endif
+ 
+ PS2Runtime::PS2Runtime()
+ {
+@@ -591,7 +633,7 @@
+         m_memory.stopVif1Worker();
+         m_iopSubsystem.reset();
+         m_iopHost.reset();
+-#if defined(PLATFORM_VITA)
++#if defined(PLATFORM_VITA) || defined(PS2X_HOST_SDL3)
+         m_audioBackend.stopAll();
+         m_audioBackend.setAudioReady(false);
+ #else
+@@ -607,10 +649,15 @@
+             m_debugUiInitialized = false;
+         }
+ 
++#if defined(PS2X_HOST_SDL3)
++        if (IsWindowReady())
++            ps2HostShutdown();
++#else
+         if (IsWindowReady())
+         {
+             CloseWindow();
+         }
++#endif
+ 
+         m_loadedModules.clear();
+     }
+@@ -808,7 +855,14 @@
+             std::cerr << "Failed to bind runtime core subsystems" << std::endl;
+             return false;
+         }
+-#if defined(PLATFORM_VITA)
++#if defined(PS2X_HOST_SDL3)
++        // SDL3: the window, keyboard and gamepads. The runtime's own sound
++        // backend (raylib sounds) has no SDL3 version: a port plays its
++        // own sound (SDL audio streams).
++        if (!ps2HostInit(title, HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT))
++            return false;
++        m_audioBackend.setAudioReady(false);
++#elif defined(PLATFORM_VITA)
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
+ #else
+         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+@@ -816,7 +870,9 @@
+         InitAudioDevice();
+         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+ #endif
++#if !defined(PS2X_HOST_SDL3)
+         SetTargetFPS(60);
++#endif
+         if (m_debugUiInitCallback)
+         {
+             m_debugUiInitCallback(*this, m_debugUiUserData);
+@@ -2473,10 +2529,34 @@
+ 
+     RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
+ 
++#if defined(PS2X_HOST_SDL3)
++    // The presenter (setHostPresenter) draws into the window; without one,
++    // or when it cannot start or fails, SDL's 2D renderer draws the pixels.
++    bool presenterOn = false;
++    if (m_hostPresenter)
++    {
++        std::string why;
++        if (!ps2HostWindowHasVulkan())
++            why = "the window has no Vulkan";
++        else
++            presenterOn = m_hostPresenter->start(ps2HostWindow(), why);
++        if (!presenterOn)
++            std::cerr << "[host] presenter not started (" << why << "): SDL's 2D renderer draws" << std::endl;
++    }
++    SDL_Renderer *sdlRenderer = nullptr;
++    SDL_Texture *sdlTexture = nullptr;
++    uint32_t sdlTextureWidth = 0u;
++    uint32_t sdlTextureHeight = 0u;
++    std::vector<uint8_t> sdlPixels;
++    uint32_t sdlPictureWidth = FB_WIDTH;
++    uint32_t sdlPictureHeight = DEFAULT_DISPLAY_HEIGHT;
++    uint64_t loopStartNs = SDL_GetTicksNS();
++#else
+     // A blank image to use as a framebuffer
+     Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
+     Texture2D frameTex = LoadTextureFromImage(blank);
+     UnloadImage(blank);
++#endif
+ 
+     std::atomic<bool> gameThreadFinished{false};
+ 
+@@ -2538,6 +2618,97 @@
+ 
+             }
+         });
++#if defined(PS2X_HOST_SDL3)
++        if (!ps2HostPumpEvents())
++        {
++            RUNTIME_LOG("[run] window close requested, breaking out of loop");
++            requestStop();
++            break;
++        }
++        // Window requests from the port (setHostWindowSize,
++        // setHostFullscreen) and F11, which toggles borderless fullscreen.
++        {
++            const int fullscreen = m_requestedFullscreen.exchange(-1, std::memory_order_relaxed);
++            const bool isFullscreen = ps2HostFullscreen();
++            if (fullscreen >= 0 && (fullscreen != 0) != isFullscreen)
++                ps2HostSetFullscreen(fullscreen != 0);
++            else if (IsKeyPressed(KEY_F11))
++                ps2HostSetFullscreen(!isFullscreen);
++            const uint64_t size = m_requestedWindowSize.exchange(0, std::memory_order_relaxed);
++            if (size != 0u)
++                ps2HostSetWindowSize(static_cast<int>(size >> 32), static_cast<int>(size & 0xFFFFFFFFu));
++        }
++        PS2HostPresenter::Frame frame;
++        frame.runtime = this;
++        frame.pixels = &FetchFramePixels;
++        frame.displayAspect = m_displayAspect.load(std::memory_order_relaxed);
++        frame.linearFilter = m_presentLinear.load(std::memory_order_relaxed);
++        if (presenterOn && !m_hostPresenter->present(frame))
++        {
++            std::cerr << "[host] the presenter failed: SDL's 2D renderer draws from now" << std::endl;
++            m_hostPresenter->stop();
++            presenterOn = false;
++        }
++        if (!presenterOn)
++        {
++            if (!sdlRenderer)
++            {
++                sdlRenderer = SDL_CreateRenderer(ps2HostWindow(), nullptr);
++                if (!sdlRenderer)
++                {
++                    std::cerr << "[host] SDL_CreateRenderer failed: " << SDL_GetError() << std::endl;
++                    requestStop();
++                    break;
++                }
++                SDL_SetRenderVSync(sdlRenderer, 1);
++                std::cerr << "[host] SDL 2D renderer: " << SDL_GetRendererName(sdlRenderer) << std::endl;
++            }
++            if (FetchFramePixels(*this, sdlPixels, sdlPictureWidth, sdlPictureHeight))
++            {
++                if (!sdlTexture || sdlTextureWidth != sdlPictureWidth || sdlTextureHeight != sdlPictureHeight)
++                {
++                    if (sdlTexture)
++                        SDL_DestroyTexture(sdlTexture);
++                    sdlTexture = SDL_CreateTexture(sdlRenderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING,
++                                                   static_cast<int>(sdlPictureWidth),
++                                                   static_cast<int>(sdlPictureHeight));
++                    sdlTextureWidth = sdlPictureWidth;
++                    sdlTextureHeight = sdlPictureHeight;
++                }
++                if (sdlTexture)
++                    SDL_UpdateTexture(sdlTexture, nullptr, sdlPixels.data(), static_cast<int>(sdlPictureWidth * 4u));
++            }
++            SDL_SetRenderDrawColor(sdlRenderer, 0, 0, 0, 255);
++            SDL_RenderClear(sdlRenderer);
++            if (sdlTexture)
++            {
++                int outputWidth = 0;
++                int outputHeight = 0;
++                SDL_GetCurrentRenderOutputSize(sdlRenderer, &outputWidth, &outputHeight);
++                const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, sdlTextureWidth));
++                const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, sdlTextureHeight));
++                const float shownAspect = frame.displayAspect > 0.0f ? frame.displayAspect : srcWidth / srcHeight;
++                const float dstHeight = std::min(static_cast<float>(outputHeight),
++                                                 static_cast<float>(outputWidth) / shownAspect);
++                const float dstWidth = dstHeight * shownAspect;
++                const SDL_FRect dst{(static_cast<float>(outputWidth) - dstWidth) * 0.5f,
++                                    (static_cast<float>(outputHeight) - dstHeight) * 0.5f, dstWidth, dstHeight};
++                SDL_SetTextureScaleMode(sdlTexture, frame.linearFilter ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
++                SDL_RenderTexture(sdlRenderer, sdlTexture, nullptr, &dst);
++            }
++            SDL_RenderPresent(sdlRenderer);
++        }
++        // Vertical sync normally paces this loop; where it does not (no
++        // display, or a driver ignoring it) the loop runs at most 240 times
++        // a second instead of spinning.
++        {
++            constexpr uint64_t kMinLoopNs = 1000000000ull / 240u;
++            const uint64_t now = SDL_GetTicksNS();
++            if (now - loopStartNs < kMinLoopNs)
++                SDL_DelayPrecise(kMinLoopNs - (now - loopStartNs));
++            loopStartNs = SDL_GetTicksNS();
++        }
++#else
+ #if !defined(PLATFORM_VITA)
+         // Window requests from the port (setHostWindowSize,
+         // setHostFullscreen) and F11, which toggles borderless fullscreen.
+@@ -2627,6 +2798,7 @@
+             requestStop();
+             break;
+         }
++#endif
+     }
+ 
+     requestStop();
+@@ -2643,8 +2815,18 @@
+         m_debugUiShutdownCallback(*this, m_debugUiUserData);
+         m_debugUiInitialized = false;
+     }
++#if defined(PS2X_HOST_SDL3)
++    if (presenterOn)
++        m_hostPresenter->stop();
++    if (sdlTexture)
++        SDL_DestroyTexture(sdlTexture);
++    if (sdlRenderer)
++        SDL_DestroyRenderer(sdlRenderer);
++    ps2HostShutdown();
++#else
+     UnloadTexture(frameTex);
+     CloseWindow();
++#endif
+ 
+     RUNTIME_LOG("[run] exiting loop");
+ }
+--- a/ps2xRuntime/src/lib/ps2_audio.cpp
++++ b/ps2xRuntime/src/lib/ps2_audio.cpp
+@@ -71,12 +71,14 @@
+ 
+ struct PS2AudioBackend::Impl
+ {
++#if !defined(PS2X_HOST_SDL3)
+     struct TrackedSound
+     {
+         Sound snd;
+         uint32_t sampleKey;
+     };
+     std::vector<TrackedSound> activeSounds;
++#endif
+ };
+ 
+ PS2AudioBackend::PS2AudioBackend() : m_impl(std::make_unique<Impl>())
+@@ -228,7 +230,7 @@
+ 
+ void PS2AudioBackend::pruneFinishedSounds()
+ {
+-#if defined(PLATFORM_VITA)
++#if defined(PLATFORM_VITA) || defined(PS2X_HOST_SDL3) // no raylib sounds (SDL3 host: none)
+     return;
+ #else
+     auto &sounds = m_impl->activeSounds;
+@@ -251,7 +253,7 @@
+ void PS2AudioBackend::playDecodedSample(uint32_t sampleKey, DecodedSample &sample, float pitch, float volume,
+                                         bool isBgm)
+ {
+-#if defined(PLATFORM_VITA)
++#if defined(PLATFORM_VITA) || defined(PS2X_HOST_SDL3) // no raylib sounds (SDL3 host: none)
+     (void)sampleKey;
+     (void)sample;
+     (void)pitch;
+@@ -315,7 +317,7 @@
+ void PS2AudioBackend::stopAll()
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
+-#if defined(PLATFORM_VITA)
++#if defined(PLATFORM_VITA) || defined(PS2X_HOST_SDL3) // no raylib sounds (SDL3 host: none)
+     return;
+ #else
+     for (auto &t : m_impl->activeSounds)
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_host_presenter.h
+@@ -0,0 +1,52 @@
++#pragma once
++
++// ps2_host_presenter.h: the SDL3 host's picture presenter (PS2X_HOST_SDL3).
++//
++// The SDL3 host owns the window, its events, the keyboard and the gamepads.
++// What draws the picture into the window is a presenter: a program sets one
++// with PS2Runtime::setHostPresenter (before run()), typically a Vulkan
++// swapchain. Without one, or when it cannot start, the host draws the
++// runtime's pixels with SDL's own 2D renderer.
++//
++// Every call is made on the window thread (the thread that runs
++// PS2Runtime::run's loop).
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++struct SDL_Window;
++class PS2Runtime;
++
++class PS2HostPresenter
++{
++public:
++    // Fills `rgba` (width * height R8G8B8A8 pixels) with the runtime's
++    // newest picture: the port's frame source (setHostFrameSource) or the
++    // CPU GS's latched frame. True only when it is a new picture.
++    using PixelSource = bool (*)(PS2Runtime &runtime, std::vector<uint8_t> &rgba, uint32_t &width,
++                                 uint32_t &height);
++
++    struct Frame
++    {
++        PS2Runtime *runtime = nullptr;
++        PixelSource pixels = nullptr;  // call when the presenter wants pixels
++        float displayAspect = 0.0f;    // setDisplayAspect, 0 = the picture's own
++        bool linearFilter = false;     // setPresentationFilter
++    };
++
++    virtual ~PS2HostPresenter() = default;
++
++    // Once, after the window exists (created with SDL_WINDOW_VULKAN when
++    // the system has Vulkan). False, with `why`: the host's 2D renderer
++    // draws instead.
++    virtual bool start(SDL_Window *window, std::string &why) = 0;
++
++    // Once per loop: shows the newest picture. May wait for the display
++    // (vertical sync): that paces the window loop. False: the presenter
++    // failed for good; the host switches to its 2D renderer.
++    virtual bool present(const Frame &frame) = 0;
++
++    // Once, before the window goes.
++    virtual void stop() = 0;
++};
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_host_sdl3.h
+@@ -0,0 +1,109 @@
++#pragma once
++
++// ps2_host_sdl3.h: the SDL3 host (PS2X_HOST_SDL3), in place of raylib.
++//
++// The window, its events, the keyboard, the gamepads and their rumble come
++// from SDL3. The runtime's input code was written against raylib's API, so
++// this header keeps the few raylib names it uses (IsKeyDown with raylib's
++// key numbers, IsGamepadButtonDown with raylib's button numbers, ...),
++// implemented on SDL3 in ps2_host_sdl3.cpp. They are extern "C" with
++// raylib's signatures, so code that declares them itself keeps working.
++//
++// Threads: the window thread creates the window and pumps the events
++// (ps2HostPumpEvents); the key and gamepad queries may come from any
++// thread (SDL locks its joystick state; the keyboard array is plain bytes).
++
++#include <cstdint>
++
++struct SDL_Window;
++
++// raylib's key numbers (GLFW's), the ones the runtime and ports use.
++enum
++{
++    KEY_SPACE = 32,
++    KEY_ONE = 49,
++    KEY_THREE = 51,
++    KEY_A = 65,
++    KEY_C = 67,
++    KEY_D = 68,
++    KEY_E = 69,
++    KEY_Q = 81,
++    KEY_S = 83,
++    KEY_V = 86,
++    KEY_W = 87,
++    KEY_X = 88,
++    KEY_Z = 90,
++    KEY_ESCAPE = 256,
++    KEY_ENTER = 257,
++    KEY_TAB = 258,
++    KEY_RIGHT = 262,
++    KEY_LEFT = 263,
++    KEY_DOWN = 264,
++    KEY_UP = 265,
++    KEY_F9 = 298,
++    KEY_F11 = 300,
++    KEY_KP_0 = 320,
++    KEY_KP_1 = 321,
++    KEY_LEFT_SHIFT = 340,
++    KEY_LEFT_CONTROL = 341,
++    KEY_RIGHT_SHIFT = 344,
++    KEY_RIGHT_CONTROL = 345,
++};
++
++// raylib's gamepad buttons and axes (same numbers as raylib 5.5).
++enum
++{
++    GAMEPAD_BUTTON_UNKNOWN = 0,
++    GAMEPAD_BUTTON_LEFT_FACE_UP,
++    GAMEPAD_BUTTON_LEFT_FACE_RIGHT,
++    GAMEPAD_BUTTON_LEFT_FACE_DOWN,
++    GAMEPAD_BUTTON_LEFT_FACE_LEFT,
++    GAMEPAD_BUTTON_RIGHT_FACE_UP,
++    GAMEPAD_BUTTON_RIGHT_FACE_RIGHT,
++    GAMEPAD_BUTTON_RIGHT_FACE_DOWN,
++    GAMEPAD_BUTTON_RIGHT_FACE_LEFT,
++    GAMEPAD_BUTTON_LEFT_TRIGGER_1,
++    GAMEPAD_BUTTON_LEFT_TRIGGER_2,
++    GAMEPAD_BUTTON_RIGHT_TRIGGER_1,
++    GAMEPAD_BUTTON_RIGHT_TRIGGER_2,
++    GAMEPAD_BUTTON_MIDDLE_LEFT,
++    GAMEPAD_BUTTON_MIDDLE,
++    GAMEPAD_BUTTON_MIDDLE_RIGHT,
++    GAMEPAD_BUTTON_LEFT_THUMB,
++    GAMEPAD_BUTTON_RIGHT_THUMB,
++};
++
++enum
++{
++    GAMEPAD_AXIS_LEFT_X = 0,
++    GAMEPAD_AXIS_LEFT_Y = 1,
++    GAMEPAD_AXIS_RIGHT_X = 2,
++    GAMEPAD_AXIS_RIGHT_Y = 3,
++    GAMEPAD_AXIS_LEFT_TRIGGER = 4,
++    GAMEPAD_AXIS_RIGHT_TRIGGER = 5,
++};
++
++extern "C"
++{
++    bool IsKeyDown(int key);
++    bool IsKeyPressed(int key); // window thread: pressed since the last pump
++    bool IsWindowReady(void);
++    bool IsWindowFocused(void);
++    bool IsGamepadAvailable(int gamepad);
++    const char *GetGamepadName(int gamepad);
++    bool IsGamepadButtonDown(int gamepad, int button);
++    float GetGamepadAxisMovement(int gamepad, int axis); // -1..1 (triggers 0..1)
++}
++
++// The host itself (window thread unless noted).
++bool ps2HostInit(const char *title, int width, int height); // SDL, window, gamepads
++void ps2HostShutdown();
++SDL_Window *ps2HostWindow();
++bool ps2HostWindowHasVulkan();      // created with SDL_WINDOW_VULKAN
++bool ps2HostPumpEvents();           // false: the window was closed
++bool ps2HostFullscreen();
++void ps2HostSetFullscreen(bool fullscreen); // borderless, the desktop's mode
++void ps2HostSetWindowSize(int width, int height); // centred on its display
++void ps2HostDrawableSize(int &width, int &height);  // in pixels
++// Any thread: rumble for `milliseconds` (0 stops it); 0..1 per motor.
++bool ps2HostRumble(int gamepad, float low, float high, uint32_t milliseconds);
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_host_sdl3.cpp
+@@ -0,0 +1,338 @@
++// ps2_host_sdl3.cpp: the SDL3 host (PS2X_HOST_SDL3), see ps2_host_sdl3.h.
++//
++// Keys are read by position (SDL scancodes), as raylib's GLFW key numbers
++// are: KEY_Z is the key left of X whatever the keyboard layout. Gamepads
++// use SDL's gamepad mapping (Xbox layout names: south = A = PS2 cross).
++
++#include "ps2_host_sdl3.h"
++
++#include <SDL3/SDL.h>
++
++#include <array>
++#include <atomic>
++#include <cstdio>
++#include <mutex>
++
++namespace
++{
++    constexpr int kMaxGamepads = 4;
++
++    SDL_Window *g_window = nullptr;
++    bool g_vulkanWindow = false;
++    std::atomic<bool> g_ready{false};
++
++    // Gamepads in the order they were connected (raylib's numbering); a
++    // removed one leaves its index free for the next. Guarded by g_padLock
++    // against the window thread opening/closing one while another thread
++    // reads it (SDL guards its own state).
++    std::mutex g_padLock;
++    std::array<SDL_Gamepad *, kMaxGamepads> g_pads{};
++
++    // Keys pressed since the last pump (IsKeyPressed, window thread).
++    std::array<bool, SDL_SCANCODE_COUNT> g_pressed{};
++
++    SDL_Scancode scancodeOf(int key)
++    {
++        switch (key)
++        {
++        case KEY_SPACE: return SDL_SCANCODE_SPACE;
++        case KEY_ONE: return SDL_SCANCODE_1;
++        case KEY_THREE: return SDL_SCANCODE_3;
++        case KEY_ESCAPE: return SDL_SCANCODE_ESCAPE;
++        case KEY_ENTER: return SDL_SCANCODE_RETURN;
++        case KEY_TAB: return SDL_SCANCODE_TAB;
++        case KEY_RIGHT: return SDL_SCANCODE_RIGHT;
++        case KEY_LEFT: return SDL_SCANCODE_LEFT;
++        case KEY_DOWN: return SDL_SCANCODE_DOWN;
++        case KEY_UP: return SDL_SCANCODE_UP;
++        case KEY_F9: return SDL_SCANCODE_F9;
++        case KEY_F11: return SDL_SCANCODE_F11;
++        case KEY_KP_0: return SDL_SCANCODE_KP_0;
++        case KEY_KP_1: return SDL_SCANCODE_KP_1;
++        case KEY_LEFT_SHIFT: return SDL_SCANCODE_LSHIFT;
++        case KEY_LEFT_CONTROL: return SDL_SCANCODE_LCTRL;
++        case KEY_RIGHT_SHIFT: return SDL_SCANCODE_RSHIFT;
++        case KEY_RIGHT_CONTROL: return SDL_SCANCODE_RCTRL;
++        default:
++            break;
++        }
++        if (key >= 'A' && key <= 'Z') // SDL's letter scancodes are in order
++            return static_cast<SDL_Scancode>(SDL_SCANCODE_A + (key - 'A'));
++        if (key >= '1' && key <= '9')
++            return static_cast<SDL_Scancode>(SDL_SCANCODE_1 + (key - '1'));
++        if (key == '0')
++            return SDL_SCANCODE_0;
++        return SDL_SCANCODE_UNKNOWN;
++    }
++
++    SDL_Gamepad *padAt(int gamepad)
++    {
++        if (gamepad < 0 || gamepad >= kMaxGamepads)
++            return nullptr;
++        return g_pads[static_cast<size_t>(gamepad)];
++    }
++
++    void openGamepad(SDL_JoystickID id)
++    {
++        std::lock_guard<std::mutex> lock(g_padLock);
++        for (SDL_Gamepad *pad : g_pads)
++            if (pad && SDL_GetGamepadID(pad) == id)
++                return; // already open
++        for (size_t i = 0; i < g_pads.size(); ++i)
++        {
++            if (g_pads[i])
++                continue;
++            g_pads[i] = SDL_OpenGamepad(id);
++            if (g_pads[i])
++                std::fprintf(stderr, "[host] gamepad %zu connected: %s\n", i,
++                             SDL_GetGamepadName(g_pads[i]) ? SDL_GetGamepadName(g_pads[i]) : "(no name)");
++            return;
++        }
++    }
++
++    void closeGamepad(SDL_JoystickID id)
++    {
++        std::lock_guard<std::mutex> lock(g_padLock);
++        for (size_t i = 0; i < g_pads.size(); ++i)
++        {
++            if (g_pads[i] && SDL_GetGamepadID(g_pads[i]) == id)
++            {
++                SDL_CloseGamepad(g_pads[i]);
++                g_pads[i] = nullptr;
++                std::fprintf(stderr, "[host] gamepad %zu disconnected\n", i);
++            }
++        }
++    }
++}
++
++extern "C"
++{
++    bool IsKeyDown(int key)
++    {
++        if (!g_ready.load(std::memory_order_acquire))
++            return false;
++        const SDL_Scancode code = scancodeOf(key);
++        int count = 0;
++        const bool *state = SDL_GetKeyboardState(&count);
++        return code != SDL_SCANCODE_UNKNOWN && state && int(code) < count && state[code];
++    }
++
++    bool IsKeyPressed(int key)
++    {
++        const SDL_Scancode code = scancodeOf(key);
++        return code != SDL_SCANCODE_UNKNOWN && g_pressed[code];
++    }
++
++    bool IsWindowReady(void)
++    {
++        return g_ready.load(std::memory_order_acquire);
++    }
++
++    bool IsWindowFocused(void)
++    {
++        return g_window && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS) != 0;
++    }
++
++    bool IsGamepadAvailable(int gamepad)
++    {
++        std::lock_guard<std::mutex> lock(g_padLock);
++        return padAt(gamepad) != nullptr;
++    }
++
++    const char *GetGamepadName(int gamepad)
++    {
++        std::lock_guard<std::mutex> lock(g_padLock);
++        SDL_Gamepad *pad = padAt(gamepad);
++        return pad ? SDL_GetGamepadName(pad) : nullptr;
++    }
++
++    bool IsGamepadButtonDown(int gamepad, int button)
++    {
++        std::lock_guard<std::mutex> lock(g_padLock);
++        SDL_Gamepad *pad = padAt(gamepad);
++        if (!pad)
++            return false;
++        switch (button)
++        {
++        case GAMEPAD_BUTTON_LEFT_FACE_UP: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_UP);
++        case GAMEPAD_BUTTON_LEFT_FACE_RIGHT: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
++        case GAMEPAD_BUTTON_LEFT_FACE_DOWN: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
++        case GAMEPAD_BUTTON_LEFT_FACE_LEFT: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT);
++        case GAMEPAD_BUTTON_RIGHT_FACE_UP: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_NORTH);
++        case GAMEPAD_BUTTON_RIGHT_FACE_RIGHT: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_EAST);
++        case GAMEPAD_BUTTON_RIGHT_FACE_DOWN: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_SOUTH);
++        case GAMEPAD_BUTTON_RIGHT_FACE_LEFT: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_WEST);
++        case GAMEPAD_BUTTON_LEFT_TRIGGER_1: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
++        case GAMEPAD_BUTTON_RIGHT_TRIGGER_1: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
++        // The analog triggers count as pressed past 10% (raylib's rule).
++        case GAMEPAD_BUTTON_LEFT_TRIGGER_2: return SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 3276;
++        case GAMEPAD_BUTTON_RIGHT_TRIGGER_2: return SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 3276;
++        case GAMEPAD_BUTTON_MIDDLE_LEFT: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK);
++        case GAMEPAD_BUTTON_MIDDLE: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_GUIDE);
++        case GAMEPAD_BUTTON_MIDDLE_RIGHT: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
++        case GAMEPAD_BUTTON_LEFT_THUMB: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_STICK);
++        case GAMEPAD_BUTTON_RIGHT_THUMB: return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
++        default:
++            return false;
++        }
++    }
++
++    float GetGamepadAxisMovement(int gamepad, int axis)
++    {
++        std::lock_guard<std::mutex> lock(g_padLock);
++        SDL_Gamepad *pad = padAt(gamepad);
++        if (!pad)
++            return 0.0f;
++        SDL_GamepadAxis which = SDL_GAMEPAD_AXIS_INVALID;
++        switch (axis)
++        {
++        case GAMEPAD_AXIS_LEFT_X: which = SDL_GAMEPAD_AXIS_LEFTX; break;
++        case GAMEPAD_AXIS_LEFT_Y: which = SDL_GAMEPAD_AXIS_LEFTY; break;
++        case GAMEPAD_AXIS_RIGHT_X: which = SDL_GAMEPAD_AXIS_RIGHTX; break;
++        case GAMEPAD_AXIS_RIGHT_Y: which = SDL_GAMEPAD_AXIS_RIGHTY; break;
++        case GAMEPAD_AXIS_LEFT_TRIGGER: which = SDL_GAMEPAD_AXIS_LEFT_TRIGGER; break;
++        case GAMEPAD_AXIS_RIGHT_TRIGGER: which = SDL_GAMEPAD_AXIS_RIGHT_TRIGGER; break;
++        default:
++            return 0.0f;
++        }
++        const float value = static_cast<float>(SDL_GetGamepadAxis(pad, which));
++        if (axis >= GAMEPAD_AXIS_LEFT_TRIGGER)
++            return value / 32767.0f * 2.0f - 1.0f; // raylib's triggers: -1 released .. 1 full
++        return value < 0.0f ? value / 32768.0f : value / 32767.0f;
++    }
++}
++
++bool ps2HostInit(const char *title, int width, int height)
++{
++    // Gamepads keep working while another window has the focus, as with
++    // raylib (GLFW reads them by polling).
++    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
++    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
++    {
++        std::fprintf(stderr, "[host] SDL_Init failed: %s\n", SDL_GetError());
++        return false;
++    }
++    // Sound on its own: a machine without a sound device still plays.
++    if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
++        std::fprintf(stderr, "[host] no sound (%s)\n", SDL_GetError());
++    // A Vulkan window when the system has Vulkan (a presenter draws into
++    // it); otherwise a plain one for SDL's 2D renderer.
++    g_window = SDL_CreateWindow(title, width, height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_VULKAN);
++    g_vulkanWindow = g_window != nullptr;
++    if (!g_window)
++    {
++        std::fprintf(stderr, "[host] no Vulkan window (%s); a plain window\n", SDL_GetError());
++        g_window = SDL_CreateWindow(title, width, height, SDL_WINDOW_RESIZABLE);
++    }
++    if (!g_window)
++    {
++        std::fprintf(stderr, "[host] SDL_CreateWindow failed: %s\n", SDL_GetError());
++        SDL_Quit();
++        return false;
++    }
++    // Gamepads already connected arrive as SDL_EVENT_GAMEPAD_ADDED events.
++    g_ready.store(true, std::memory_order_release);
++    std::fprintf(stderr, "[host] SDL %d.%d.%d window (video driver %s)\n", SDL_VERSIONNUM_MAJOR(SDL_GetVersion()),
++                 SDL_VERSIONNUM_MINOR(SDL_GetVersion()), SDL_VERSIONNUM_MICRO(SDL_GetVersion()),
++                 SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?");
++    return true;
++}
++
++void ps2HostShutdown()
++{
++    g_ready.store(false, std::memory_order_release);
++    {
++        std::lock_guard<std::mutex> lock(g_padLock);
++        for (SDL_Gamepad *&pad : g_pads)
++        {
++            if (pad)
++                SDL_CloseGamepad(pad);
++            pad = nullptr;
++        }
++    }
++    if (g_window)
++        SDL_DestroyWindow(g_window);
++    g_window = nullptr;
++    SDL_Quit();
++}
++
++SDL_Window *ps2HostWindow()
++{
++    return g_window;
++}
++
++bool ps2HostWindowHasVulkan()
++{
++    return g_vulkanWindow;
++}
++
++bool ps2HostPumpEvents()
++{
++    g_pressed.fill(false);
++    bool open = true;
++    SDL_Event event;
++    while (SDL_PollEvent(&event))
++    {
++        switch (event.type)
++        {
++        case SDL_EVENT_QUIT:
++        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
++            open = false;
++            break;
++        case SDL_EVENT_KEY_DOWN:
++            if (!event.key.repeat && event.key.scancode < SDL_SCANCODE_COUNT)
++                g_pressed[event.key.scancode] = true;
++            break;
++        case SDL_EVENT_GAMEPAD_ADDED:
++            openGamepad(event.gdevice.which);
++            break;
++        case SDL_EVENT_GAMEPAD_REMOVED:
++            closeGamepad(event.gdevice.which);
++            break;
++        default:
++            break;
++        }
++    }
++    return open;
++}
++
++bool ps2HostFullscreen()
++{
++    return g_window && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0;
++}
++
++void ps2HostSetFullscreen(bool fullscreen)
++{
++    if (!g_window)
++        return;
++    SDL_SetWindowFullscreenMode(g_window, nullptr); // borderless at the desktop's resolution
++    SDL_SetWindowFullscreen(g_window, fullscreen);
++}
++
++void ps2HostSetWindowSize(int width, int height)
++{
++    if (!g_window || ps2HostFullscreen())
++        return;
++    SDL_SetWindowSize(g_window, width, height);
++    SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
++}
++
++void ps2HostDrawableSize(int &width, int &height)
++{
++    width = 0;
++    height = 0;
++    if (g_window)
++        SDL_GetWindowSizeInPixels(g_window, &width, &height);
++}
++
++bool ps2HostRumble(int gamepad, float low, float high, uint32_t milliseconds)
++{
++    std::lock_guard<std::mutex> lock(g_padLock);
++    SDL_Gamepad *pad = padAt(gamepad);
++    if (!pad)
++        return false;
++    const auto strength = [](float v) {
++        return static_cast<Uint16>((v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v)) * 65535.0f);
++    };
++    return SDL_RumbleGamepad(pad, strength(low), strength(high), milliseconds);
++}

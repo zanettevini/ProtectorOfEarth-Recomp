@@ -24,14 +24,18 @@ and compile.
 | Ghidra | 12.1.x | the function list |
 | ghidra-emotionengine-reloaded | the same version as Ghidra | PS2 CPU support in Ghidra |
 
-Linux (Ubuntu/Debian): the libraries the PS2Recomp runtime needs for its
-window (raylib):
+Linux (Ubuntu/Debian): the libraries SDL3 needs for the window, the
+gamepads and the sound (SDL3 is downloaded and built by CMake; findings/38):
 
 ```bash
 sudo apt install build-essential cmake ninja-build git python3 unzip \
-    libgl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
-    libxi-dev libasound2-dev libwayland-dev libxkbcommon-dev
+    libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+    libxfixes-dev libxkbcommon-dev libwayland-dev libasound2-dev \
+    libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev
 ```
+
+The picture goes to the window through Vulkan: a Vulkan driver is needed
+(on a machine without one, SDL's own 2D renderer draws instead).
 
 Memory and disk: the generated C++ is ~160 MB in ~20,000 files. The `-O0`
 build used little memory with 2 parallel jobs; with more jobs, watch the
@@ -221,6 +225,8 @@ drawing (`gpu` or `show`); off by default, the game keeps the PS2's
 | `BEN10_WINDOW=1920x1080` | the window's size |
 | `BEN10_FULLSCREEN=1` | starts in borderless fullscreen; **F11** switches at any time |
 | `BEN10_PRESENT_FILTER=nearest` | sharp pixels when the picture is scaled to the window (default: bilinear with super-sampling, nearest without) |
+| `BEN10_VSYNC=0` | the window does not wait for the display's refresh (lower latency, may tear) |
+| `BEN10_PRESENTER=sdl` | SDL's 2D renderer draws the picture instead of the Vulkan presenter (for a machine where the Vulkan presenter misbehaves; the log says which one draws) |
 
 The native renderer (decision D19, findings/34) draws the game's
 primitives as Vulkan triangles at any resolution; it is still being
@@ -234,7 +240,7 @@ built and is off by default:
 | `BEN10_NATIVE_MIP_BIAS=auto` | sharper textures at a higher scale (mip levels chosen as if at the PS2's pixel size) |
 | `BEN10_NATIVE_SHARP=1` | one CRT circuit instead of the game's two-line anti-flicker blend |
 | `BEN10_NATIVE_READBACK=async` | the picture is copied back from the GPU without waiting (shown one VBlank later) |
-| `BEN10_NATIVE_PRESENT=readback` | the picture is copied back to the CPU and uploaded to the window, as before findings/37. Default: the window draws the renderer's image straight from the GPU when its OpenGL can import it (the log says which: `[gs-native] presentation: ...`) |
+| `BEN10_NATIVE_PRESENT=readback` | the picture is copied back to the CPU and uploaded to the window, as before findings/37. Default: the window's Vulkan presenter draws the renderer's image straight from the GPU when both are on the same GPU (the log says which: `[gs-native] presentation: ...`) |
 | `BEN10_NATIVE_PRESENT=gpu` | tries presentation from the GPU even when `gpu-presentation-trial.txt` (left in the working folder by a run that died while trying it) is there |
 | `BEN10_NATIVE_FULL_COLOUR=1` | the 16-bit display buffer keeps full colour (no dithering) |
 

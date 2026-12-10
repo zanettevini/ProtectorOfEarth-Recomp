@@ -45,7 +45,7 @@
 extern "C" bool IsKeyDown(int key);
 namespace
 {
-    constexpr int kRaylibKeyF9 = 298; // KEY_F9 in raylib.h
+    constexpr int kRaylibKeyF9 = 298; // KEY_F9 (raylib's number; the SDL3 host keeps it, ps2_host_sdl3.h)
 }
 
 namespace ben10::gs_async

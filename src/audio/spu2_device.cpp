@@ -2,13 +2,14 @@
 
 #include "spu2_device.h"
 
-#include "raylib.h"
+#include <SDL3/SDL.h> // the host's sound output (SDL3 host, findings/38)
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace ben10::audio
@@ -18,7 +19,7 @@ namespace ben10::audio
         constexpr uint64_t kIopCyclesPerSample = 768u;  // 36.864 MHz / 48 kHz
         constexpr uint64_t kMaxCatchUpFrames = 48000u;  // after a longer gap (a pause), skip ahead
         constexpr size_t kRingFrames = 8192u;           // ~170 ms
-        constexpr int kStreamFrames = 1024;             // raylib buffer: 21 ms, two of them
+        constexpr int kStreamFrames = 1024;             // SDL device buffer: 21 ms
         // The host's audio thread keeps about kTargetFrames queued (50 ms)
         // and plays the samples slightly faster or slower (up to 10%) to
         // stay there: when the game runs a little slow for a few seconds
@@ -28,7 +29,7 @@ namespace ben10::audio
         constexpr double kTargetFrames = 2400.0;
         constexpr double kMaxRateChange = 0.10;
 
-        // Created on first use and never destroyed: raylib's audio thread
+        // Created on first use and never destroyed: SDL's audio thread
         // may still call the stream callback while the program exits.
         struct Device
         {
@@ -53,7 +54,7 @@ namespace ben10::audio
         }
 
         std::atomic<bool> g_started{false};
-        AudioStream g_stream{};
+        SDL_AudioStream *g_stream = nullptr;
 
         // ------------------------------------------------ WAV dump (optional)
         std::mutex g_dumpMutex;
@@ -130,7 +131,7 @@ namespace ben10::audio
             }
         }
 
-        // raylib's audio thread asks for 'frames' stereo 16-bit frames.
+        // Fills 'frames' stereo 16-bit frames for the host (SDL's audio thread).
         void streamCallback(void *buffer, unsigned int frames)
         {
             Device &d = device();
@@ -166,6 +167,21 @@ namespace ben10::audio
                 if (d.readFraction >= 1.0)
                     d.readFraction = 0.0;
             }
+        }
+    }
+
+    namespace
+    {
+        // SDL's audio thread asks for `additional` more bytes of the stream.
+        void SDLCALL sdlStreamCallback(void *, SDL_AudioStream *stream, int additional, int)
+        {
+            static thread_local std::vector<int16_t> buffer;
+            if (additional <= 0)
+                return;
+            const unsigned int frames = static_cast<unsigned int>(additional) / 4u; // 2 channels x 16 bits
+            buffer.resize(size_t(frames) * 2u);
+            streamCallback(buffer.data(), frames);
+            SDL_PutAudioStreamData(stream, buffer.data(), static_cast<int>(frames * 4u));
         }
     }
 
@@ -234,13 +250,18 @@ namespace ben10::audio
             }
         }
 
-        if (IsAudioDeviceReady())
+        if (SDL_WasInit(SDL_INIT_AUDIO) != 0u)
         {
-            SetAudioStreamBufferSizeDefault(kStreamFrames);
-            g_stream = LoadAudioStream(spu2::kSampleRate, 16, 2);
-            SetAudioStreamCallback(g_stream, &streamCallback);
-            PlayAudioStream(g_stream);
-            std::fprintf(stderr, "[spu2] sound output started (48 kHz stereo)\n");
+            // 48 kHz stereo 16-bit, as the chip makes it: SDL converts to the
+            // device's own format if it differs.
+            SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(kStreamFrames).c_str());
+            const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(spu2::kSampleRate)};
+            g_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &sdlStreamCallback, nullptr);
+            if (g_stream && SDL_ResumeAudioStreamDevice(g_stream))
+                std::fprintf(stderr, "[spu2] sound output started (48 kHz stereo, %s)\n",
+                             SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?");
+            else
+                std::fprintf(stderr, "[spu2] no sound output (%s): the SPU2 runs without output\n", SDL_GetError());
         }
         else
         {

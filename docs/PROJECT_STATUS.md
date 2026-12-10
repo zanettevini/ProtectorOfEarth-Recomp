@@ -175,10 +175,12 @@ game) and the [README](../README.md#-going-native) board.
   (AMD) 30 fps at scale 1, 3 (1920x1344) and 4 with 2x2 super-sampling,
   the game never waiting for the GPU. Above 1x, render targets tiled as
   textures were clamped (Heatblast's black hands): fixed on Linux.
-  The picture goes to the window without leaving the GPU when the
-  window's OpenGL can import Vulkan images (findings/37, patch 0105);
-  otherwise it is copied back as before (`BEN10_NATIVE_PRESENT=readback`
-  forces that). Windows untested.
+  The picture goes to the window without leaving the GPU (findings/37):
+  on Windows that held 60 VBlanks a second at 3x with 2x2 anti-aliasing.
+  The window itself is now SDL3 with a Vulkan swapchain instead of
+  raylib's OpenGL (findings/38, patch 0106): keyboard, gamepads and sound
+  also go through SDL; SDL's 2D renderer is the fallback where Vulkan does
+  not work. Linux-tested; Windows untested.
 - Higher resolution and anti-aliasing (findings/32), off by default:
   `BEN10_GS_SSAA=8` draws 1280x896 (twice the PS2's) with anti-aliasing
   through paraLLEl-GS's super-sampling, high-resolution scanout and

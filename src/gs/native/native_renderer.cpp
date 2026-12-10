@@ -637,9 +637,29 @@ namespace ben10::native
 #endif
             }
 
-            bool presentShared(const uint64_t (&regs)[15], uint32_t slotIndex, bool windowReleased,
+            bool presentShared(const uint64_t (&regs)[15], uint32_t slotIndex, intptr_t doneHandle,
                                SharedPicture &out, bool &failed) override
             {
+                // The presenter's done semaphore, imported (Granite's import
+                // consumes the handle).
+                Vulkan::Semaphore done;
+                if (doneHandle != -1 && doneHandle != 0)
+                {
+                    done = m_device->request_semaphore_external(VK_SEMAPHORE_TYPE_BINARY,
+                                                                Vulkan::ExternalHandle::get_opaque_semaphore_handle_type());
+                    Vulkan::ExternalHandle handle;
+                    handle.semaphore_handle_type = Vulkan::ExternalHandle::get_opaque_semaphore_handle_type();
+#ifdef _WIN32
+                    handle.handle = reinterpret_cast<Vulkan::ExternalHandle::NativeHandle>(doneHandle);
+#else
+                    handle.handle = static_cast<Vulkan::ExternalHandle::NativeHandle>(doneHandle);
+#endif
+                    if (!done || !done->import_from_handle(handle))
+                    {
+                        failed = true;
+                        return false;
+                    }
+                }
                 failed = false;
                 out = SharedPicture{};
                 if (slotIndex >= kSharedSlots)
@@ -659,9 +679,10 @@ namespace ben10::native
                     info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
                     info.misc = Vulkan::IMAGE_MISC_EXTERNAL_MEMORY_BIT;
+                    // The old image's memory is the presenter's too (its
+                    // import keeps it alive); its last read is still
+                    // waited for below, before this submission.
                     slot.image = m_device->create_image(info);
-                    slot.done.reset(); // a new image: nothing of the window's to wait for
-                    windowReleased = false;
                     if (!slot.image)
                     {
                         m_device->submit_discard(m_cmd);
@@ -680,19 +701,18 @@ namespace ben10::native
                     out.memoryHandle = handleValue(memory);
                     out.memorySize = slot.image->get_allocation().get_size();
                 }
-                // The window's last sampling of this image comes first.
-                if (windowReleased && slot.done)
-                    m_device->add_wait_semaphore(Vulkan::CommandBuffer::Type::Generic, std::move(slot.done),
+                // The presenter's last read of this slot comes first.
+                if (done)
+                    m_device->add_wait_semaphore(Vulkan::CommandBuffer::Type::Generic, std::move(done),
                                                  VK_PIPELINE_STAGE_2_COPY_BIT, true);
-                slot.done.reset();
                 m_cmd->image_barrier(*slot.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                      VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT,
                                      VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 m_cmd->copy_image(*slot.image, *m_output);
-                // To the window's OpenGL (the external queue family), in the
-                // layout it is told when it waits (GL_LAYOUT_SHADER_READ_ONLY_EXT).
+                // To the presenter's device (the external queue family), in
+                // the layout it samples (it acquires it so).
                 m_cmd->release_image_barrier(*slot.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                             VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
                                              VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 m_device->submit(m_cmd);
                 m_cmd.reset();
@@ -707,17 +727,7 @@ namespace ben10::native
                 }
                 m_device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr, slot.ready.get());
                 const Vulkan::ExternalHandle ready = slot.ready->export_to_handle();
-                // Done: the window signals it; the next copy into this image waits for it.
-                slot.done = m_device->request_semaphore_external(VK_SEMAPHORE_TYPE_BINARY,
-                                                                 Vulkan::ExternalHandle::get_opaque_semaphore_handle_type());
-                if (!slot.done || !handleValid(ready))
-                {
-                    failed = true;
-                    return false;
-                }
-                slot.done->signal_external();
-                const Vulkan::ExternalHandle done = slot.done->export_to_handle();
-                if (!handleValid(done))
+                if (!handleValid(ready))
                 {
                     failed = true;
                     return false;
@@ -725,7 +735,6 @@ namespace ben10::native
                 out.width = outWidth;
                 out.height = outHeight;
                 out.readyHandle = handleValue(ready);
-                out.doneHandle = handleValue(done);
                 ++m_stats.presented;
                 return true;
             }
@@ -1849,7 +1858,6 @@ namespace ben10::native
             {
                 Vulkan::ImageHandle image;
                 Vulkan::Semaphore ready; // kept until the slot is drawn again
-                Vulkan::Semaphore done;
             };
             SharedSlot m_shared[kSharedSlots];
             uint32_t m_readbackIndex = 0;

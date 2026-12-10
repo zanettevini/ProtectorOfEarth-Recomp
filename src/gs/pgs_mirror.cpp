@@ -85,6 +85,7 @@
 #include "gs/pgs_mirror.h"
 #if defined(BEN10_HAS_NATIVE_RENDERER)
 #include "gs/native/native_install.h"
+#include "host/vk_presenter.h"
 #endif
 #include "gs/pgs_view.h"
 
@@ -872,6 +873,10 @@ namespace ben10::pgs_mirror
 
     void apply(PS2Runtime &runtime)
     {
+#if defined(BEN10_HAS_NATIVE_RENDERER)
+        // The window's Vulkan presenter, for every GS mode (findings/38).
+        host::installPresenter(runtime);
+#endif
         (void)setUp(runtime);
     }
 }

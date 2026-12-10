@@ -1,5 +1,10 @@
 # 37. The native renderer's picture shown straight from the GPU
 
+> Superseded in part by findings/38: the window is now SDL3 with a Vulkan
+> swapchain, and the pictures are shared with the window's Vulkan presenter
+> instead of OpenGL. The slots, their states and the trial marker below
+> are unchanged; `gl_present.cpp` was removed.
+
 ## 1. What was seen
 
 With the native renderer (findings/34) at 3x scale, 2x2 anti-aliasing,
@@ -137,8 +142,12 @@ Changed:
   cannot be caught inside the program, so this keeps one crash from
   turning into a game that never starts.
 
-Linux (fallback path) checked again; Windows untested at the time of
-writing.
+Linux (fallback path) checked again. Windows, after this change (AMD
+Radeon RX 6750 XT, 3x scale, 2x2 anti-aliasing, widescreen, 60 fps): the
+shared path ran, every 1-second window of the frame-rate log showed 60
+game frames in 60 VBlanks (longest frame 18-24 ms), the game waited for
+the renderer once per 10 s, and the maintainer reported a large
+improvement over the copy back.
 
 ## 7. Open
 
