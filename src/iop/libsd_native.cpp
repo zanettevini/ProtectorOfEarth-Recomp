@@ -787,6 +787,10 @@ namespace ben10::libsd_native
             }
             g_enabled = true;
             ps2x::iop::registerNativeImportLibrary("libsd", &handle);
+            // No guest module imports libsd in the default native path: CDARB
+            // and ALASD use port code, and interpreted fallbacks are served
+            // by this import handler. Leave LIBSD.IRX only for explicit HLE.
+            ps2x::iop::registerNativeModule("LIBSD.IRX");
             std::fprintf(stderr, "[libsd] native libsd on the port's SPU2 model\n");
         }
     }

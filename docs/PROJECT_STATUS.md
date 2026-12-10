@@ -166,6 +166,12 @@ game) and the [README](../README.md#-going-native) board.
 - Player 2: `BEN10_PLAYER2=1` makes a second host gamepad the controller
   in port 1 (patch 0104); off by default. Untested with real gamepads
   (the Linux test machine has none).
+- Controllers as the port's code (findings/40): libpad answered by
+  `src/iop/pad_native.cpp`, players 1-4 in `src/input/players.cpp` (a
+  base for four players; the game has two), vibration on the gamepad's
+  rumble (findings/39). PADMAN, MCMAN, MCSERV, LIBSD and CDARB IRXs are no
+  longer loaded; SIO2MAN and MTAPMAN still run on the IOP interpreter.
+  Linux: menus, memory card, first level; gamepads untested.
 - A native renderer (decision D19, findings/33-34): the game's
   primitives drawn as Vulkan triangles through Granite at any scale of
   the PS2's resolution (`BEN10_GS_GPU=native`, `BEN10_NATIVE_SCALE`). On

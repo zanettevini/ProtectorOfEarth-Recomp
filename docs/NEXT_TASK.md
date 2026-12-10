@@ -35,9 +35,11 @@ HUD); then the rest of the road to a first release: the whole game from
 start to end (B18 at the third level), saves as files, controller
 options, packaging. Done on Linux: the settings file `ben10_poe.ini`;
 an optional second gamepad for player 2 (`BEN10_PLAYER2`, patch 0104);
-recycled DMA chain buffers for the 60 fps dips (patch 0103). Open for the
-controllers: vibration (raylib's desktop backend has none: SDL3 or
-XInput needed), button remapping. Packaging needs a decision first: the
+recycled DMA chain buffers for the 60 fps dips (patch 0103); vibration
+(findings/39); libpad as the port's code with players 1-4 as a base for
+four players, and five fewer IRXs (findings/40). Open for the
+controllers: button remapping; the game's own four-player logic
+(findings/40 s.5). Packaging needs a decision first: the
 build needs Ghidra's function list of the game (`functions.csv`), which
 is not in the repository (AGENTS.md s.2); every player would have to run
 Ghidra, or the list would have to be published.

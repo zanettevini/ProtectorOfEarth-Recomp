@@ -11,6 +11,8 @@ Today:
 | File | What |
 |---|---|
 | `src/iop/cdarb_native.cpp` | the EE's disc reads through CDARB, done natively from `GAME.WAD` (findings/17 s.7) |
+| `src/iop/pad_native.cpp` | the game's libpad (13 of its 15 functions) as the port's own code, state per port and multitap slot; PADMAN.IRX is not loaded (findings/40); `BEN10_NATIVE_PADMAN=0` for PS2Recomp's stubs |
+| `src/iop/memory_card_modules.cpp` | MCMAN.IRX and MCSERV.IRX not loaded: the memory card is PS2Recomp's handlers on the EE side (findings/40); `BEN10_NATIVE_MCSERV=0` loads them |
 | `src/audio/spu2/` | the port's SPU2 model, library `ben10_spu2` (findings/23): voices, ADPCM, envelope, interpolation, mixing, reverb (findings/24), the cores' PCM input (findings/25); tested by `tests/audio` |
 | `src/audio/spu2_device.h`, `spu2_device.cpp` | the game's one SPU2 behind a lock, played through a 48 kHz SDL audio stream that keeps about 50 ms queued and plays up to 10% faster or slower to stay there (findings/35 s.13); `BEN10_AUDIO_DUMP=<file.wav>` writes the output to a file |
 | `src/audio/spu2_memory.cpp` | the SPU2's 2 MB sound RAM (the model's), filled by the native CDARB |
@@ -40,6 +42,8 @@ Today:
 | `src/overrides/frame_rate_60.cpp` | with `BEN10_60FPS=1`, the levels get the menus' frame-rate settings (flip every VBlank, 1/60 s logic step), and the port's own fallback to 30 fps when the PC cannot keep up (`BEN10_60FPS_FALLBACK=0` turns it off, for tests; findings/35); script waits kept in seconds (s.12) and the ground distance of rising objects halved, so a jump leaves the ground as at 30 (s.14); off by default |
 | `src/overrides/widescreen.cpp` | with `BEN10_WIDESCREEN=1`, the game's own 16:9 mode: its settings flag set where the game reads it, the console's TV type 16:9 (`sceScfGetAspect`), the picture shown at 16:9 and 4:3 movies at 4:3; without it the picture is shown at 4:3 (`BEN10_ASPECT=source` for the pixels' 10:7; findings/36) |
 | `src/overrides/second_player.cpp` | with `BEN10_PLAYER2=1` (settings: `player2 = 1`), a second host gamepad is the controller in port 1 for the game's co-op (patch 0104); off by default |
+| `src/overrides/vibration.cpp` | the game's two motors (`scePadSetActAlign`, `scePadSetActDirect`) on the player's gamepad rumble through SDL3 (findings/39); `BEN10_VIBRATION=0` off |
+| `src/input/players.h`, `players.cpp` | players 1-4: where the game sees each (port, multitap slot), which host gamepad (and the keyboard for player 1) drives it, its DualShock 2 frame and its rumble (findings/40); `BEN10_PLAYERS`, `BEN10_PLAYER<n>_GAMEPAD` |
 | `src/diagnostics/key_log.cpp` | with `BEN10_KEY_LOG` set, logs the mapped keys the host (SDL3) sees as held and the window focus (`[keys] ...`), to diagnose keyboard input (findings/20 s.16); off by default |
 | `src/diagnostics/sample_profiler.cpp` | Windows only: with `BEN10_PROFILE` set (to an output file, or `1` for `profile.txt`), samples the game thread's call stack about every millisecond (`BEN10_PROFILE_THREAD` picks another named thread); `tools/perf/win_profile.py` reads it with the build's `ben10_poe.map` (findings/21 s.7); off by default |
 

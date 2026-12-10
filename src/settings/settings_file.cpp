@@ -75,6 +75,15 @@ namespace ben10::settings
         {"save_folder", "BEN10_SAVE_DIR"},                  // src/saves/save_location.cpp
         {"fps_log", "BEN10_FPS_LOG"},                       // findings/35
         {"player2", "BEN10_PLAYER2"},                       // src/overrides/second_player.cpp
+        {"players", "BEN10_PLAYERS"},                       // src/input/players.cpp: 1-4 controllers
+        {"player1_gamepad", "BEN10_PLAYER1_GAMEPAD"},       // which host gamepad (0-3) each player uses
+        {"player2_gamepad", "BEN10_PLAYER2_GAMEPAD"},
+        {"player3_gamepad", "BEN10_PLAYER3_GAMEPAD"},
+        {"player4_gamepad", "BEN10_PLAYER4_GAMEPAD"},
+        {"vibration", "BEN10_VIBRATION"},                   // src/overrides/vibration.cpp: 0 = off
+        {"vsync", "BEN10_VSYNC"},                           // findings/38: 0 = no wait for the display
+        {"presenter", "BEN10_PRESENTER"},                   // findings/38: sdl = SDL's 2D renderer
+        {"gpu_presentation", "BEN10_NATIVE_PRESENT"},       // findings/37: readback = copy back
     };
 
     const char *kDefaultFile =
@@ -113,6 +122,22 @@ namespace ben10::settings
         "\n"
         "# A second gamepad as player 2's controller (co-op).\n"
         "# player2 = 1\n"
+        "\n"
+        "# Which gamepad (0-3, in the order they were connected) each player uses.\n"
+        "# (players = 3 or 4 prepares two more controllers; the game itself has two.)\n"
+        "# player1_gamepad = 0\n"
+        "# player2_gamepad = 1\n"
+        "\n"
+        "# Controller vibration (on by default; 0 turns it off).\n"
+        "# vibration = 0\n"
+        "\n"
+        "# Wait for the display's refresh (on by default; 0: lower latency, may tear).\n"
+        "# vsync = 0\n"
+        "\n"
+        "# Troubleshooting the picture: sdl draws with SDL's own renderer instead of\n"
+        "# Vulkan; readback copies the native renderer's picture through the CPU.\n"
+        "# presenter = sdl\n"
+        "# gpu_presentation = readback\n"
         "\n"
         "# Where the memory cards are kept (default: saves/ in the game's folder).\n"
         "# save_folder = C:\\Games\\ben10_saves\n";

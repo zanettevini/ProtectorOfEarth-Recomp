@@ -266,7 +266,19 @@ ratio of its pixels instead (10:7 for 640x448). In a window that is not
 `BEN10_PLAYER2=1` makes a second gamepad the controller of player 2 (the
 game's co-op) while it is connected; the keyboard and the first gamepad
 stay with player 1. Off by default: a device the system wrongly reports
-as a gamepad would otherwise join as player 2.
+as a gamepad would otherwise join as player 2. `BEN10_PLAYERS=3` or `4`
+prepares controllers for players 3 and 4 (the game itself has two; a base
+for later, findings/40), and `BEN10_PLAYER<n>_GAMEPAD=<0-3>` picks which
+host gamepad a player uses (in the order they were connected).
+
+The controllers vibrate as the game asks (findings/39); `BEN10_VIBRATION=0`
+turns it off, `BEN10_TRACE_VIBRATION=1` logs it.
+
+The libpad, memory-card, CDARB and LIBSD IRX modules are not loaded: the
+port answers for them (findings/40). For comparisons:
+`BEN10_NATIVE_PADMAN=0` (PS2Recomp's pad stubs and PADMAN.IRX),
+`BEN10_NATIVE_MCSERV=0` (MCMAN and MCSERV), `BEN10_NATIVE_CDARB=0`
+(CDARB.IRX serves the disc reads).
 
 `BEN10_GS_GPU_READBACK=async` takes each picture one VBlank later without
 waiting for the GPU (findings/29). The CPU GS uses paraLLEl-GS's texture

@@ -15,8 +15,7 @@
 //   right away on the PC, straight from game/GAME.WAD into EE memory, and
 //   the completion is delivered exactly as CDARB delivers it: SIF command 0
 //   with the same packet, so the game's own handler runs. No RPC, no IOP
-//   code: the interpreted CDARB module is no longer used for the EE's reads
-//   (it still serves ALASD's audio requests until ALASD is native too).
+//   code: the interpreted CDARB module is no longer used for the EE's reads.
 //
 // Request layout (the EE's "params" struct, a2 of 0x0012C1F8, findings/17 s.5)
 //   +0x00 start sector (absolute disc LSN, in the numbering the game got from
@@ -30,6 +29,14 @@
 //   The callback (a3) and the params pointer itself travel back to the EE in
 //   the completion packet (+0x10 and +0x14).
 //
+// Init (findings/17 s.9): the EE's last RPC to CDARB, function 0 (init,
+// FUN_0012c068), is answered by a native RPC server for the SID with the
+// original's success reply (16 bytes, result 0). With ALASD native too,
+// nothing uses CDARB.IRX any more and it is not loaded.
+//   BEN10_NATIVE_CDARB=0   CDARB.IRX serves everything, as originally
+//   (with BEN10_NATIVE_ALASD=0 or BEN10_NATIVE_LIBSD=0, CDARB.IRX stays
+//   loaded for the interpreted ALASD's CDArb imports)
+//
 // LSN to file: the game keeps the GAME.WAD start LSN at 0x002662E8
 // (findings/16 s.4), so the byte offset in GAME.WAD is
 // (lsn - that LSN) * 2048. This does not depend on how the runtime numbers
@@ -39,6 +46,7 @@
 #include "ps2_runtime_macros.h"
 #include "game_overrides.h"
 #include "../audio/spu2_memory.h"
+#include "ps2x/iop/iop_native_imports.h"
 
 #include <array>
 #include <cstdint>
@@ -72,12 +80,41 @@ namespace
     constexpr uint32_t kDestEe = 0u;
     constexpr uint32_t kDestSpu2 = 2u;     // sceSdVoiceTrans, channel 1
     constexpr uint32_t kDestSpu2Alt = 4u;  // same transfer, another check path
+    constexpr uint32_t kCdarbSid = 0x01212122u;
 
     std::mutex g_mutex;
     // Set BEN10_TRACE_CDARB=1 to log every request (findings/17 s.7).
     const bool g_trace = std::getenv("BEN10_TRACE_CDARB") != nullptr;
     std::ifstream g_wad;
     uint32_t g_nextRequestId = 1u;
+
+    // Replaces CDARB's RPC function 0 (init). The port reads EE disc requests
+    // in nativeQueueRead, the native ALASD reads its streams directly, and
+    // nativeCheckDoor answers function 7, so no other CDARB RPC function is
+    // expected to reach this handler (findings/17 s.4, s.7).
+    bool nativeCdarbRpc(ps2x::iop::NativeImportCall &, uint32_t function,
+                        const std::vector<uint8_t> &send, std::vector<uint8_t> &reply)
+    {
+        if (function != 0u)
+        {
+            std::fprintf(stderr, "[CDARB:native] unexpected RPC function %u (%zu bytes)\n",
+                         function, send.size());
+            return false;
+        }
+
+        // The original's 16-byte reply starts with the init result. Its
+        // success result is zero; the other reply words are unused by the EE.
+        reply.assign(16u, 0u);
+        if (g_trace)
+            std::fprintf(stderr, "[CDARB:native] RPC init function=0 send=%zu reply=16 result=0\n", send.size());
+        return true;
+    }
+
+    bool environmentIsZero(const char *name)
+    {
+        const char *value = std::getenv(name);
+        return value != nullptr && value[0] == '0';
+    }
 
     // Copies into EE RAM through the runtime's own accessor (Ps2FastWrite8,
     // which masks the address to the 32 MB physical range). Hardware and
@@ -201,11 +238,38 @@ namespace
         setReturnS32(ctx, 1);
     }
 
-    void apply(PS2Runtime &runtime)
+    void applyCdarbNative(PS2Runtime &runtime)
     {
+        // The original module also exports CDArb:4 and CDArb:6 for the
+        // interpreted ALASD fallback. Keep its IRX in that comparison mode.
+        const bool nativeAlasd = !environmentIsZero("BEN10_NATIVE_ALASD") &&
+                                 !environmentIsZero("BEN10_NATIVE_LIBSD");
+        const bool nativeCdarb = !environmentIsZero("BEN10_NATIVE_CDARB");
+        if (!nativeCdarb)
+        {
+            std::fprintf(stderr, "[CDARB:native] disabled; CDARB.IRX handles disc RPCs\n");
+            return;
+        }
+
         runtime.replaceFunction(0x0012C1F8u, &nativeQueueRead);
         runtime.replaceFunction(0x0012C2C8u, &nativeCheckDoor);
+
+        // Function 0 is the only remaining EE RPC in the native path. The
+        // native server takes precedence over the guest server (patch 0085).
+        ps2x::iop::registerNativeRpcServer(kCdarbSid, &nativeCdarbRpc);
+
+        if (nativeAlasd)
+        {
+            // With ALASD native, no module imports CDArb exports; its reads
+            // and status check are answered by the port overrides above.
+            ps2x::iop::registerNativeModule("CDARB.IRX");
+            std::fprintf(stderr, "[CDARB:native] serving init RPC; CDARB.IRX is not loaded\n");
+        }
+        else
+        {
+            std::fprintf(stderr, "[CDARB:native] serving init RPC; CDARB.IRX stays loaded for ALASD fallback exports\n");
+        }
     }
 }
 
-PS2_REGISTER_GAME_OVERRIDE("CDARB native EE reads", "SLUS_216.61", 0x00100008u, 0u, &apply);
+PS2_REGISTER_GAME_OVERRIDE("CDARB native EE reads", "SLUS_216.61", 0x00100008u, 0u, &applyCdarbNative);
