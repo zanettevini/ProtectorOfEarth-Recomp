@@ -39,7 +39,9 @@
 //   BEN10_NATIVE_PRESENT=readback the picture is copied back to the CPU
 //                                 and uploaded again, as before findings/37
 //                                 (default: shown straight from the GPU
-//                                 when the window's OpenGL can import it)
+//                                 when the window's OpenGL can import it,
+//                                 unless the last run died trying: see
+//                                 kTrialFile; =gpu tries it anyway)
 //   Defaults: the PS2's picture (AGENTS.md s.6).
 //
 // THREADS
@@ -87,6 +89,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -188,10 +191,25 @@ namespace ben10::native
                 {
                     // First frame: can OpenGL import the renderer's images?
                     std::string why;
+                    std::error_code error;
                     if (!m_gpuWanted)
                         why = "BEN10_NATIVE_PRESENT=readback";
+                    else if (!m_gpuForced && std::filesystem::exists(kTrialFile, error))
+                        why = std::string("the last run stopped while trying presentation from the GPU (") + kTrialFile +
+                              " is there; delete it or set BEN10_NATIVE_PRESENT=gpu to try again)";
                     else if (m_presenter.init(m_sharedDevice, why))
                     {
+                        // The marker stays until enough pictures were shown:
+                        // a driver crash meanwhile leaves it, and the next
+                        // run copies pictures back instead (findings/37 s.6).
+                        if (std::FILE *trial = std::fopen(kTrialFile, "w"))
+                        {
+                            std::fputs("Presentation from the GPU (findings/37) was being tried when the game stopped.\n"
+                                       "While this file exists the picture is copied back to the CPU instead.\n"
+                                       "Delete it, or set BEN10_NATIVE_PRESENT=gpu, to try again.\n",
+                                       trial);
+                            std::fclose(trial);
+                        }
                         std::fprintf(stderr,
                                      "[gs-native] presentation: straight from the GPU (Vulkan images drawn by OpenGL, no "
                                      "copy back%s; BEN10_NATIVE_PRESENT=readback turns it off)\n",
@@ -232,6 +250,13 @@ namespace ben10::native
                         gpuFailed(why);
                         return false;
                     }
+                    if (++m_gpuShown == kTrialPictures)
+                    {
+                        std::error_code error;
+                        std::filesystem::remove(kTrialFile, error);
+                        std::fprintf(stderr, "[gs-native] presentation from the GPU: %u pictures shown, trial passed\n",
+                                     kTrialPictures);
+                    }
                     std::lock_guard<std::mutex> lock(m_pictureLock);
                     releaseDisplayedLocked();
                     m_displayedSlot = take;
@@ -245,6 +270,11 @@ namespace ben10::native
             }
 
         private:
+            // Written (in the working folder) when presentation from the
+            // GPU starts; removed after kTrialPictures pictures.
+            static constexpr const char *kTrialFile = "gpu-presentation-trial.txt";
+            static constexpr uint32_t kTrialPictures = 300;
+
             enum class SlotState
             {
                 Free,
@@ -528,11 +558,14 @@ namespace ben10::native
             int m_publishedSlot = -1;
             int m_displayedSlot = -1;               // window thread writes, under the lock
             bool m_gpuNewest = false;               // the newest picture is a shared one
+            bool m_gpuForced = false;               // BEN10_NATIVE_PRESENT=gpu: ignore the trial marker
+            uint32_t m_gpuShown = 0;                // window thread: pictures taken
             uint64_t m_gpuPresented = 0;
             uint64_t m_gpuDropped = 0;
 
         public:
             void disableGpu() { m_gpuWanted = false; }
+            void forceGpu() { m_gpuForced = true; }
         };
 
         Installation *g_installation = nullptr;
@@ -605,6 +638,8 @@ namespace ben10::native
         runtime.setHostFrameSource(&takePicture, g_installation);
         if (const char *present = std::getenv("BEN10_NATIVE_PRESENT"); present && std::strcmp(present, "readback") == 0)
             g_installation->disableGpu();
+        else if (present && std::strcmp(present, "gpu") == 0)
+            g_installation->forceGpu();
         runtime.setHostGpuFrameSource(&takeGpuPicture, g_installation);
         // A picture larger than the PS2's is scaled to the window
         // bilinearly, and the window opens at up to twice the PS2's size

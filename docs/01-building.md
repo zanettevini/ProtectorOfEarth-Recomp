@@ -235,6 +235,7 @@ built and is off by default:
 | `BEN10_NATIVE_SHARP=1` | one CRT circuit instead of the game's two-line anti-flicker blend |
 | `BEN10_NATIVE_READBACK=async` | the picture is copied back from the GPU without waiting (shown one VBlank later) |
 | `BEN10_NATIVE_PRESENT=readback` | the picture is copied back to the CPU and uploaded to the window, as before findings/37. Default: the window draws the renderer's image straight from the GPU when its OpenGL can import it (the log says which: `[gs-native] presentation: ...`) |
+| `BEN10_NATIVE_PRESENT=gpu` | tries presentation from the GPU even when `gpu-presentation-trial.txt` (left in the working folder by a run that died while trying it) is there |
 | `BEN10_NATIVE_FULL_COLOUR=1` | the 16-bit display buffer keeps full colour (no dithering) |
 
 `BEN10_WINDOW`, `BEN10_FULLSCREEN` and F11 work the same way with it.

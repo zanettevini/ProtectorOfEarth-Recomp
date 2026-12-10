@@ -106,7 +106,41 @@ replaced before the window drew them.
   comparison is then skipped (the log says so) rather than turning the
   path off.
 
-## 6. Open
+## 6. First Windows run: a crash in AMD's OpenGL driver
+
+The first run on Windows (AMD Radeon RX 6750 XT, Adrenalin driver,
+OpenGL 3.3 core context) chose the shared path (`presentation: straight
+from the GPU`) and stopped about a second later: an access violation
+writing near address 0 inside `atio6axx.dll` (AMD's OpenGL driver), on a
+thread the driver starts itself (the stack ends in `KERNEL32` thread
+start, no port code on it).
+
+The likely cause: the code closed each Windows handle (`CloseHandle`)
+right after `glImportMemoryWin32HandleEXT` / `glImportSemaphoreWin32HandleEXT`
+returned, and deleted each imported semaphore right after waiting on or
+signalling it. That is what the specification allows, and what Granite's
+interop test does, but AMD's driver runs OpenGL commands on its own thread
+after the call returns; an object or handle gone by then fits a write near
+a null pointer. Not confirmed: no driver symbols.
+
+Changed:
+
+- every imported object, and its Windows handle, now stays alive until
+  that slot's next picture replaces it (the memory handle until the
+  memory object is deleted; a ready or done semaphore until the slot's
+  next one);
+- a marker file, `gpu-presentation-trial.txt` in the working folder, is
+  written when the shared path starts and removed after 300 pictures. A
+  run that dies before that leaves it, and the next run copies pictures
+  back, with a log line naming the file. Deleting it, or
+  `BEN10_NATIVE_PRESENT=gpu`, tries the shared path again. A driver crash
+  cannot be caught inside the program, so this keeps one crash from
+  turning into a game that never starts.
+
+Linux (fallback path) checked again; Windows untested at the time of
+writing.
+
+## 7. Open
 
 - The window still waits for the monitor's refresh (raylib's swap); the
   game paces itself by VBlanks, not by the window.

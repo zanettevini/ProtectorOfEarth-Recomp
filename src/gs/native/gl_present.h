@@ -51,13 +51,23 @@ namespace ben10::native
         bool deviceChecked() const { return m_deviceChecked; }
 
     private:
+        // Every imported object, and on Windows its handle, stays alive
+        // until the slot's next picture replaces it: AMD's OpenGL driver
+        // works on its own thread after the call returns, and closing a
+        // handle (or deleting a semaphore) right after the import most likely crashed
+        // it (findings/37 s.6).
         struct Slot
         {
             unsigned int texture = 0;
             unsigned int memory = 0;
+            intptr_t memoryHandle = -1; // Windows: kept until the memory object goes
             uint32_t width = 0;
             uint32_t height = 0;
-            intptr_t doneHandle = -1;
+            unsigned int ready = 0;     // the current picture's ready semaphore
+            intptr_t readyHandle = -1;
+            unsigned int done = 0;      // the last signalled done semaphore
+            intptr_t doneOpen = -1;
+            intptr_t doneHandle = -1;   // the current picture's, not imported yet
         };
         Slot m_slots[kSharedSlots];
         bool m_deviceChecked = false;

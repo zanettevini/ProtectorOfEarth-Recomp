@@ -119,18 +119,30 @@ namespace ben10::native
             return false;
         }
 
-        // Imports a semaphore handle (takes ownership of it).
-        GLuint importSemaphore(intptr_t handle)
+        // Imports a semaphore handle. Windows: the handle stays open (the
+        // caller keeps it until the semaphore is deleted); Linux: the
+        // import owns the fd, so `handle` becomes -1.
+        GLuint importSemaphore(intptr_t &handle)
         {
             GLuint semaphore = 0;
             gl.GenSemaphoresEXT(1, &semaphore);
 #ifdef _WIN32
             gl.ImportSemaphoreWin32HandleEXT(semaphore, kHandleTypeOpaqueWin32Ext, reinterpret_cast<void *>(handle));
-            CloseHandle(reinterpret_cast<void *>(handle)); // the import does not keep it
 #else
-            gl.ImportSemaphoreFdEXT(semaphore, kHandleTypeOpaqueFdExt, GLint(handle)); // the import owns the fd
+            gl.ImportSemaphoreFdEXT(semaphore, kHandleTypeOpaqueFdExt, GLint(handle));
+            handle = -1;
 #endif
             return semaphore;
+        }
+
+        // Deletes an imported semaphore a picture later, then its handle.
+        void dropSemaphore(GLuint &semaphore, intptr_t &handle)
+        {
+            if (semaphore)
+                gl.DeleteSemaphoresEXT(1, &semaphore);
+            semaphore = 0;
+            GlPresenter::closeHandle(handle);
+            handle = -1;
         }
     }
 
@@ -271,6 +283,8 @@ namespace ben10::native
                 gl.DeleteMemoryObjectsEXT(1, &slot.memory);
             slot.texture = 0;
             slot.memory = 0;
+            closeHandle(slot.memoryHandle);
+            slot.memoryHandle = -1;
             gl.CreateMemoryObjectsEXT(1, &slot.memory);
             const GLint dedicated = 1; // Granite exports dedicated allocations
             gl.MemoryObjectParameterivEXT(slot.memory, kDedicatedMemoryObjectExt, &dedicated);
@@ -290,9 +304,9 @@ namespace ben10::native
             gl.TexParameteri(kTexture2D, kTextureWrapT, kClampToEdge);
             gl.BindTexture(kTexture2D, GLuint(previous));
 #ifdef _WIN32
-            CloseHandle(reinterpret_cast<void *>(picture.memoryHandle)); // kept by the texture's storage
+            slot.memoryHandle = picture.memoryHandle; // closed when the memory object goes
 #endif
-            picture.memoryHandle = -1;
+            picture.memoryHandle = -1; // Linux: the import owns the fd
             slot.width = picture.width;
             slot.height = picture.height;
             if (!checkError("importing the picture's memory", why))
@@ -304,11 +318,14 @@ namespace ben10::native
             return false;
         }
         // The picture is in the image once its ready semaphore is signalled.
-        const GLuint ready = importSemaphore(picture.readyHandle);
+        // The slot's previous ready semaphore was waited on a whole cycle
+        // ago: deleted now.
+        dropSemaphore(slot.ready, slot.readyHandle);
+        slot.readyHandle = picture.readyHandle;
         picture.readyHandle = -1;
+        slot.ready = importSemaphore(slot.readyHandle);
         const GLenum layout = kLayoutShaderReadOnlyExt;
-        gl.WaitSemaphoreEXT(ready, 0, nullptr, 1, &slot.texture, &layout);
-        gl.DeleteSemaphoresEXT(1, &ready);
+        gl.WaitSemaphoreEXT(slot.ready, 0, nullptr, 1, &slot.texture, &layout);
         closeHandle(slot.doneHandle); // an older picture's, never signalled
         slot.doneHandle = picture.doneHandle;
         picture.doneHandle = -1;
@@ -323,12 +340,13 @@ namespace ben10::native
         if (!validHandle(slot.doneHandle) || !slot.texture)
             return true;
         clearErrors();
-        const GLuint done = importSemaphore(slot.doneHandle);
+        dropSemaphore(slot.done, slot.doneOpen); // the slot's previous one, long signalled
+        slot.doneOpen = slot.doneHandle;
         slot.doneHandle = -1;
+        slot.done = importSemaphore(slot.doneOpen);
         const GLenum layout = kLayoutShaderReadOnlyExt;
-        gl.SignalSemaphoreEXT(done, 0, nullptr, 1, &slot.texture, &layout);
+        gl.SignalSemaphoreEXT(slot.done, 0, nullptr, 1, &slot.texture, &layout);
         gl.Flush(); // the signal reaches the GPU before Vulkan waits for it
-        gl.DeleteSemaphoresEXT(1, &done);
         return checkError("releasing a picture", why);
     }
 }
