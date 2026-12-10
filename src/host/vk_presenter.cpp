@@ -26,11 +26,20 @@
 //   semaphore is signalled after that frame's submission and handed to the
 //   source: the renderer waits on it before its next copy into that image.
 //
+// THE PC SETTINGS MENU
+//   Drawn over the picture, in the same render pass (pc_settings.cpp,
+//   findings/41). Vertical sync is one of its options: set_present_mode
+//   before the frame's begin_frame (the menu's changes are made then).
+//
 // OPTIONS (environment)
 //   BEN10_PRESENTER=sdl   no presenter: SDL's 2D renderer draws the pixels
+//                         (no PC Settings menu either)
 //   BEN10_VSYNC=0         present without waiting for the display (may tear)
 
 #include "host/vk_presenter.h"
+
+#include "host/pc_settings.h"
+#include "settings/live_settings.h"
 
 #include "ps2_host_presenter.h"
 #include "ps2_runtime.h"
@@ -64,6 +73,18 @@ namespace ben10::host
     namespace
     {
         SharedPictureSource *g_source = nullptr;
+        Vulkan::WSI *g_wsi = nullptr; // for the vertical sync applier (window thread)
+
+        // The PC Settings menu's vertical sync (window thread, before
+        // begin_frame: Granite recreates the swapchain at once).
+        bool applyVsync(const std::string &value)
+        {
+            if (!g_wsi)
+                return false;
+            const bool wait = !(value.size() > 0 && value[0] == '0');
+            g_wsi->set_present_mode(wait ? Vulkan::PresentMode::SyncToVBlank : Vulkan::PresentMode::UnlockedMaybeTear);
+            return true;
+        }
 
         Vulkan::ExternalHandle::NativeHandle nativeHandle(intptr_t handle)
         {
@@ -222,6 +243,12 @@ namespace ben10::host
                 std::memcpy(m_identity.luid, features.vk11_props.deviceLUID, sizeof(m_identity.luid));
                 m_identity.luidValid = features.vk11_props.deviceLUIDValid == VK_TRUE;
 
+                g_wsi = m_wsi.get();
+                settings::registerApplier("BEN10_VSYNC", &applyVsync);
+                std::string menuWhy;
+                if (!m_settings.start(window, device, menuWhy))
+                    std::fprintf(stderr, "[pc-settings] no menu: %s\n", menuWhy.c_str());
+
                 std::fprintf(stderr, "[host] presenter: Vulkan on %s, %ux%u, %s\n",
                              device.get_gpu_properties().deviceName, m_platform->get_surface_width(),
                              m_platform->get_surface_height(),
@@ -289,9 +316,13 @@ namespace ben10::host
                     frame.pixels(*frame.runtime, m_pixels, m_pixelWidth, m_pixelHeight))
                     m_pixelsPending = true;
 
+                // The PC Settings menu: input and changes, before the frame.
+                m_settings.update(frame.runtime, frame.linearFilter);
+
                 if (!m_wsi->begin_frame())
                     return false;
                 Vulkan::CommandBufferHandle cmd = device.request_command_buffer();
+                m_settings.upload(device);
 
                 const Vulkan::Image *picture = nullptr;
                 if (m_shownSlot >= 0)
@@ -342,6 +373,8 @@ namespace ben10::host
                     cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
                     cmd->draw(3);
                 }
+                m_settings.render(*cmd, device.get_swapchain_view().get_image().get_width(),
+                                  device.get_swapchain_view().get_image().get_height());
                 cmd->end_render_pass();
                 device.submit(cmd);
 
@@ -358,6 +391,8 @@ namespace ben10::host
                 if (!m_wsi)
                     return;
                 m_wsi->get_device().wait_idle();
+                m_settings.stop();
+                g_wsi = nullptr;
                 for (auto &slot : m_slots)
                     slot.image.reset();
                 m_pixelImage.reset();
@@ -488,6 +523,7 @@ namespace ben10::host
             }
 
             SDL_Window *m_window = nullptr;
+            PcSettings m_settings;
             // The platform outlives the WSI (declared first, destroyed last).
             std::unique_ptr<SdlPlatform> m_platform;
             std::unique_ptr<Vulkan::WSI> m_wsi;

@@ -169,9 +169,21 @@ game) and the [README](../README.md#-going-native) board.
 - Controllers as the port's code (findings/40): libpad answered by
   `src/iop/pad_native.cpp`, players 1-4 in `src/input/players.cpp` (a
   base for four players; the game has two), vibration on the gamepad's
-  rumble (findings/39). PADMAN, MCMAN, MCSERV, LIBSD and CDARB IRXs are no
-  longer loaded; SIO2MAN and MTAPMAN still run on the IOP interpreter.
+  rumble (findings/39). PADMAN, MCMAN, MCSERV, LIBSD, CDARB, SIO2MAN and
+  MTAPMAN IRXs are no longer loaded (findings/40 s.7).
   Linux: menus, memory card, first level; gamepads untested.
+- PC Settings (findings/41): a menu drawn by the Vulkan presenter over the
+  game (Dear ImGui), opened with F1 or the gamepad's Back while paused
+  (the pause state: game object +0x74, set by `ass_PauseTextures`). The
+  options are one list (`src/settings/live_settings.cpp`); fullscreen,
+  vertical sync, picture scaling, the native renderer's resolution,
+  anti-aliasing and mip bias, vibration, the players' gamepads and 60 fps
+  (off/on when on at start) change while the game runs; the rest at the
+  next start. Saved to `ben10_poe.ini` when it closes. Linux: over the
+  title screen, saving; the pause hint, gamepads and Windows untested.
+- The game's menus are strat scripts (findings/42): the bytecode's main
+  opcodes, the pause script's item list and choice switch are known; a
+  real "PC Settings" item in the pause menu is planned (s.5), not done.
 - A native renderer (decision D19, findings/33-34): the game's
   primitives drawn as Vulkan triangles through Granite at any scale of
   the PS2's resolution (`BEN10_GS_GPU=native`, `BEN10_NATIVE_SCALE`). On

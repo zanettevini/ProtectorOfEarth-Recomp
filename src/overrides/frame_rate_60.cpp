@@ -33,7 +33,12 @@
 //   full speed), then tries 60 again (findings/35 s.7). The VIF1 transfers
 //   must also end within a VBlank: with BEN10_60FPS the async VIF1 worker
 //   gets a delivery limit (src/vu/async_vu1_install.cpp, patch 0097).
-//   Without the variable nothing is installed. Logic that counts updates
+//   Without the variable nothing is installed. The PC Settings menu
+//   (findings/41) can turn the option off and on again while the game
+//   runs when it was on at start (suspended: the replacements call the
+//   originals); turned on from off it takes effect at the next start,
+//   because the VIF1 delivery limit and the VBlank slack are chosen at
+//   start. Logic that counts updates
 //   instead of using the time step runs twice as often at 60 (findings/35
 //   s.4); two such places are handled below: script waits (s.12) and the
 //   distance at which a rising object still counts as on the ground (s.14).
@@ -41,8 +46,10 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "game_overrides.h"
+#include "settings/live_settings.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -145,12 +152,20 @@ namespace ben10::frame_rate_60
         }
     }
 
-    // Tools (BEN10_60FPS_SWITCH=<file>): while that file exists, the
-    // levels keep the game's own 30 fps settings, so the same scene can be
-    // compared at 30 and 60 fps in one run (the jump at 60 fps,
-    // findings/35 s.11).
+    // Off and on while the game runs. Once installed (the option on at
+    // start), the override is suspended (its replacements do nothing:
+    // every one of them checks g_sixtyMode or g_suspended):
+    //   - while the PC Settings menu has turned the option off
+    //     (findings/41);
+    //   - tools (BEN10_60FPS_SWITCH=<file>): while that file exists, so the
+    //     same scene can be compared at 30 and 60 fps in one run (the jump
+    //     at 60 fps, findings/35 s.11).
+    // Suspending a level running at 60 fps puts back its own settings (base
+    // 2, 1/30 s); resuming switches the next mode with base 2, as at start.
     std::string g_switchFile;
-    bool g_suspended = false;
+    bool g_fileSuspended = false;
+    std::atomic<bool> g_optionOn{false};
+    bool g_suspended = true; // game thread: the effective state
 
     void tickFunction(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -160,28 +175,31 @@ namespace ben10::frame_rate_60
             if ((ticks++ % 30u) == 0u)
             {
                 std::error_code error;
-                const bool suspend = std::filesystem::exists(g_switchFile, error);
-                if (suspend != g_suspended)
-                {
-                    g_suspended = suspend;
-                    std::fprintf(stderr, "[60fps] %s (BEN10_60FPS_SWITCH)\n", suspend ? "suspended: 30 fps" : "on again");
-                    if (suspend && g_sixtyMode)
-                    {
-                        // Back to the level's own settings: base 2, 1/30 s.
-                        FAST_WRITE32(kBaseInterval, 2u);
-                        const float step = 1.0f / 30.0f;
-                        uint32_t bits;
-                        std::memcpy(&bits, &step, sizeof(bits));
-                        FAST_WRITE32(kTimeStep, bits);
-                        g_sixtyMode = false;
-                    }
-                }
+                const bool exists = std::filesystem::exists(g_switchFile, error);
+                if (exists != g_fileSuspended)
+                    std::fprintf(stderr, "[60fps] %s (BEN10_60FPS_SWITCH)\n", exists ? "suspended: 30 fps" : "on again");
+                g_fileSuspended = exists;
             }
-            if (g_suspended)
+        }
+        const bool suspend = g_fileSuspended || !g_optionOn.load(std::memory_order_relaxed);
+        if (suspend != g_suspended)
+        {
+            g_suspended = suspend;
+            if (suspend && g_sixtyMode)
             {
-                g_original(rdram, ctx, runtime);
-                return;
+                // Back to the level's own settings: base 2, 1/30 s.
+                FAST_WRITE32(kBaseInterval, 2u);
+                const float step = 1.0f / 30.0f;
+                uint32_t bits;
+                std::memcpy(&bits, &step, sizeof(bits));
+                FAST_WRITE32(kTimeStep, bits);
+                g_sixtyMode = false;
             }
+        }
+        if (g_suspended)
+        {
+            g_original(rdram, ctx, runtime);
+            return;
         }
         // A mode with the 30 fps base (2) gets the 60 fps one; checked on
         // every tick, since FUN_0012e808 sets it again when a mode starts.
@@ -334,11 +352,26 @@ namespace ben10::frame_rate_60
         }
     }
 
+    // The PC Settings menu (window thread).
+    bool g_startedOn = false;
+
+    bool applySetting(const std::string &value)
+    {
+        const bool on = !value.empty() && value != "0";
+        if (!g_startedOn)
+            return false; // the delivery limit and slack come at the next start
+        g_optionOn.store(on, std::memory_order_relaxed);
+        std::fprintf(stderr, "[60fps] %s (PC Settings)\n", on ? "on: from the next level mode" : "off: the game's own 30 fps");
+        return true;
+    }
+
     void apply(PS2Runtime &runtime)
     {
         const char *setting = std::getenv("BEN10_60FPS");
-        if (!setting || !*setting || std::strcmp(setting, "0") == 0)
+        g_startedOn = setting && *setting && std::strcmp(setting, "0") != 0;
+        if (!g_startedOn)
             return;
+        g_optionOn.store(true, std::memory_order_relaxed);
         g_original = runtime.lookupFunction(kTickFunction);
         if (!g_original)
         {
@@ -353,6 +386,7 @@ namespace ben10::frame_rate_60
             std::fprintf(stderr, "[60fps] no fallback to 30 fps (BEN10_60FPS_FALLBACK=0, for tests: a slow PC runs in slow motion)\n");
         }
         runtime.replaceFunction(kTickFunction, &tickFunction);
+        settings::registerApplier("BEN10_60FPS", &applySetting);
         g_originalStratUpdate = runtime.lookupFunction(kStratUpdate);
         if (g_originalStratUpdate)
             runtime.replaceFunction(kStratUpdate, &stratUpdate);

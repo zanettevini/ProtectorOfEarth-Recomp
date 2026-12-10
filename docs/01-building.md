@@ -274,6 +274,22 @@ host gamepad a player uses (in the order they were connected).
 The controllers vibrate as the game asks (findings/39); `BEN10_VIBRATION=0`
 turns it off, `BEN10_TRACE_VIBRATION=1` logs it.
 
+**PC Settings** (findings/41): F1, or the gamepad's Back button while the
+game is paused, opens a menu over the game with the options above
+(display, graphics, controls). Most take effect at once; those marked `*`
+at the next start. Closing it writes the changes to `ben10_poe.ini` (the
+previous file stays as `ben10_poe.ini.bak`); an option set in the
+environment (a `.bat` file) still wins at the next start.
+`BEN10_PC_SETTINGS=0` leaves the menu out; `BEN10_TRACE_PC_SETTINGS=1`
+logs the game's pause state. The menu needs the Vulkan presenter (not with
+`BEN10_PRESENTER=sdl`).
+
+For reverse engineering: `BEN10_RAM_DUMP=<folder>` saves the EE RAM to
+`<folder>/ram_<n>.bin` each time a file `<folder>/request` is created
+(`tools/analyzer/ram_diff.py` compares such copies,
+`tools/analyzer/strat_dump.py` lists script bytecode in them; findings/41,
+42). The copies are the game's memory: never commit them.
+
 The libpad, memory-card, CDARB and LIBSD IRX modules are not loaded: the
 port answers for them (findings/40). For comparisons:
 `BEN10_NATIVE_PADMAN=0` (PS2Recomp's pad stubs and PADMAN.IRX),

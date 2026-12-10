@@ -47,6 +47,7 @@ By default the port looks and plays like the PS2 game. Everything below is an op
 | 🎮 **Controllers** | keyboard and any gamepad through SDL3, with vibration; two-player co-op with a second gamepad (`player2 = 1`), and a base for up to four ([findings/39](docs/findings/39-vibration.md), [findings/40](docs/findings/40-controllers-players-iop-modules.md)) |
 | 🪟 **Window** | SDL3 with a Vulkan swapchain, vertical sync, borderless fullscreen with **F11**, any window size ([findings/38](docs/findings/38-sdl3-host-vulkan-presenter.md)) |
 | 💾 **Saves** | memory cards kept as folders on the PC (`save_folder`) |
+| ⚙️ **PC Settings** | a menu over the game (**F1**, or the gamepad's **Back** in the pause menu) that changes these options while playing, most at once, and saves them to `ben10_poe.ini` ([findings/41](docs/findings/41-pc-settings-menu.md)) |
 
 ## 📸 Screenshots
 
@@ -171,6 +172,7 @@ Contributions of any kind are welcome: code, reverse engineering, testing, bug r
 - **[PS2Recomp](https://github.com/ran-j/PS2Recomp)** (ran-j and contributors): the recompiler and runtime this port is built on
 - **[SDL](https://github.com/libsdl-org/SDL)**: the window, keyboard, gamepads and sound
 - **[paraLLEl-GS](https://github.com/Arntzen-Software/parallel-gs)** and **[Granite](https://github.com/Themaister/Granite)** (Hans-Kristian Arntzen and contributors): a Vulkan GS and the Vulkan layer the port's own renderer and window are built on
+- **[Dear ImGui](https://github.com/ocornut/imgui)** (Omar Cornut and contributors): the PC Settings menu's layout and input
 - **[PCSX2](https://github.com/PCSX2/pcsx2)**: the PS2 behaviour reference used by the tests
 - **[PS2SDK](https://github.com/ps2dev/ps2sdk)**: the open-source SDK used to recognise the Sony library functions in the executable
 - **[Mind over Recomp](https://github.com/Maxilure/MindOver-Recomp)** (Maxilure): the model for the organisation, the agent rules and this progress board

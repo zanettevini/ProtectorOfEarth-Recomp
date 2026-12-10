@@ -24,8 +24,11 @@
 //   seconds), so it also stops by itself within two seconds if the game
 //   ever stops sending.
 //
-// OPTIONS (environment, read once)
-//   BEN10_VIBRATION=0        no vibration (settings file: vibration = 0)
+// OPTIONS (environment)
+//   BEN10_VIBRATION=0        no vibration (settings file: vibration = 0);
+//                            the PC Settings menu switches it while the
+//                            game runs (findings/41): the replacements stay
+//                            installed and only the rumble is left out
 //   BEN10_TRACE_VIBRATION=1  logs every call ([vibration] lines)
 //
 // Both replacements return 1, as the stubs did (libpad: the command was
@@ -36,14 +39,17 @@
 #include "game_overrides.h"
 #include "runtime/ps2_memory.h"
 #include "input/players.h"
+#include "settings/live_settings.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 
 namespace ben10::vibration
 {
@@ -67,6 +73,7 @@ namespace ben10::vibration
         std::mutex g_lock;
         std::array<Motors, input::kMaxPlayers> g_players; // per player
         bool g_trace = false;
+        std::atomic<bool> g_enabled{true}; // BEN10_VIBRATION, or the menu
 
         // Six bytes of guest memory at `address` (the runtime's accessor,
         // which masks the address); false when it is not readable.
@@ -91,9 +98,10 @@ namespace ben10::vibration
                 return;
             if (!input::connected(player))
                 return;
-            const float low = static_cast<float>(state.large) / 255.0f; // the large motor
-            const float high = state.small != 0 ? 1.0f : 0.0f;         // the small motor
-            input::rumble(player, low, high, running ? kRumbleMs : 0u);
+            const bool on = g_enabled.load(std::memory_order_relaxed);
+            const float low = on ? static_cast<float>(state.large) / 255.0f : 0.0f; // the large motor
+            const float high = on && state.small != 0 ? 1.0f : 0.0f;               // the small motor
+            input::rumble(player, low, high, running && on ? kRumbleMs : 0u);
             state.sent = true;
             state.lastSend = now;
         }
@@ -141,13 +149,26 @@ namespace ben10::vibration
             setReturnS32(ctx, 1);
         }
 
+        // The PC Settings menu (window thread): on or off from now; turning
+        // it off stops the motors at once.
+        bool applySetting(const std::string &value)
+        {
+            const bool on = !(value.size() > 0 && value[0] == '0');
+            g_enabled.store(on, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(g_lock);
+            for (int player = 0; player < input::kMaxPlayers; ++player)
+                send(player, g_players[size_t(player)], true);
+            return true;
+        }
+
         void apply(PS2Runtime &runtime)
         {
             if (const char *off = std::getenv("BEN10_VIBRATION"); off && off[0] == '0')
             {
+                g_enabled.store(false, std::memory_order_relaxed);
                 std::fprintf(stderr, "[vibration] off (BEN10_VIBRATION=0)\n");
-                return;
             }
+            settings::registerApplier("BEN10_VIBRATION", &applySetting);
             g_trace = std::getenv("BEN10_TRACE_VIBRATION") != nullptr;
             if (!runtime.lookupFunction(kSetActDirect) || !runtime.lookupFunction(kSetActAlign))
             {

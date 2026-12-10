@@ -24,6 +24,7 @@ this project's.
 | [GoogleTest](https://github.com/google/googletest) | automated tests (fetched by CMake) | BSD-3-Clause |
 | [paraLLEl-GS](https://github.com/Arntzen-Software/parallel-gs) (Hans-Kristian Arntzen, Runar Heyer; Arntzen Software AS) | the GS on the GPU through Vulkan compute shaders, only with the CMake option `BEN10_PARALLEL_GS` (fetched by CMake at a pinned commit, not in the repository; docs/findings/27) | LGPL-3.0-or-later |
 | [Granite](https://github.com/Themaister/Granite) (Hans-Kristian Arntzen), with [volk](https://github.com/zeux/volk) and the [Vulkan headers](https://github.com/KhronosGroup/Vulkan-Headers) | paraLLEl-GS's Vulkan layer (same option, fetched the same way) | MIT; MIT; Apache-2.0 |
+| [Dear ImGui](https://github.com/ocornut/imgui) (Omar Cornut and contributors) | the PC Settings menu's layout and input (`src/host/pc_settings.cpp`; core and SDL3 backend, fetched by CMake at a pinned commit, not in the repository; drawn by the port's own Granite code; docs/findings/41) | MIT |
 | [SDL](https://github.com/libsdl-org/SDL) 3 (Sam Lantinga and contributors) | the window, keyboard, gamepads and sound (PS2Recomp's SDL3 host, `patches/ps2recomp/0106-host-sdl3.patch`; fetched by CMake at a pinned commit, not in the repository; docs/findings/38) | Zlib |
 | PS2Recomp's dependencies (ELFIO, toml11, fmt, libdwarf, rabbitizer...) | fetched by PS2Recomp's CMake | each project's own |
 

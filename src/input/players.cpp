@@ -9,10 +9,16 @@
 //   tilt), X or Space = cross, C or Esc = circle, Z or numpad 0 = square,
 //   V or numpad 1 = triangle, Q/E = L1/R1, left/right Shift = L2/R2,
 //   Enter = START, Tab = SELECT.
+//
+// While the PC Settings menu is open (src/host/pc_settings.cpp) every
+// controller reads as released: the menu has the keyboard and gamepads
+// (settings::gameInputBlocked, findings/41). Which gamepad each player
+// uses can change while the game runs (the menu's applier, below).
 
 #include "input/players.h"
 
 #include "ps2_host_backend.h" // IsKeyDown, IsGamepadButtonDown, ps2HostRumble (SDL3 host)
+#include "settings/live_settings.h"
 
 #include <array>
 #include <atomic>
@@ -36,6 +42,35 @@ namespace ben10::input
             int players = 1;
             std::array<int, kMaxPlayers> gamepad = {0, 1, 2, 3};
         };
+
+        // Each player's gamepad as the menu last set it (-1: the start's
+        // value, Options::gamepad). Read by the pad threads, written by the
+        // window thread.
+        std::array<std::atomic<int>, kMaxPlayers> g_gamepadChoice = {-1, -1, -1, -1};
+
+        template <int Player>
+        bool applyGamepad(const std::string &value)
+        {
+            const int g = std::atoi(value.c_str());
+            if (g < 0 || g >= kMaxPlayers)
+                return false;
+            g_gamepadChoice[Player].store(g, std::memory_order_relaxed);
+            return true;
+        }
+
+        // The menu's appliers for the players' gamepads, registered before
+        // main() (the menu exists only later).
+        struct RegisterAppliers
+        {
+            RegisterAppliers()
+            {
+                settings::registerApplier("BEN10_PLAYER1_GAMEPAD", &applyGamepad<0>);
+                settings::registerApplier("BEN10_PLAYER2_GAMEPAD", &applyGamepad<1>);
+                settings::registerApplier("BEN10_PLAYER3_GAMEPAD", &applyGamepad<2>);
+                settings::registerApplier("BEN10_PLAYER4_GAMEPAD", &applyGamepad<3>);
+            }
+        };
+        const RegisterAppliers g_registerAppliers;
 
         int envInt(const char *name, int fallback)
         {
@@ -121,7 +156,8 @@ namespace ben10::input
     {
         if (player < 0 || player >= playerCount())
             return -1;
-        return options().gamepad[size_t(player)];
+        const int chosen = g_gamepadChoice[size_t(player)].load(std::memory_order_relaxed);
+        return chosen >= 0 ? chosen : options().gamepad[size_t(player)];
     }
 
     bool connected(int player)
@@ -141,6 +177,12 @@ namespace ben10::input
         frame[1] = 0x73; // DualShock; the caller sets the mode the game asked for
         frame[4] = frame[5] = frame[6] = frame[7] = 0x80;
         uint16_t buttons = 0xFFFFu;
+        if (settings::gameInputBlocked())
+        {
+            // The PC Settings menu is open: nothing pressed, sticks centred.
+            frame[2] = frame[3] = 0xFF;
+            return true;
+        }
         const auto press = [&buttons](bool down, uint16_t mask) {
             if (down)
                 buttons = static_cast<uint16_t>(buttons & ~mask);

@@ -29,6 +29,8 @@
 //   read when the runtime, the renderer and the game overrides start).
 //   Compiled outside the unity batches (CMakeLists.txt): <windows.h>.
 
+#include "settings/live_settings.h"
+
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -50,41 +52,8 @@ namespace ben10::settings
 {
     namespace fs = std::filesystem;
 
-    constexpr const char *kFileName = "ben10_poe.ini";
-
-    // Short names for the options a player is most likely to change.
-    struct ShortName
-    {
-        const char *name;
-        const char *variable;
-    };
-    constexpr ShortName kShortNames[] = {
-        {"widescreen", "BEN10_WIDESCREEN"},                 // findings/36
-        {"aspect", "BEN10_ASPECT"},                         // findings/36: "source" for the pixels' 10:7
-        {"fps60", "BEN10_60FPS"},                           // findings/35
-        {"fps60_fallback", "BEN10_60FPS_FALLBACK"},         // findings/35: 0 never falls back to 30
-        {"renderer", "BEN10_GS_GPU"},                       // native, gpu (paraLLEl-GS), cpu
-        {"scale", "BEN10_NATIVE_SCALE"},                    // findings/34: resolution as a multiple of 640x448
-        {"antialiasing", "BEN10_NATIVE_SSAA"},              // findings/34
-        {"mip_bias", "BEN10_NATIVE_MIP_BIAS"},              // findings/34: auto = sharper textures at a higher scale
-        {"no_flicker_blur", "BEN10_NATIVE_SHARP"},          // findings/34: one CRT circuit
-        {"full_colour", "BEN10_NATIVE_FULL_COLOUR"},        // findings/34: no 16-bit dithering
-        {"fullscreen", "BEN10_FULLSCREEN"},                 // findings/32
-        {"window", "BEN10_WINDOW"},                         // findings/32: e.g. 1920x1080
-        {"present_filter", "BEN10_PRESENT_FILTER"},         // findings/32: nearest or bilinear
-        {"save_folder", "BEN10_SAVE_DIR"},                  // src/saves/save_location.cpp
-        {"fps_log", "BEN10_FPS_LOG"},                       // findings/35
-        {"player2", "BEN10_PLAYER2"},                       // src/overrides/second_player.cpp
-        {"players", "BEN10_PLAYERS"},                       // src/input/players.cpp: 1-4 controllers
-        {"player1_gamepad", "BEN10_PLAYER1_GAMEPAD"},       // which host gamepad (0-3) each player uses
-        {"player2_gamepad", "BEN10_PLAYER2_GAMEPAD"},
-        {"player3_gamepad", "BEN10_PLAYER3_GAMEPAD"},
-        {"player4_gamepad", "BEN10_PLAYER4_GAMEPAD"},
-        {"vibration", "BEN10_VIBRATION"},                   // src/overrides/vibration.cpp: 0 = off
-        {"vsync", "BEN10_VSYNC"},                           // findings/38: 0 = no wait for the display
-        {"presenter", "BEN10_PRESENTER"},                   // findings/38: sdl = SDL's 2D renderer
-        {"gpu_presentation", "BEN10_NATIVE_PRESENT"},       // findings/37: readback = copy back
-    };
+    // The short names (fullscreen, scale, ...) are the option list's
+    // (live_settings.cpp), shared with the PC Settings menu.
 
     const char *kDefaultFile =
         "# Protector of Earth Recomp: settings.\n"
@@ -92,6 +61,8 @@ namespace ben10::settings
         "# to use it. With every line commented the game runs as on a PS2.\n"
         "# A variable set in the environment (a .bat file) wins over this file.\n"
         "# Any other option: its variable's own name (BEN10_...), see docs/01-building.md.\n"
+        "# In the game, the PC Settings menu (F1, or the gamepad's Back button, in the\n"
+        "# pause menu) changes most of these while playing and saves them here.\n"
         "\n"
         "# The renderer: native (the port's own, any resolution), gpu (paraLLEl-GS), cpu.\n"
         "# renderer = native\n"
@@ -153,29 +124,6 @@ namespace ben10::settings
         return text.substr(begin, end - begin);
     }
 
-    std::string lower(std::string text)
-    {
-        for (char &c : text)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return text;
-    }
-
-    fs::path executableFolder()
-    {
-#ifdef _WIN32
-        std::wstring buffer(32768, L'\0');
-        const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-        if (length == 0 || length >= buffer.size())
-            return {};
-        buffer.resize(length);
-        return fs::path(buffer).parent_path();
-#else
-        std::error_code ec;
-        const fs::path self = fs::read_symlink("/proc/self/exe", ec);
-        return ec ? fs::path() : self.parent_path();
-#endif
-    }
-
     bool variableSet(const char *name)
     {
         const char *value = std::getenv(name);
@@ -193,16 +141,7 @@ namespace ben10::settings
 
     fs::path findFile()
     {
-        std::error_code ec;
-        if (const char *chosen = std::getenv("BEN10_SETTINGS"); chosen && *chosen)
-            return fs::path(chosen);
-        const fs::path here = fs::current_path(ec) / kFileName;
-        if (!ec && fs::is_regular_file(here, ec))
-            return here;
-        const fs::path folder = executableFolder();
-        if (folder.empty())
-            return {};
-        return folder / kFileName;
+        return fs::path(settings::filePath());
     }
 
     void writeDefault(const fs::path &file)
@@ -220,6 +159,13 @@ namespace ben10::settings
 
     void load()
     {
+        // What the environment set before the file: it wins over the file
+        // (the PC Settings menu says so next to these options).
+        for (const settings::Option &option : settings::options())
+        {
+            if (variableSet(option.variable))
+                settings::markFromEnvironment(option.variable);
+        }
         const fs::path file = findFile();
         if (file.empty())
             return;
@@ -255,12 +201,7 @@ namespace ben10::settings
             const std::string value = trim(line.substr(equals + 1));
             if (value.empty())
                 continue;
-            std::string variable;
-            for (const ShortName &shortName : kShortNames)
-            {
-                if (lower(name) == shortName.name)
-                    variable = shortName.variable;
-            }
+            std::string variable = settings::variableForKey(name);
             if (variable.empty() && name.rfind("BEN10_", 0) == 0)
                 variable = name;
             if (variable.empty())

@@ -59,6 +59,12 @@ namespace ben10::native
         std::string scaleFromFile;
     };
 
+    // Another resolution while the game runs (the PC Settings menu,
+    // findings/41): the renderer takes it at its next frame (output scale,
+    // super-sampling factor, mip bias), as BEN10_NATIVE_SCALE_FROM does;
+    // its surfaces start again from GS memory. Any thread.
+    void requestScale(float scale, uint32_t superSampling, float mipBias);
+
     // A picture read back from the GPU, R,G,B,A bytes (alpha in the GS's
     // 0-255 scale, 128 = 1.0).
     struct Picture

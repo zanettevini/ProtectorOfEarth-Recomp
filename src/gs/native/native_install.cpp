@@ -13,7 +13,8 @@
 //     picture to the window through PS2Runtime::setHostFrameSource (patch
 //     0090).
 //
-// OPTIONS (environment, read once)
+// OPTIONS (environment, read once; the PC Settings menu changes the
+// scale, super-sampling and mip bias while the game runs, findings/41)
 //   BEN10_NATIVE_SCALE=<factor>   resolution as a multiple of the PS2's
 //                                 (default 1; 2.5 gives 1600x1120, 3 gives
 //                                 1920x1344)
@@ -71,6 +72,7 @@
 //   to copying pictures back, with a log line saying why.
 
 #include "gs/native/native_install.h"
+#include "settings/live_settings.h"
 
 #include "host/vk_presenter.h"
 
@@ -556,6 +558,31 @@ namespace ben10::native
         }
 
 
+        // BEN10_NATIVE_SCALE, _SSAA and _MIP_BIAS into `options`.
+        void readScale(RendererOptions &options)
+        {
+            if (const char *scale = std::getenv("BEN10_NATIVE_SCALE"); scale && *scale)
+                options.scale = std::max(0.5f, std::min(8.0f, std::strtof(scale, nullptr)));
+            if (const char *ssaa = std::getenv("BEN10_NATIVE_SSAA"); ssaa && *ssaa)
+                options.superSampling = static_cast<uint32_t>(std::clamp(std::atoi(ssaa), 1, 4));
+            // BEN10_NATIVE_MIP_BIAS=<levels> or "auto" (-log2 of the scale:
+            // textures as sharp, relative to the pixels, as on the PS2).
+            if (const char *bias = std::getenv("BEN10_NATIVE_MIP_BIAS"); bias && *bias)
+                options.mipBias = std::strcmp(bias, "auto") == 0
+                                      ? -std::log2(std::max(1.0f, options.scale * float(options.superSampling)))
+                                      : std::strtof(bias, nullptr);
+        }
+
+        // The PC Settings menu changed one of the three (the variable is
+        // already set): the renderer takes the new scale at its next frame.
+        bool applyScale(const std::string &)
+        {
+            RendererOptions options;
+            readScale(options);
+            requestScale(options.scale, options.superSampling, options.mipBias);
+            return true;
+        }
+
         bool envFlag(const char *name)
         {
             const char *value = std::getenv(name);
@@ -572,16 +599,7 @@ namespace ben10::native
             return false;
         }
         RendererOptions options;
-        if (const char *scale = std::getenv("BEN10_NATIVE_SCALE"); scale && *scale)
-            options.scale = std::max(0.5f, std::min(8.0f, std::strtof(scale, nullptr)));
-        if (const char *ssaa = std::getenv("BEN10_NATIVE_SSAA"); ssaa && *ssaa)
-            options.superSampling = static_cast<uint32_t>(std::clamp(std::atoi(ssaa), 1, 4));
-        // BEN10_NATIVE_MIP_BIAS=<levels> or "auto" (-log2 of the scale:
-        // textures as sharp, relative to the pixels, as on the PS2).
-        if (const char *bias = std::getenv("BEN10_NATIVE_MIP_BIAS"); bias && *bias)
-            options.mipBias = std::strcmp(bias, "auto") == 0
-                                  ? -std::log2(std::max(1.0f, options.scale * float(options.superSampling)))
-                                  : std::strtof(bias, nullptr);
+        readScale(options);
         options.mergeCircuits = !envFlag("BEN10_NATIVE_SHARP");
         if (const char *from = std::getenv("BEN10_NATIVE_SCALE_FROM"); from && *from)
         {
@@ -610,6 +628,10 @@ namespace ben10::native
         else if (present && std::strcmp(present, "gpu") == 0)
             g_installation->forceGpu();
         host::setSharedPictureSource(g_installation);
+        // The resolution can change while the game runs (findings/41).
+        settings::registerApplier("BEN10_NATIVE_SCALE", &applyScale);
+        settings::registerApplier("BEN10_NATIVE_SSAA", &applyScale);
+        settings::registerApplier("BEN10_NATIVE_MIP_BIAS", &applyScale);
         // A picture larger than the PS2's is scaled to the window
         // bilinearly, and the window opens at up to twice the PS2's size
         // (BEN10_WINDOW and BEN10_FULLSCREEN override it).

@@ -48,6 +48,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 
 namespace ben10::native
@@ -224,6 +225,21 @@ namespace ben10::native
             return hash;
         }
 
+        // requestScale's request, taken by the renderer's next execute().
+        struct ScaleRequest
+        {
+            std::mutex lock;
+            bool pending = false;
+            float scale = 1.0f;
+            uint32_t superSampling = 1;
+            float mipBias = 0.0f;
+        };
+        ScaleRequest &scaleRequest()
+        {
+            static ScaleRequest request;
+            return request;
+        }
+
         class GraniteRenderer final : public Renderer
         {
         public:
@@ -312,8 +328,9 @@ namespace ben10::native
 
             std::string description() const override { return m_description; }
 
-            // Tools: another scale from now on; the surfaces start again
-            // from GS memory.
+            // Another scale from now on (tools: BEN10_NATIVE_SCALE_FROM; the
+            // PC Settings menu: requestScale); the surfaces start again from
+            // GS memory.
             void switchScale(uint64_t vblank, float scale, uint32_t superSampling, float bias)
             {
                 m_device->wait_idle();
@@ -324,8 +341,7 @@ namespace ben10::native
                 m_scale = m_outputScale * float(m_superSampling);
                 m_lodBias = bias;
                 std::fprintf(stderr,
-                             "[gs-native] VBlank %llu: scale %.2f, super-sampling %ux%u, mip bias %.2f from now on "
-                             "(BEN10_NATIVE_SCALE_FROM)\n",
+                             "[gs-native] VBlank %llu: scale %.2f, super-sampling %ux%u, mip bias %.2f from now on\n",
                              static_cast<unsigned long long>(vblank), m_outputScale, m_superSampling, m_superSampling,
                              m_lodBias);
             }
@@ -363,6 +379,21 @@ namespace ben10::native
                             std::fclose(file);
                         }
                         switchScale(frame.vblank, scale, ssaa, bias);
+                    }
+                }
+                {
+                    // The PC Settings menu: another resolution from now.
+                    ScaleRequest &request = scaleRequest();
+                    std::unique_lock<std::mutex> lock(request.lock);
+                    if (request.pending)
+                    {
+                        request.pending = false;
+                        const float scale = request.scale;
+                        const uint32_t ssaa = request.superSampling;
+                        const float bias = request.mipBias;
+                        lock.unlock();
+                        if (scale != m_outputScale || ssaa != m_superSampling || bias != m_lodBias)
+                            switchScale(frame.vblank, scale, ssaa, bias);
                     }
                 }
                 m_cmd = m_device->request_command_buffer();
@@ -1869,6 +1900,16 @@ namespace ben10::native
 
             Stats m_stats;
         };
+    }
+
+    void requestScale(float scale, uint32_t superSampling, float mipBias)
+    {
+        ScaleRequest &request = scaleRequest();
+        std::lock_guard<std::mutex> lock(request.lock);
+        request.pending = true;
+        request.scale = scale;
+        request.superSampling = superSampling;
+        request.mipBias = mipBias;
     }
 
     std::unique_ptr<Renderer> Renderer::create(const RendererOptions &options, std::string &error)
