@@ -78,7 +78,48 @@ object at `0x01F23810` (script position `0x0087F278`, bank `0x008B9CC0`).
   switch (opcode 0x84) on slot 4 with low 0, high 6, a default and seven
   targets.
 
-## 5. Plan for the real item (not done yet)
+## 5. The choice, the options screen and the strat types (second run)
+
+A second run (pause menu, cursor on the options item, the options screen
+open, cursor moved) gave more of the picture. Addresses again from one
+run.
+
+- **The switch** (opcode 0x84 on slot 4): each table word is a byte
+  offset from the address after that word (the default too). Index 3,
+  the options item: send two messages (one 32-bit id) to the menu strat
+  (slot 8) and the pause strat's helper (slot 3), which hide them; spawn
+  the options screen (`ass_SpawnAfterS` with its strat type); then wait,
+  one frame at a time, while `ass_GetStratAddr` still finds it; then send
+  the two "show" messages and jump to the end of the switch. The
+  default (an index outside 0-6) leads to the code that handles a cancel.
+- **Opcode 0x0A**: slot c = slot a (copy). **0x5B**: slot c += the next
+  word (float). **0x47**: wait (one frame with operands 0xFFFF).
+- **Strat types**: a table of 0x44-byte records, each with the type's
+  name (`PauseMenu`, `Ben10InGameOptionsScreen`, `Menu`,
+  `Ben10OptionsScreenAudio`, `WiiMenuCursor`, `DebugMenu`,
+  `PanelEditor`, ...) at +4 and its code's entry at +8.
+- **The options screen** (`Ben10InGameOptionsScreen`): every frame it
+  sets font 1, text scale 1.4 and draws its title at (-100, -190)
+  (relative to the screen's centre, `ass_DisplayText` centres the text);
+  then font 0 and, for each item, a draw-item subroutine with the index,
+  the cursor, the y (from -85, +35 per item) and a GameText; each
+  "Label: Value" pair is its own GameText (one per value), chosen with a
+  flag. The selected item is drawn larger and in yellow, with a small
+  random/sine flicker of its colour (`ass_RndF`, `ass_SinF`,
+  `ass_DisplayTextCol`). Then scale 1.2 and the button prompt at
+  (90, 142). The drawn text ends up in the frame's text list
+  (`0x00281A50`: position, scale, colour 0x80808080 or yellow 0x80800080,
+  the text).
+- The PS2 RAM between `0x000C0000` and `0x000FFFFF` stayed zero in every
+  copy: neither the game nor the runtime's kernel area
+  (`0x00020000`-`0x0007FFFF`, `ps2_kernel_ram.h`) uses it. A place for the
+  port's own script blocks and GameText objects.
+
+## 6. Plan for the real item (in progress)
+
+Revised with s.5: the screen is the port's own, drawn every frame with
+the game's own text functions and the options screen's parameters, so it
+looks like the game's.
 
 1. Detect the pause script once its pack is loaded (the add-item and
    switch sequences, found by pattern, not by address).
@@ -89,14 +130,19 @@ object at `0x01F23810` (script position `0x0087F278`, bank `0x008B9CC0`).
    then `slot15 = 7; slot16 = the new GameText; call add-item`, and a jump
    over the rest of the replaced words.
 4. The choice: index 7 is outside the switch (high 6), so it takes the
-   default. Point the default's offset at a block of the port's that calls
-   a native function of the port (bound to one of the empty `ass_Pc*`
-   addresses, so the call goes through the game's own native-call
-   opcode), which opens the PC Settings screen; the block waits while it
-   is open, then goes where the options item goes when its screen
-   closes (to be read), so the pause menu comes back.
-5. Still to learn: what the default case does today, the code after the
-   options item, the menu strat's handling of the array (count, gaps,
-   cursor wrap), where free guest memory for the blocks can come from
-   (the game's heap or a range the runtime does not use), and when to
-   patch (the pack is loaded at level start).
+   default. The default's offset points at a block of the port's: a
+   switch on slot 4 (7: the port's case; anything else: the original
+   default, through the switch's 32-bit offset). The port's case is the
+   options case with the spawn and wait replaced by a loop that calls a
+   native function of the port every frame (bound to one of the empty
+   `ass_Pc*` addresses, so the call goes through the game's own
+   native-call opcode) until it returns 0, then the same "show" messages
+   and the far jump to the end of the switch.
+5. That native function draws the PC Settings screen like the options
+   screen (s.5: title, "Label: Value" items, the selected one yellow and
+   larger, the prompt), reads the controller, changes the options
+   (`settings::change`) and saves them when the screen closes.
+6. Still to learn: the options screen's top and bottom bars (drawn by
+   another strat or panels), its sounds, its left/right handling, the
+   menu strat's array handling (gaps, cursor wrap), and when to patch
+   (the pack is loaded at level start).
