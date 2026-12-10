@@ -10,10 +10,9 @@
 //   V or numpad 1 = triangle, Q/E = L1/R1, left/right Shift = L2/R2,
 //   Enter = START, Tab = SELECT.
 //
-// While the PC Settings menu is open (src/host/pc_settings.cpp) every
-// controller reads as released: the menu has the keyboard and gamepads
-// (settings::gameInputBlocked, findings/41). Which gamepad each player
-// uses can change while the game runs (the menu's applier, below).
+// Which gamepad each player uses can change while the game runs (the PC
+// Settings screen, findings/41, 44: the applier below). The screen itself
+// reads player 1's controller through read().
 
 #include "input/players.h"
 
@@ -177,12 +176,6 @@ namespace ben10::input
         frame[1] = 0x73; // DualShock; the caller sets the mode the game asked for
         frame[4] = frame[5] = frame[6] = frame[7] = 0x80;
         uint16_t buttons = 0xFFFFu;
-        if (settings::gameInputBlocked())
-        {
-            // The PC Settings menu is open: nothing pressed, sticks centred.
-            frame[2] = frame[3] = 0xFF;
-            return true;
-        }
         const auto press = [&buttons](bool down, uint16_t mask) {
             if (down)
                 buttons = static_cast<uint16_t>(buttons & ~mask);

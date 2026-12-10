@@ -49,36 +49,36 @@ namespace ben10::settings
             static const std::vector<Option> list = {
                 // Display
                 {"fullscreen", "BEN10_FULLSCREEN", "Display", "Fullscreen", "Borderless, at the desktop's resolution (F11 also switches)", "0", kOnOff},
-                {"vsync", "BEN10_VSYNC", "Display", "Vertical sync", "Off: lower latency, the picture may tear", "1", kOnOffDefaultOn},
-                {"present_filter", "BEN10_PRESENT_FILTER", "Display", "Picture scaling", "How the picture is stretched to the window", "auto",
-                 {{"auto", "Automatic"}, {"nearest", "Sharp (nearest)"}, {"linear", "Smooth (bilinear)"}}},
-                {"widescreen", "BEN10_WIDESCREEN", "Display", "Widescreen 16:9", "The game's own 16:9 mode", "0", kOnOff},
-                {"fps60", "BEN10_60FPS", "Display", "60 frames per second", "The levels at 60 fps (30 when the PC cannot keep up)", "0", kOnOff},
+                {"vsync", "BEN10_VSYNC", "Display", "Vertical Sync", "Off: lower latency, the picture may tear", "1", kOnOffDefaultOn},
+                {"present_filter", "BEN10_PRESENT_FILTER", "Display", "Picture", "How the picture is stretched to the window", "auto",
+                 {{"auto", "Automatic"}, {"nearest", "Sharp"}, {"linear", "Smooth"}}},
+                {"widescreen", "BEN10_WIDESCREEN", "Display", "Widescreen", "The game's own 16:9 mode", "0", kOnOff},
+                {"fps60", "BEN10_60FPS", "Display", "60 FPS", "The levels at 60 fps (30 when the PC cannot keep up)", "0", kOnOff},
                 {"aspect", "BEN10_ASPECT", "Display", nullptr, nullptr, "", {}},
                 {"window", "BEN10_WINDOW", "Display", nullptr, nullptr, "", {}},
                 {"fps60_fallback", "BEN10_60FPS_FALLBACK", "Display", nullptr, nullptr, "", {}},
                 {"fps_log", "BEN10_FPS_LOG", "Display", nullptr, nullptr, "", {}},
                 // Graphics
                 {"renderer", "BEN10_GS_GPU", "Graphics", "Renderer", "Native: any resolution. paraLLEl-GS: as the PS2 draws", "gpu",
-                 {{"native", "Native"}, {"gpu", "paraLLEl-GS"}, {"cpu", "CPU (slow)"}}},
-                {"scale", "BEN10_NATIVE_SCALE", "Graphics", "Resolution", "Native renderer: a multiple of the PS2's 640x448, or the screen's", "1",
-                 {{"screen", "Screen (pixel for pixel)"}, {"1", "1x (640x448)"}, {"2", "2x (1280x896)"}, {"3", "3x (1920x1344)"}, {"4", "4x (2560x1792)"},
-                  {"6", "6x (3840x2688)"}}},
-                {"antialiasing", "BEN10_NATIVE_SSAA", "Graphics", "Anti-aliasing", "Native renderer: draws larger and averages", "1",
+                 {{"native", "Native"}, {"gpu", "paraLLEl-GS"}, {"cpu", "CPU"}}},
+                {"scale", "BEN10_NATIVE_SCALE", "Graphics", "Resolution", "Native renderer: the screen's, or a multiple of the PS2's 640x448", "1",
+                 {{"screen", "Screen"}, {"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"4", "4x"}, {"6", "6x"}}},
+                {"antialiasing", "BEN10_NATIVE_SSAA", "Graphics", "Anti-Aliasing", "Native renderer: draws larger and averages", "1",
                  {{"1", "Off"}, {"2", "2x2"}, {"4", "4x4"}}},
-                {"mip_bias", "BEN10_NATIVE_MIP_BIAS", "Graphics", "Sharper textures", "Native renderer: at a higher resolution", "0",
+                {"mip_bias", "BEN10_NATIVE_MIP_BIAS", "Graphics", "Sharp Textures", "Native renderer: at a higher resolution", "0",
                  {{"0", "Off"}, {"auto", "On"}}},
-                {"no_flicker_blur", "BEN10_NATIVE_SHARP", "Graphics", "No anti-flicker blur", "Native renderer", "0", kOnOff},
-                {"full_colour", "BEN10_NATIVE_FULL_COLOUR", "Graphics", "Full colour", "Native renderer: no 16-bit dithering", "0", kOnOff},
+                {"no_flicker_blur", "BEN10_NATIVE_SHARP", "Graphics", "Anti-Flicker", "Native renderer: the PS2's blend of two lines", "0",
+                 {{"0", "On"}, {"1", "Off"}}},
+                {"full_colour", "BEN10_NATIVE_FULL_COLOUR", "Graphics", "Full Colour", "Native renderer: no 16-bit dithering", "0", kOnOff},
                 {"presenter", "BEN10_PRESENTER", "Graphics", nullptr, nullptr, "", {}},
                 {"gpu_presentation", "BEN10_NATIVE_PRESENT", "Graphics", nullptr, nullptr, "", {}},
                 // Controls
                 {"vibration", "BEN10_VIBRATION", "Controls", "Vibration", nullptr, "1", kOnOffDefaultOn},
-                {"player2", "BEN10_PLAYER2", "Controls", "Second player", "A second gamepad as player 2's controller (co-op)", "0", kOnOff},
-                {"player1_gamepad", "BEN10_PLAYER1_GAMEPAD", "Controls", "Player 1's gamepad", "In the order they were connected", "0",
-                 {{"0", "Gamepad 1"}, {"1", "Gamepad 2"}, {"2", "Gamepad 3"}, {"3", "Gamepad 4"}}},
-                {"player2_gamepad", "BEN10_PLAYER2_GAMEPAD", "Controls", "Player 2's gamepad", "In the order they were connected", "1",
-                 {{"0", "Gamepad 1"}, {"1", "Gamepad 2"}, {"2", "Gamepad 3"}, {"3", "Gamepad 4"}}},
+                {"player2", "BEN10_PLAYER2", "Controls", "Second Player", "A second gamepad as player 2's controller (co-op)", "0", kOnOff},
+                {"player1_gamepad", "BEN10_PLAYER1_GAMEPAD", "Controls", "Player 1 Pad", "In the order they were connected", "0",
+                 {{"0", "Pad 1"}, {"1", "Pad 2"}, {"2", "Pad 3"}, {"3", "Pad 4"}}},
+                {"player2_gamepad", "BEN10_PLAYER2_GAMEPAD", "Controls", "Player 2 Pad", "In the order they were connected", "1",
+                 {{"0", "Pad 1"}, {"1", "Pad 2"}, {"2", "Pad 3"}, {"3", "Pad 4"}}},
                 {"players", "BEN10_PLAYERS", "Controls", nullptr, nullptr, "", {}},
                 {"player3_gamepad", "BEN10_PLAYER3_GAMEPAD", "Controls", nullptr, nullptr, "", {}},
                 {"player4_gamepad", "BEN10_PLAYER4_GAMEPAD", "Controls", nullptr, nullptr, "", {}},
@@ -92,7 +92,6 @@ namespace ben10::settings
         // order relative to this file's: the containers are made on first
         // use; the mutex and the atomic are constant-initialised.
         std::mutex g_lock;
-        std::atomic<bool> g_inputBlocked{false};
 
         std::map<std::string, Applier> &appliers()
         {
@@ -352,16 +351,6 @@ namespace ben10::settings
     bool automaticFilter()
     {
         return g_automaticLinear.load(std::memory_order_relaxed);
-    }
-
-    void setGameInputBlocked(bool blocked)
-    {
-        g_inputBlocked.store(blocked, std::memory_order_relaxed);
-    }
-
-    bool gameInputBlocked()
-    {
-        return g_inputBlocked.load(std::memory_order_relaxed);
     }
 
     std::string variableForKey(const std::string &key)

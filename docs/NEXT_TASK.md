@@ -37,12 +37,12 @@ options, packaging. Done on Linux: the settings file `ben10_poe.ini`;
 an optional second gamepad for player 2 (`BEN10_PLAYER2`, patch 0104);
 recycled DMA chain buffers for the 60 fps dips (patch 0103); vibration
 (findings/39); libpad as the port's code with players 1-4 as a base for
-four players, and five fewer IRXs (findings/40); the PC Settings menu
-over the game (findings/41). **Now (Linux, no PC needed):** a real "PC
-Settings" item in the game's pause menu by patching the loaded pause
-script (findings/42 s.5): read the options item's code and the switch's
-default, the menu strat's array handling, find guest memory for the
-port's blocks, then patch and test. Open for the
+four players, and five fewer IRXs (findings/40); "PC Settings" as a real
+item of the game's pause menu with a screen in the game's style, its
+bars and sounds; the ImGui menu over the game removed (findings/42, 44).
+**Now (Windows):** `build-clang.bat`, then in a level: pause, "PC
+Settings", each section, a change, "Accept Settings", and Triangle out;
+with a gamepad too. Open for the
 controllers: button remapping; the game's own four-player logic
 (findings/40 s.5). Packaging needs a decision first: the
 build needs Ghidra's function list of the game (`functions.csv`), which

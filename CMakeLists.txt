@@ -452,9 +452,7 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
                 "present_vert|present.vert|kPresentVert|"
                 "present_frag|present.frag|kPresentFrag|"
                 "blit_vert|host:blit.vert|kBlitVert|"
-                "blit_frag|host:blit.frag|kBlitFrag|"
-                "overlay_vert|host:overlay.vert|kOverlayVert|"
-                "overlay_frag|host:overlay.frag|kOverlayFrag|")
+                "blit_frag|host:blit.frag|kBlitFrag|")
             string(REPLACE "|" ";" parts "${spec}")
             list(GET parts 0 out_name)
             list(GET parts 1 source)
@@ -477,28 +475,13 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
             list(APPEND BEN10_NATIVE_SHADER_HEADERS "${out_file}")
         endforeach()
         add_custom_target(ben10_native_shaders DEPENDS ${BEN10_NATIVE_SHADER_HEADERS})
-        # Dear ImGui (MIT, CREDITS.md) draws the PC Settings menu
-        # (src/host/pc_settings.cpp, findings/41): its core and its SDL3
-        # input backend; the drawing is the port's own (Granite).
-        FetchContent_Declare(ben10_imgui
-            GIT_REPOSITORY https://github.com/ocornut/imgui.git
-            GIT_TAG        01380c579715e62fb9a8d6ec0502c4ea83bfde6e # v1.92.9
-            SOURCE_SUBDIR  no-cmake-here)
-        FetchContent_MakeAvailable(ben10_imgui)
         add_library(ben10_native STATIC
             "${CMAKE_SOURCE_DIR}/src/host/vk_presenter.cpp"
-            "${CMAKE_SOURCE_DIR}/src/host/pc_settings.cpp"
-            "${ben10_imgui_SOURCE_DIR}/imgui.cpp"
-            "${ben10_imgui_SOURCE_DIR}/imgui_draw.cpp"
-            "${ben10_imgui_SOURCE_DIR}/imgui_tables.cpp"
-            "${ben10_imgui_SOURCE_DIR}/imgui_widgets.cpp"
-            "${ben10_imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
             "${CMAKE_SOURCE_DIR}/src/gs/native/native_install.cpp"
             "${CMAKE_SOURCE_DIR}/src/gs/native/native_recorder.cpp"
             "${CMAKE_SOURCE_DIR}/src/gs/native/native_renderer.cpp")
         add_dependencies(ben10_native ben10_native_shaders)
-        target_include_directories(ben10_native PRIVATE "${CMAKE_SOURCE_DIR}/src" "${BEN10_NATIVE_SHADER_OUT}"
-            "${ben10_imgui_SOURCE_DIR}")
+        target_include_directories(ben10_native PRIVATE "${CMAKE_SOURCE_DIR}/src" "${BEN10_NATIVE_SHADER_OUT}")
         target_link_libraries(ben10_native PRIVATE granite-vulkan ps2_runtime ben10_settings)
         if(WIN32)
             # Granite's headers can bring in <windows.h>: without NOMINMAX

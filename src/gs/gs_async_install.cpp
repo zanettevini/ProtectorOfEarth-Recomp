@@ -22,6 +22,7 @@
 //   With BEN10_GS_RECORD=<file> the backend is wrapped in the GS command
 //   recorder (gs_record.h) for tools/gs_replay.
 
+#include "settings/live_settings.h"
 #include "ps2_runtime.h"
 #include "game_overrides.h"
 #include "runtime/gs/gs_frontend.h"
@@ -63,8 +64,31 @@ namespace ben10::gs_async
         // toggles it), BEN10_PRESENT_FILTER=linear|nearest overrides how the
         // picture is scaled to the window (pgs_mirror picks linear for
         // super-sampled pictures).
+        // The PC Settings screen's window options (findings/41): both are
+        // requests the window thread applies, so any thread may change them.
+        PS2Runtime *g_windowRuntime = nullptr;
+        bool applyFullscreen(const std::string &value)
+        {
+            if (!g_windowRuntime)
+                return false;
+            g_windowRuntime->setHostFullscreen(!value.empty() && value != "0");
+            return true;
+        }
+        bool applyFilter(const std::string &value)
+        {
+            if (!g_windowRuntime)
+                return false;
+            // "auto": what the GS mode picked (settings::automaticFilter).
+            const bool linear = value == "auto" ? settings::automaticFilter() : (value == "linear" || value == "bilinear");
+            g_windowRuntime->setPresentationFilter(linear);
+            return true;
+        }
+
         void configureWindow(PS2Runtime &runtime)
         {
+            g_windowRuntime = &runtime;
+            settings::registerApplier("BEN10_FULLSCREEN", &applyFullscreen);
+            settings::registerApplier("BEN10_PRESENT_FILTER", &applyFilter);
             if (const char *size = std::getenv("BEN10_WINDOW"); size && *size)
             {
                 int width = 0, height = 0;

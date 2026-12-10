@@ -53,7 +53,7 @@ namespace ben10::settings
     namespace fs = std::filesystem;
 
     // The short names (fullscreen, scale, ...) are the option list's
-    // (live_settings.cpp), shared with the PC Settings menu.
+    // (live_settings.cpp), shared with the in-game PC Settings screen.
 
     const char *kDefaultFile =
         "# Protector of Earth Recomp: settings.\n"
@@ -61,8 +61,8 @@ namespace ben10::settings
         "# to use it. With every line commented the game runs as on a PS2.\n"
         "# A variable set in the environment (a .bat file) wins over this file.\n"
         "# Any other option: its variable's own name (BEN10_...), see docs/01-building.md.\n"
-        "# In the game, the PC Settings menu (F1, or the gamepad's Back button, in the\n"
-        "# pause menu) changes most of these while playing and saves them here.\n"
+        "# In the game, \"PC Settings\" in the pause menu changes most of these while\n"
+        "# playing and saves them here.\n"
         "\n"
         "# The renderer: native (the port's own, any resolution), gpu (paraLLEl-GS), cpu.\n"
         "# renderer = native\n"
@@ -160,7 +160,8 @@ namespace ben10::settings
     void load()
     {
         // What the environment set before the file: it wins over the file
-        // (the PC Settings menu says so next to these options).
+        // (marked: settings::fromEnvironment; at the next start the
+        // environment wins again over a value the PC Settings screen saved).
         for (const settings::Option &option : settings::options())
         {
             if (variableSet(option.variable))

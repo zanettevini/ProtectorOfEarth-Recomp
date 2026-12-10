@@ -275,15 +275,18 @@ host gamepad a player uses (in the order they were connected).
 The controllers vibrate as the game asks (findings/39); `BEN10_VIBRATION=0`
 turns it off, `BEN10_TRACE_VIBRATION=1` logs it.
 
-**PC Settings** (findings/41): F1, or the gamepad's Back button while the
-game is paused, opens a menu over the game with the options above
-(display, graphics, controls). Most take effect at once; those marked `*`
-at the next start. Closing it writes the changes to `ben10_poe.ini` (the
-previous file stays as `ben10_poe.ini.bak`); an option set in the
-environment (a `.bat` file) still wins at the next start.
-`BEN10_PC_SETTINGS=0` leaves the menu out; `BEN10_TRACE_PC_SETTINGS=1`
-logs the game's pause state. The menu needs the Vulkan presenter (not with
-`BEN10_PRESENTER=sdl`).
+**PC Settings** (findings/44): the game's pause menu has one more item,
+"PC Settings", after "Options". It opens a screen in the game's own style
+(its font, layout, sounds and green bars) with the options above in three
+sections: Display, Graphics, Controls. Up/down choose, left/right (or
+Cross) change a value, Cross opens a section, Triangle goes back. Most
+options take effect at once; the others at the next start (the screen
+says so). "Accept Settings" writes the changes to `ben10_poe.ini` (the
+previous file stays as `ben10_poe.ini.bak`); Triangle on the first page
+leaves and puts the values back. An option set in the environment (a
+`.bat` file) still wins at the next start. `BEN10_PAUSE_PC_SETTINGS=0`
+leaves the pause menu as it is; `BEN10_TRACE_PAUSE_PC_SETTINGS=1` logs the
+patch.
 
 For reverse engineering: `BEN10_RAM_DUMP=<folder>` saves the EE RAM to
 `<folder>/ram_<n>.bin` each time a file `<folder>/request` is created

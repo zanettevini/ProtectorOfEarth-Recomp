@@ -1,5 +1,11 @@
 # 41. The PC Settings menu and the game's pause state
 
+> **Superseded** by [44](44-pc-settings-in-the-pause-menu.md): the menu
+> drawn over the game with Dear ImGui (s.3), its F1/Back keys and the
+> input block were removed; the options are now a screen of the game
+> itself, opened from a real item of the pause menu. The pause state
+> (s.2), the options list (s.4) and the saving still hold.
+
 ## 1. What was asked
 
 The port's options (resolution, vertical sync, vibration, ...) are

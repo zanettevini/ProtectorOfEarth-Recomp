@@ -1,6 +1,6 @@
 // live_settings.h: the port's options as one list, changed while the game
-// runs (the PC Settings menu, src/host/pc_settings.cpp) and saved to
-// ben10_poe.ini (findings/41).
+// runs (the in-game PC Settings screen, src/menus/pc_settings_screen.cpp)
+// and saved to ben10_poe.ini (findings/41, 44).
 //
 // WHAT IT IS FOR
 //   Every option is an environment variable (BEN10_*), read by the part
@@ -15,8 +15,6 @@
 //       win over the file;
 //     - saving: the file's own lines are kept, an option's line is
 //       replaced (or added);
-//     - a flag that keeps the game's controllers neutral while the menu
-//       has the keyboard and gamepads.
 //
 // Its own small library (ben10_settings, CMakeLists.txt): the game and the
 // window's presenter (ben10_native) both use it.
@@ -62,8 +60,10 @@ namespace ben10::settings
     bool change(const Option &option, const std::string &value);
 
     // A part of the port that can change `variable` while the game runs.
-    // Called on the window thread (the menu's); the function returns true
-    // when it took the value. A later registration replaces an earlier one.
+    // Called on the game thread (the PC Settings screen runs inside a native
+    // call of the pause script), so an applier that touches the window or
+    // the renderer hands the value over (an atomic, a deferred request);
+    // the function returns true when it took the value. A later registration replaces an earlier one.
     using Applier = bool (*)(const std::string &value);
     void registerApplier(const char *variable, Applier applier);
     bool live(const Option &option);
@@ -91,10 +91,6 @@ namespace ben10::settings
     void setAutomaticFilter(bool linear);
     bool automaticFilter();
 
-    // While true the game's controllers read as released (players.cpp):
-    // the PC Settings menu has the keyboard and gamepads.
-    void setGameInputBlocked(bool blocked);
-    bool gameInputBlocked();
 
     // Short name -> variable, for the file's parser ("" when unknown).
     std::string variableForKey(const std::string &key);

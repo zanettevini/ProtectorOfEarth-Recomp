@@ -26,19 +26,16 @@
 //   semaphore is signalled after that frame's submission and handed to the
 //   source: the renderer waits on it before its next copy into that image.
 //
-// THE PC SETTINGS MENU
-//   Drawn over the picture, in the same render pass (pc_settings.cpp,
-//   findings/41). Vertical sync is one of its options: set_present_mode
-//   before the frame's begin_frame (the menu's changes are made then).
+// VERTICAL SYNC WHILE THE GAME RUNS
+//   The PC Settings screen (src/menus/, findings/41, 44) can switch it: the
+//   request is applied with set_present_mode before the next begin_frame.
 //
 // OPTIONS (environment)
 //   BEN10_PRESENTER=sdl   no presenter: SDL's 2D renderer draws the pixels
-//                         (no PC Settings menu either)
 //   BEN10_VSYNC=0         present without waiting for the display (may tear)
 
 #include "host/vk_presenter.h"
 
-#include "host/pc_settings.h"
 #include "settings/live_settings.h"
 
 #include "ps2_host_presenter.h"
@@ -52,6 +49,7 @@
 #include "blit_frag.h"
 #include "blit_vert.h"
 
+#include <atomic>
 #include <cmath>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -77,14 +75,16 @@ namespace ben10::host
         Vulkan::WSI *g_wsi = nullptr; // for the vertical sync applier (window thread)
         PictureAreaListener g_areaListener = nullptr;
 
-        // The PC Settings menu's vertical sync (window thread, before
-        // begin_frame: Granite recreates the swapchain at once).
+        // The PC Settings screen's vertical sync: asked from any thread
+        // (the in-game screen runs on the game thread), applied by the
+        // window thread before its next begin_frame (Granite then recreates
+        // the swapchain). -1: nothing asked.
+        std::atomic<int> g_pendingVsync{-1};
         bool applyVsync(const std::string &value)
         {
             if (!g_wsi)
                 return false;
-            const bool wait = !(value.size() > 0 && value[0] == '0');
-            g_wsi->set_present_mode(wait ? Vulkan::PresentMode::SyncToVBlank : Vulkan::PresentMode::UnlockedMaybeTear);
+            g_pendingVsync.store(value.size() > 0 && value[0] == '0' ? 0 : 1, std::memory_order_relaxed);
             return true;
         }
 
@@ -247,9 +247,6 @@ namespace ben10::host
 
                 g_wsi = m_wsi.get();
                 settings::registerApplier("BEN10_VSYNC", &applyVsync);
-                std::string menuWhy;
-                if (!m_settings.start(window, device, menuWhy))
-                    std::fprintf(stderr, "[pc-settings] no menu: %s\n", menuWhy.c_str());
 
                 std::fprintf(stderr, "[host] presenter: Vulkan on %s, %ux%u, %s\n",
                              device.get_gpu_properties().deviceName, m_platform->get_surface_width(),
@@ -345,13 +342,13 @@ namespace ben10::host
                     }
                 }
 
-                // The PC Settings menu: input and changes, before the frame.
-                m_settings.update(frame.runtime, frame.linearFilter);
+                if (const int vsync = g_pendingVsync.exchange(-1, std::memory_order_relaxed); vsync >= 0)
+                    m_wsi->set_present_mode(vsync ? Vulkan::PresentMode::SyncToVBlank
+                                                  : Vulkan::PresentMode::UnlockedMaybeTear);
 
                 if (!m_wsi->begin_frame())
                     return false;
                 Vulkan::CommandBufferHandle cmd = device.request_command_buffer();
-                m_settings.upload(device);
 
                 const Vulkan::Image *picture = nullptr;
                 if (m_shownSlot >= 0)
@@ -402,8 +399,6 @@ namespace ben10::host
                     cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
                     cmd->draw(3);
                 }
-                m_settings.render(*cmd, device.get_swapchain_view().get_image().get_width(),
-                                  device.get_swapchain_view().get_image().get_height());
                 cmd->end_render_pass();
                 device.submit(cmd);
 
@@ -420,7 +415,6 @@ namespace ben10::host
                 if (!m_wsi)
                     return;
                 m_wsi->get_device().wait_idle();
-                m_settings.stop();
                 g_wsi = nullptr;
                 for (auto &slot : m_slots)
                     slot.image.reset();
@@ -552,7 +546,6 @@ namespace ben10::host
             }
 
             SDL_Window *m_window = nullptr;
-            PcSettings m_settings;
             // The picture area (setPictureAreaListener).
             uint32_t m_areaWidth = 0, m_areaHeight = 0, m_areaFrames = 0;
             uint32_t m_reportedWidth = 0, m_reportedHeight = 0;
