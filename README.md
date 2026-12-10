@@ -80,11 +80,11 @@ The game's code is already translated to C++. What is still emulated is the **PS
 | Main menu | ✅ | memory card found (libmc bound), save created, title screen and main menu (findings/18) |
 | Playable level | 🔧 | the first two levels played to the end on Windows (findings/20 s.43); 60 fps option (findings/35), the game's own 16:9 widescreen (findings/36), up to 3x resolution with anti-aliasing at 60 VBlanks a second on Windows (findings/34, 37); the whole game not played through yet |
 
-**PS2 pieces replaced by the port's own code: 22 of 28 (79%)** `▰▰▰▰▰▰▰▰▱▱`
+**PS2 pieces replaced by the port's own code: 24 of 29 (83%)** `▰▰▰▰▰▰▰▰▱▱`
 
 | PS2 piece | Replaced | Becomes |
 |---|---|---|
-| IOP modules | `▰▰▰▰▰▰▱▱▱▱` 5 / 9 | port services answering each request (RPC) of the game, without running the IRX |
+| IOP modules | `▰▰▰▰▰▰▰▱▱▱` 7 / 10 | port services answering each request (RPC) of the game, without running the IRX |
 | VU microprograms | `▰▰▰▰▰▰▰▰▰▰` 9 / 9 | C++ translated at build time from the .DVP.ovlytab table (findings/11), run on the port's own VU model, src/vu/core (findings/21 s.35) |
 | Graphics (GS) | `▰▰▰▰▰▰▰▰▰▰` 4 / 4 | Vulkan renderers: the port's own native renderer (any resolution, decision D19, findings/34) or paraLLEl-GS (LGPL, Arntzen Software, decision D4); the window on SDL3 with a Vulkan swapchain (findings/38) |
 | Sound | `▰▰▰▰▰▰▰▰▰▰` 2 / 2 | each audio frame straight to the PC's output |

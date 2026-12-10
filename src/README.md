@@ -11,7 +11,7 @@ Today:
 | File | What |
 |---|---|
 | `src/iop/cdarb_native.cpp` | the EE's disc reads through CDARB, done natively from `GAME.WAD` (findings/17 s.7) |
-| `src/iop/pad_native.cpp` | the game's libpad (13 of its 15 functions) as the port's own code, state per port and multitap slot; PADMAN.IRX is not loaded (findings/40); `BEN10_NATIVE_PADMAN=0` for PS2Recomp's stubs |
+| `src/iop/pad_native.cpp` | the game's libpad (13 of its 15 functions) as the port's own code, state per port and multitap slot; PADMAN.IRX, MTAPMAN.IRX and SIO2MAN.IRX are not loaded (findings/40); `BEN10_NATIVE_PADMAN=0` for PS2Recomp's stubs |
 | `src/iop/memory_card_modules.cpp` | MCMAN.IRX and MCSERV.IRX not loaded: the memory card is PS2Recomp's handlers on the EE side (findings/40); `BEN10_NATIVE_MCSERV=0` loads them |
 | `src/audio/spu2/` | the port's SPU2 model, library `ben10_spu2` (findings/23): voices, ADPCM, envelope, interpolation, mixing, reverb (findings/24), the cores' PCM input (findings/25); tested by `tests/audio` |
 | `src/audio/spu2_device.h`, `spu2_device.cpp` | the game's one SPU2 behind a lock, played through a 48 kHz SDL audio stream that keeps about 50 ms queued and plays up to 10% faster or slower to stay there (findings/35 s.13); `BEN10_AUDIO_DUMP=<file.wav>` writes the output to a file |

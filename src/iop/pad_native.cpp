@@ -18,8 +18,15 @@
 //   on. The state is kept per port and multitap slot (2 x 4), and the
 //   controllers come from src/input/players.cpp: player 1 at port 0 slot 0,
 //   player 2 at port 1 slot 0, players 3 and 4 at slot 1 (multitap). Then
-//   PADMAN.IRX is not loaded (PS2Recomp's native-module list, patch 0092);
-//   MTAPMAN and SIO2MAN still are.
+//   PADMAN.IRX is not loaded (PS2Recomp's native-module list, patch 0092).
+//
+// THE CONTROLLER BUS (findings/40 s.7)
+//   MTAPMAN.IRX (the multitap) is not loaded either: the EE never binds its
+//   RPC server (tools/analyzer/rpc_calls.py lists no multitap SID) and no
+//   module imports it; the port answers every slot itself. SIO2MAN.IRX
+//   (the controller and memory-card bus) is imported only by PADMAN, MCMAN
+//   and MTAPMAN (tools/analyzer/irx_imports.py): with the three gone
+//   (MCMAN: src/iop/memory_card_modules.cpp) it is not loaded either.
 //
 // The game calls these functions on its own thread only; the state is
 // still guarded by a lock (a status line may read it).
@@ -342,8 +349,16 @@ namespace ben10::pad_native
             // The EE never talks to PADMAN now (the vibration calls never
             // did: PS2Recomp's stubs or vibration.cpp answer them).
             ps2x::iop::registerNativeModule("PADMAN.IRX");
-            std::fprintf(stderr, "[pad-native] libpad is the port's own (%zu functions); PADMAN.IRX is not loaded\n",
-                         std::size(kBindings));
+            ps2x::iop::registerNativeModule("MTAPMAN.IRX");
+            // SIO2MAN's other users: MCMAN (unless BEN10_NATIVE_MCSERV=0).
+            const char *memoryCard = std::getenv("BEN10_NATIVE_MCSERV");
+            const bool busUnused = !(memoryCard && memoryCard[0] == '0');
+            if (busUnused)
+                ps2x::iop::registerNativeModule("SIO2MAN.IRX");
+            std::fprintf(stderr,
+                         "[pad-native] libpad is the port's own (%zu functions); PADMAN.IRX, MTAPMAN.IRX%s are not "
+                         "loaded\n",
+                         std::size(kBindings), busUnused ? " and SIO2MAN.IRX" : "");
         }
     }
 }

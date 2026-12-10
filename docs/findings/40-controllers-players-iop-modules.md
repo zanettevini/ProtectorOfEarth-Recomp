@@ -71,7 +71,7 @@ call gets a module ID, the IRX is neither loaded nor run.
   the native libsd import handler is on (it answers the interpreted
   fallbacks' libsd imports too).
 
-Still interpreted: SIO2MAN and MTAPMAN.
+SIO2MAN and MTAPMAN: s.7.
 
 ## 5. What four players would need (not done)
 
@@ -95,3 +95,21 @@ Still interpreted: SIO2MAN and MTAPMAN.
   and is shown (screenshot checked). The sound could not be heard (no host
   sound device in the sandbox: the SPU2 runs without output, as before).
 - Gamepads, two players and Windows: untested at the time of writing.
+
+## 7. SIO2MAN and MTAPMAN
+
+- MTAPMAN (the multitap manager): the EE never binds its RPC server
+  (`tools/analyzer/rpc_calls.py` on the ELF lists the SIDs the game binds:
+  CDARB, ALASD, PADMAN's two, MCSERV, the Bink module's loader and
+  others, no multitap SID), and no module imports it
+  (`tools/analyzer/irx_imports.py` on every IRX on the disc).
+- SIO2MAN (the controller and memory-card bus): imported only by PADMAN,
+  MCMAN and MTAPMAN.
+- So `pad_native.cpp` registers MTAPMAN.IRX as native with PADMAN.IRX,
+  and SIO2MAN.IRX too unless `BEN10_NATIVE_MCSERV=0` keeps MCMAN (which
+  needs it).
+- Linux: all eight disc modules show `[IOP:native] ... its IRX is not
+  loaded`; the menus, the memory card and the first level work as in s.6.
+  The only IRX still run by the IOP interpreter is the Bink movie player's
+  sound module, which the game sends from its own executable for each
+  movie (findings/25 s.3), here twice while loading the first level.
