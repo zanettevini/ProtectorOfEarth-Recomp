@@ -50,8 +50,8 @@ namespace ben10::settings
                 // Display
                 {"fullscreen", "BEN10_FULLSCREEN", "Display", "Fullscreen", "Borderless, at the desktop's resolution (F11 also switches)", "0", kOnOff},
                 {"vsync", "BEN10_VSYNC", "Display", "Vertical sync", "Off: lower latency, the picture may tear", "1", kOnOffDefaultOn},
-                {"present_filter", "BEN10_PRESENT_FILTER", "Display", "Picture scaling", "How the picture is stretched to the window", "nearest",
-                 {{"nearest", "Sharp (nearest)"}, {"bilinear", "Smooth (bilinear)"}}},
+                {"present_filter", "BEN10_PRESENT_FILTER", "Display", "Picture scaling", "How the picture is stretched to the window", "auto",
+                 {{"auto", "Automatic"}, {"nearest", "Sharp (nearest)"}, {"linear", "Smooth (bilinear)"}}},
                 {"widescreen", "BEN10_WIDESCREEN", "Display", "Widescreen 16:9", "The game's own 16:9 mode", "0", kOnOff},
                 {"fps60", "BEN10_60FPS", "Display", "60 frames per second", "The levels at 60 fps (30 when the PC cannot keep up)", "0", kOnOff},
                 {"aspect", "BEN10_ASPECT", "Display", nullptr, nullptr, "", {}},
@@ -61,8 +61,8 @@ namespace ben10::settings
                 // Graphics
                 {"renderer", "BEN10_GS_GPU", "Graphics", "Renderer", "Native: any resolution. paraLLEl-GS: as the PS2 draws", "gpu",
                  {{"native", "Native"}, {"gpu", "paraLLEl-GS"}, {"cpu", "CPU (slow)"}}},
-                {"scale", "BEN10_NATIVE_SCALE", "Graphics", "Resolution", "Native renderer: a multiple of the PS2's 640x448", "1",
-                 {{"1", "1x (640x448)"}, {"2", "2x (1280x896)"}, {"3", "3x (1920x1344)"}, {"4", "4x (2560x1792)"},
+                {"scale", "BEN10_NATIVE_SCALE", "Graphics", "Resolution", "Native renderer: a multiple of the PS2's 640x448, or the screen's", "1",
+                 {{"screen", "Screen (pixel for pixel)"}, {"1", "1x (640x448)"}, {"2", "2x (1280x896)"}, {"3", "3x (1920x1344)"}, {"4", "4x (2560x1792)"},
                   {"6", "6x (3840x2688)"}}},
                 {"antialiasing", "BEN10_NATIVE_SSAA", "Graphics", "Anti-aliasing", "Native renderer: draws larger and averages", "1",
                  {{"1", "Off"}, {"2", "2x2"}, {"4", "4x4"}}},
@@ -337,6 +337,21 @@ namespace ben10::settings
         }
         std::fprintf(stderr, "[pc-settings] saved %zu option(s) to %s\n", changes.size(), target.string().c_str());
         return true;
+    }
+
+    namespace
+    {
+        std::atomic<bool> g_automaticLinear{false};
+    }
+
+    void setAutomaticFilter(bool linear)
+    {
+        g_automaticLinear.store(linear, std::memory_order_relaxed);
+    }
+
+    bool automaticFilter()
+    {
+        return g_automaticLinear.load(std::memory_order_relaxed);
     }
 
     void setGameInputBlocked(bool blocked)

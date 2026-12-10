@@ -7,7 +7,7 @@ layout(push_constant, std430) uniform PushConstants
     float rowOffset;     // PS2 lines added to y (a buffer inside a larger one)
     uint flags;          // FLAG_* below
     float alphaRef;      // TEST AREF
-    float sourceScale;   // image pixels per texel of the sampled texture
+    float sourceScale;   // image pixels per texel of the sampled texture, across (sourceScaleY: down)
     vec2 textureSize;    // texels (TW, TH as sizes)
     vec2 regionMin;      // REGION_CLAMP / REGION_REPEAT bounds, texels
     vec2 regionMax;
@@ -17,7 +17,11 @@ layout(push_constant, std430) uniform PushConstants
     float lodScale;      // 2^(TEX1 L + 4)
     uint mipInfo;        // bits 0-2 MXL (levels in the image - 1), 3-5 MMIN, 6 LCM, 7 MMAG
     float lodBias;       // levels added to the GS's choice (an option: negative is sharper)
+    float sourceScaleY;  // image pixels per texel down (differs from sourceScale for a picture of an exact size)
 } pc;
+
+// Image pixels per texel of a render target sampled as a texture.
+vec2 sourceScale2() { return vec2(pc.sourceScale, pc.sourceScaleY); }
 
 // flags
 const uint FLAG_ATST_MASK    = 7u;        // TEST ATST (0 never ... 7 notequal)
@@ -33,3 +37,4 @@ const uint FLAG_SOURCE_RT    = 1u << 14;  // the texture is a render target (col
 const uint FLAG_FBA          = 1u << 15;  // FBA: alpha MSB set on write
 const uint FLAG_DEST16       = 1u << 16;  // the target is a 16-bit buffer: 5 bits per channel
 const uint FLAG_DITHER       = 1u << 17;  // DTHE with a 16-bit target: DIMX added first
+const uint FLAG_SPRITE       = 1u << 18;  // sprites: edges on target block boundaries (prim.vert)

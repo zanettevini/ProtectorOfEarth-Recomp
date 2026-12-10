@@ -71,11 +71,11 @@ port that can take a new value while the game runs registers an
 |---|---|
 | Fullscreen | yes (the same as F11) |
 | Vertical sync | yes (Granite's present mode; the swapchain is recreated) |
-| Picture scaling | yes |
+| Picture scaling (automatic, sharp, smooth) | yes |
 | Widescreen 16:9 | next start |
 | 60 frames per second | off and on again when it was on at start; from off, next start (the VIF1 delivery limit and the VBlank slack are chosen at start, findings/35) |
 | Renderer | next start |
-| Resolution, anti-aliasing, sharper textures (native renderer) | yes (the renderer's scale switch, as `BEN10_NATIVE_SCALE_FROM`; surfaces start again from GS memory) |
+| Resolution (a multiple, or "Screen": the picture's size on screen, findings/43), anti-aliasing, sharper textures (native renderer) | yes (the renderer's scale switch, as `BEN10_NATIVE_SCALE_FROM`; surfaces start again from GS memory) |
 | No anti-flicker blur, full colour | next start |
 | Vibration | yes (turned off: the motors stop at once) |
 | Second player | next start |

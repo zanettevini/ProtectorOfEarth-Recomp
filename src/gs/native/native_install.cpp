@@ -18,6 +18,13 @@
 //   BEN10_NATIVE_SCALE=<factor>   resolution as a multiple of the PS2's
 //                                 (default 1; 2.5 gives 1600x1120, 3 gives
 //                                 1920x1344)
+//   BEN10_NATIVE_SCALE=screen     the picture drawn at the size it is
+//                                 shown: the window's picture area, which
+//                                 the presenter reports (1920x1080 in a
+//                                 1080p screen in 16:9, 1440x1080 in 4:3),
+//                                 so it reaches the screen pixel for pixel;
+//                                 follows the window when it changes
+//                                 (findings/43)
 //   BEN10_NATIVE_SSAA=<n>         anti-aliasing: drawn at n times the scale,
 //                                 n x n samples averaged per pixel (2-4)
 //   BEN10_NATIVE_MIP_BIAS=<n>|auto  mip levels added to the GS's choice
@@ -558,18 +565,49 @@ namespace ben10::native
         }
 
 
+        // The window's picture area (pixels) as the presenter last reported
+        // it; 0 until then. Window thread.
+        uint32_t g_areaWidth = 0;
+        uint32_t g_areaHeight = 0;
+
+        // The PS2 picture the game shows: 640x448 (DISPLAY, findings/28).
+        constexpr float kPictureWidth = 640.0f;
+        constexpr float kPictureHeight = 448.0f;
+
+        bool screenScale()
+        {
+            const char *scale = std::getenv("BEN10_NATIVE_SCALE");
+            return scale && std::strcmp(scale, "screen") == 0;
+        }
+
         // BEN10_NATIVE_SCALE, _SSAA and _MIP_BIAS into `options`.
         void readScale(RendererOptions &options)
         {
-            if (const char *scale = std::getenv("BEN10_NATIVE_SCALE"); scale && *scale)
+            if (screenScale())
+            {
+                // The picture area's size, one scale across and one down
+                // (1x until the presenter has reported it).
+                if (g_areaWidth != 0u && g_areaHeight != 0u)
+                {
+                    options.scale = std::clamp(float(g_areaWidth) / kPictureWidth, 0.5f, 8.0f);
+                    options.scaleY = std::clamp(float(g_areaHeight) / kPictureHeight, 0.5f, 8.0f);
+                }
+            }
+            else if (const char *scale = std::getenv("BEN10_NATIVE_SCALE"); scale && *scale)
+            {
                 options.scale = std::max(0.5f, std::min(8.0f, std::strtof(scale, nullptr)));
+                options.scaleY = 0.0f;
+            }
             if (const char *ssaa = std::getenv("BEN10_NATIVE_SSAA"); ssaa && *ssaa)
                 options.superSampling = static_cast<uint32_t>(std::clamp(std::atoi(ssaa), 1, 4));
             // BEN10_NATIVE_MIP_BIAS=<levels> or "auto" (-log2 of the scale:
             // textures as sharp, relative to the pixels, as on the PS2).
             if (const char *bias = std::getenv("BEN10_NATIVE_MIP_BIAS"); bias && *bias)
                 options.mipBias = std::strcmp(bias, "auto") == 0
-                                      ? -std::log2(std::max(1.0f, options.scale * float(options.superSampling)))
+                                      ? -std::log2(std::max(1.0f, std::sqrt(options.scale * (options.scaleY > 0.0f
+                                                                                                    ? options.scaleY
+                                                                                                    : options.scale)) *
+                                                                    float(options.superSampling)))
                                       : std::strtof(bias, nullptr);
         }
 
@@ -579,8 +617,23 @@ namespace ben10::native
         {
             RendererOptions options;
             readScale(options);
-            requestScale(options.scale, options.superSampling, options.mipBias);
+            requestScale(options.scale, options.scaleY, options.superSampling, options.mipBias);
             return true;
+        }
+
+        // The presenter's picture area changed (window thread): with
+        // BEN10_NATIVE_SCALE=screen the renderer follows it.
+        void pictureArea(uint32_t width, uint32_t height)
+        {
+            g_areaWidth = width;
+            g_areaHeight = height;
+            if (!screenScale())
+                return;
+            RendererOptions options;
+            readScale(options);
+            std::fprintf(stderr, "[gs-native] picture area %ux%u: drawn at that size (BEN10_NATIVE_SCALE=screen)\n",
+                         width, height);
+            requestScale(options.scale, options.scaleY, options.superSampling, options.mipBias);
         }
 
         bool envFlag(const char *name)
@@ -632,19 +685,22 @@ namespace ben10::native
         settings::registerApplier("BEN10_NATIVE_SCALE", &applyScale);
         settings::registerApplier("BEN10_NATIVE_SSAA", &applyScale);
         settings::registerApplier("BEN10_NATIVE_MIP_BIAS", &applyScale);
+        host::setPictureAreaListener(&pictureArea);
         // A picture larger than the PS2's is scaled to the window
         // bilinearly, and the window opens at up to twice the PS2's size
         // (BEN10_WINDOW and BEN10_FULLSCREEN override it).
-        if (options.scale > 1.0f)
+        if (options.scale > 1.0f || screenScale())
         {
             runtime.setPresentationFilter(true);
-            const float windowScale = std::min(options.scale, 2.0f);
+            settings::setAutomaticFilter(true);
+            const float windowScale = screenScale() ? 2.0f : std::min(options.scale, 2.0f);
             runtime.setHostWindowSize(int(640 * windowScale), int(448 * windowScale));
         }
         std::fprintf(stderr,
-                     "[gs-native] the native renderer draws (decision D19): scale %.2f (BEN10_NATIVE_SCALE), "
+                     "[gs-native] the native renderer draws (decision D19): scale %s (BEN10_NATIVE_SCALE), "
                      "super-sampling %ux%u (BEN10_NATIVE_SSAA), %s (BEN10_NATIVE_SHARP), %s (BEN10_NATIVE_FULL_COLOUR)\n",
-                     options.scale, options.superSampling, options.superSampling, options.mergeCircuits ? "CRT circuits merged as on the PS2" : "one CRT circuit",
+                     screenScale() ? "of the screen's picture area" : std::to_string(options.scale).c_str(),
+                     options.superSampling, options.superSampling, options.mergeCircuits ? "CRT circuits merged as on the PS2" : "one CRT circuit",
                      options.sixteenBitBuffers ? "16-bit display buffer dithered as on the PS2" : "full colour");
         return true;
     }

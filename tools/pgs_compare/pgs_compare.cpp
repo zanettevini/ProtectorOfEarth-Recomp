@@ -60,7 +60,9 @@
 //                    copy of the 3D, findings/33 s.4), frame buffer
 //                    --native-page (default 0x50, the 3D), 640x448
 //     --native-scale S  the native renderer's scale (default 1; the
-//                    comparison samples each PS2 pixel's centre)
+//                    comparison samples each PS2 pixel's centre); SxSY
+//                    for one scale across and another down (1920x1080 is
+//                    3x2.4107)
 //     --native-sharp one CRT circuit shown, not the PMODE merge; the
 //                    presented picture is then compared with the CPU GS's
 //                    display buffer at each --every VBlank
@@ -635,7 +637,10 @@ int main(int argc, char **argv)
         cpuSnapshots = snap.get();
         cpu.setRasterBackend(std::move(snap));
         native::RendererOptions options;
+        // "S" or "SxSY" (one scale across, another down, findings/43).
         options.scale = std::strtof(o.nativeScale.c_str(), nullptr);
+        if (const size_t cross = o.nativeScale.find('x'); cross != std::string::npos)
+            options.scaleY = std::strtof(o.nativeScale.c_str() + cross + 1, nullptr);
         options.mergeCircuits = !o.nativeSharp;
         options.superSampling = static_cast<uint32_t>(o.nativeSsaa);
         options.sixteenBitBuffers = !o.nativeFullColour;

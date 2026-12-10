@@ -28,6 +28,10 @@ namespace ben10::native
         // Target pixels per PS2 pixel along each axis (1 = the PS2's
         // resolution; 2.5 gives 1600x1120 for the game's 640x448).
         float scale = 1.0f;
+        // Target pixels per PS2 line, when it differs from `scale` (0: the
+        // same). A picture of an exact size: 1920x1080 from the game's
+        // 640x448 is 3 across and 2.41 down (findings/43).
+        float scaleY = 0.0f;
         // Anti-aliasing by super-sampling: everything is drawn at scale x
         // superSampling and each output pixel averages superSampling x
         // superSampling samples (1 = off; 2 and 4 are the usual values).
@@ -63,7 +67,8 @@ namespace ben10::native
     // findings/41): the renderer takes it at its next frame (output scale,
     // super-sampling factor, mip bias), as BEN10_NATIVE_SCALE_FROM does;
     // its surfaces start again from GS memory. Any thread.
-    void requestScale(float scale, uint32_t superSampling, float mipBias);
+    // scaleY 0: the same as scale.
+    void requestScale(float scale, float scaleY, uint32_t superSampling, float mipBias);
 
     // A picture read back from the GPU, R,G,B,A bytes (alpha in the GS's
     // 0-255 scale, 128 = 1.0).

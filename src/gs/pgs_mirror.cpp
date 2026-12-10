@@ -78,6 +78,7 @@
 // BUILT ONLY WITH BEN10_PARALLEL_GS=ON (CMakeLists.txt, on by default); at
 // run time BEN10_GS_GPU=gpu (default), cpu, mirror, show or record.
 
+#include "settings/live_settings.h"
 #include "ps2_runtime.h"
 #include "game_overrides.h"
 
@@ -832,7 +833,10 @@ namespace ben10::pgs_mirror
             // is scaled to the window bilinearly (BEN10_PRESENT_FILTER
             // overrides it, gs_async_install.cpp).
             if (q.highResolution || q.superSampling > 1u)
+            {
                 runtime.setPresentationFilter(true);
+                settings::setAutomaticFilter(true);
+            }
             // The window starts at the PS2's 640x448; with twice the
             // resolution it opens at the picture's size (BEN10_WINDOW and
             // BEN10_FULLSCREEN override it, gs_async_install.cpp).

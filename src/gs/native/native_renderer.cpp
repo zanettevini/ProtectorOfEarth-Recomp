@@ -66,7 +66,7 @@ namespace ben10::native
             float rowOffset;
             uint32_t flags;
             float alphaRef;
-            float sourceScale;
+            float sourceScale;   // x; sourceScaleY below
             float textureSize[2];
             float regionMin[2];
             float regionMax[2];
@@ -76,21 +76,23 @@ namespace ben10::native
             float lodScale;
             uint32_t mipInfo;
             float lodBias;
+            float sourceScaleY;
         };
-        static_assert(sizeof(PushConstants) == 88, "prim_constants.glsl layout");
+        static_assert(sizeof(PushConstants) == 92, "prim_constants.glsl layout");
 
         // present.frag's push constants.
         struct PresentConstants
         {
             float offset1[2];
             float offset2[2];
-            float scale1;
-            float scale2;
+            float scale1[2];
+            float scale2[2];
             uint32_t flags;
             float alp;
+            float pad[2];
             float background[4];
         };
-        static_assert(sizeof(PresentConstants) == 48, "present.frag layout");
+        static_assert(sizeof(PresentConstants) == 64, "present.frag layout");
 
         constexpr uint32_t FLAG_ATE = 1u << 3;
         constexpr uint32_t FLAG_ATST_INVERT = 1u << 4;
@@ -104,6 +106,7 @@ namespace ben10::native
         constexpr uint32_t FLAG_FBA = 1u << 15;
         constexpr uint32_t FLAG_DEST16 = 1u << 16;
         constexpr uint32_t FLAG_DITHER = 1u << 17;
+        constexpr uint32_t FLAG_SPRITE = 1u << 18; // prim_constants.glsl
 
         bool isDepthPsm(uint32_t psm) { return psm == 0x30u || psm == 0x31u || psm == 0x32u || psm == 0x3Au; }
         bool isIndexedPsm(uint32_t psm)
@@ -231,6 +234,7 @@ namespace ben10::native
             std::mutex lock;
             bool pending = false;
             float scale = 1.0f;
+            float scaleY = 0.0f;
             uint32_t superSampling = 1;
             float mipBias = 0.0f;
         };
@@ -247,18 +251,20 @@ namespace ben10::native
             {
                 // Surfaces are drawn at the output scale times the
                 // super-sampling factor; presentation averages it back.
-                m_outputScale = std::max(0.25f, options.scale);
+                m_outputScaleX = std::max(0.25f, options.scale);
+                m_outputScaleY = options.scaleY > 0.0f ? std::max(0.25f, options.scaleY) : m_outputScaleX;
                 m_superSampling = std::clamp<uint32_t>(options.superSampling, 1u, 8u);
-                m_scale = m_outputScale * float(m_superSampling);
+                m_scaleX = m_outputScaleX * float(m_superSampling);
+                m_scaleY = m_outputScaleY * float(m_superSampling);
                 m_lodBias = options.mipBias;
                 if (const char *pixel = std::getenv("BEN10_NATIVE_PIXEL"); pixel && *pixel)
                     std::sscanf(pixel, "%f,%f", &m_tracePixelX, &m_tracePixelY);
                 if (options.scaleFromVBlank != 0u || !options.scaleFromFile.empty())
                 {
                     // Tools: 1x until that VBlank (execute switches).
-                    m_outputScale = 1.0f;
+                    m_outputScaleX = m_outputScaleY = 1.0f;
                     m_superSampling = 1u;
-                    m_scale = 1.0f;
+                    m_scaleX = m_scaleY = 1.0f;
                     m_lodBias = 0.0f;
                 }
                 Util::register_thread_index(0);
@@ -310,10 +316,10 @@ namespace ben10::native
 
                 const auto &props = m_device->get_gpu_properties();
                 char text[256];
-                std::snprintf(text, sizeof(text), "%s, Vulkan %u.%u.%u, scale %.2f, super-sampling %ux%u",
+                std::snprintf(text, sizeof(text), "%s, Vulkan %u.%u.%u, scale %.2f x %.2f, super-sampling %ux%u",
                               props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
                               VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion),
-                              m_outputScale, m_superSampling, m_superSampling);
+                              m_outputScaleX, m_outputScaleY, m_superSampling, m_superSampling);
                 m_description = text;
                 return true;
             }
@@ -331,19 +337,21 @@ namespace ben10::native
             // Another scale from now on (tools: BEN10_NATIVE_SCALE_FROM; the
             // PC Settings menu: requestScale); the surfaces start again from
             // GS memory.
-            void switchScale(uint64_t vblank, float scale, uint32_t superSampling, float bias)
+            void switchScale(uint64_t vblank, float scale, uint32_t superSampling, float bias, float scaleY = 0.0f)
             {
                 m_device->wait_idle();
                 m_surfaces.clear();
                 m_imagePool.clear();
-                m_outputScale = std::max(0.25f, scale);
+                m_outputScaleX = std::max(0.25f, scale);
+                m_outputScaleY = scaleY > 0.0f ? std::max(0.25f, scaleY) : m_outputScaleX;
                 m_superSampling = std::clamp<uint32_t>(superSampling, 1u, 8u);
-                m_scale = m_outputScale * float(m_superSampling);
+                m_scaleX = m_outputScaleX * float(m_superSampling);
+                m_scaleY = m_outputScaleY * float(m_superSampling);
                 m_lodBias = bias;
                 std::fprintf(stderr,
-                             "[gs-native] VBlank %llu: scale %.2f, super-sampling %ux%u, mip bias %.2f from now on\n",
-                             static_cast<unsigned long long>(vblank), m_outputScale, m_superSampling, m_superSampling,
-                             m_lodBias);
+                             "[gs-native] VBlank %llu: scale %.3f x %.3f, super-sampling %ux%u, mip bias %.2f from now on\n",
+                             static_cast<unsigned long long>(vblank), m_outputScaleX, m_outputScaleY, m_superSampling,
+                             m_superSampling, m_lodBias);
             }
 
             void execute(const Frame &frame) override
@@ -354,7 +362,7 @@ namespace ben10::native
                     // Tools (BEN10_NATIVE_SCALE_FROM=<V>): the requested
                     // scale from now on.
                     m_scaleSwitched = true;
-                    switchScale(frame.vblank, m_options.scale, m_options.superSampling, m_options.mipBias);
+                    switchScale(frame.vblank, m_options.scale, m_options.superSampling, m_options.mipBias, m_options.scaleY);
                 }
                 else if (!m_options.scaleFromFile.empty() && (frame.vblank % 30u) == 0u)
                 {
@@ -389,11 +397,13 @@ namespace ben10::native
                     {
                         request.pending = false;
                         const float scale = request.scale;
+                        const float scaleY = request.scaleY > 0.0f ? request.scaleY : request.scale;
                         const uint32_t ssaa = request.superSampling;
                         const float bias = request.mipBias;
                         lock.unlock();
-                        if (scale != m_outputScale || ssaa != m_superSampling || bias != m_lodBias)
-                            switchScale(frame.vblank, scale, ssaa, bias);
+                        if (scale != m_outputScaleX || scaleY != m_outputScaleY || ssaa != m_superSampling ||
+                            bias != m_lodBias)
+                            switchScale(frame.vblank, scale, ssaa, bias, scaleY);
                     }
                 }
                 m_cmd = m_device->request_command_buffer();
@@ -449,8 +459,8 @@ namespace ben10::native
                     for (uint32_t x = 0; x < width; ++x)
                     {
                         // The centre sample of PS2 pixel (x, y).
-                        const uint32_t sx = std::min(m_snapshotWidth - 1u, uint32_t((x + 0.5f) * m_scale));
-                        const uint32_t sy = std::min(m_snapshotHeight - 1u, uint32_t((y + 0.5f) * m_scale));
+                        const uint32_t sx = std::min(m_snapshotWidth - 1u, uint32_t((x + 0.5f) * m_scaleX));
+                        const uint32_t sy = std::min(m_snapshotHeight - 1u, uint32_t((y + 0.5f) * m_scaleY));
                         const uint16_t *p = halfs + (size_t(sy) * m_snapshotWidth + sx) * 4u;
                         const uint32_t r = toByte(halfToFloat(p[0]) * 255.0f);
                         const uint32_t g = toByte(halfToFloat(p[1]) * 255.0f);
@@ -512,8 +522,8 @@ namespace ben10::native
                                             circuits[1].enabled ? circuits[1].width : 0u);
                 const uint32_t h = std::max(circuits[0].enabled ? circuits[0].height : 0u,
                                             circuits[1].enabled ? circuits[1].height : 0u);
-                const uint32_t outWidth = std::max(1u, uint32_t(std::lround(w * m_outputScale)));
-                const uint32_t outHeight = std::max(1u, uint32_t(std::lround(h * m_outputScale)));
+                const uint32_t outWidth = std::max(1u, uint32_t(std::lround(w * m_outputScaleX)));
+                const uint32_t outHeight = std::max(1u, uint32_t(std::lround(h * m_outputScaleY)));
 
                 m_cmd = m_device->request_command_buffer();
                 PresentConstants pc = {};
@@ -526,15 +536,15 @@ namespace ben10::native
                     uint32_t row = 0;
                     Surface *s = findSurface(c.fbp, c.fbw, row, c.dby + c.height);
                     float *offset = i == 0 ? pc.offset1 : pc.offset2;
-                    float &scale = i == 0 ? pc.scale1 : pc.scale2;
+                    float *scale = i == 0 ? pc.scale1 : pc.scale2;
                     if (s && !s->depth)
                     {
                         ensureSampled(*s);
                         s->lastUse = m_frameNumber;
                         images[i] = s->image;
-                        offset[0] = c.dbx * m_scale;
-                        offset[1] = (c.dby + row) * m_scale;
-                        scale = float(m_superSampling); // surface pixels per output pixel
+                        offset[0] = c.dbx * m_scaleX;
+                        offset[1] = (c.dby + row) * m_scaleY;
+                        scale[0] = scale[1] = float(m_superSampling); // surface pixels per output pixel
                         if (i == 0)
                             pc.flags |= 16u; // alpha stored as A / 128
                     }
@@ -544,7 +554,8 @@ namespace ben10::native
                         images[i] = decodeDisplay(c.fbp, c.fbw, c.psm, c.dbx, c.dby, c.width, c.height);
                         offset[0] = 0.0f;
                         offset[1] = 0.0f;
-                        scale = 1.0f / m_outputScale;
+                        scale[0] = 1.0f / m_outputScaleX;
+                        scale[1] = 1.0f / m_outputScaleY;
                     }
                 }
                 pc.flags |= (circuits[0].enabled ? 1u : 0u) | (circuits[1].enabled ? 2u : 0u) |
@@ -857,8 +868,8 @@ namespace ben10::native
                 s->base = page;
                 s->fbw = std::max(1u, fbw);
                 s->psm = psm;
-                s->width = std::max(1u, uint32_t(std::lround(s->fbw * 64u * m_scale)));
-                s->height = std::max(1u, uint32_t(std::lround(kSurfaceLines * m_scale)));
+                s->width = std::max(1u, uint32_t(std::lround(s->fbw * 64u * m_scaleX)));
+                s->height = std::max(1u, uint32_t(std::lround(kSurfaceLines * m_scaleY)));
                 // Images of surfaces that ended are reused (the game's copy of
                 // its 3D at 0x173 ends every frame when textures are uploaded
                 // into those pages, findings/34 s.2.2).
@@ -1477,11 +1488,12 @@ namespace ben10::native
 
             void setScissor(const DrawKey &k, uint32_t rowOffset)
             {
-                const float s = m_scale;
-                int32_t x0 = int32_t(std::floor(k.scissorX0 * s));
-                int32_t y0 = int32_t(std::floor((k.scissorY0 + rowOffset) * s));
-                int32_t x1 = int32_t(std::ceil((k.scissorX1 + 1u) * s));
-                int32_t y1 = int32_t(std::ceil((k.scissorY1 + 1u + rowOffset) * s));
+                const float sx = m_scaleX;
+                const float sy = m_scaleY;
+                int32_t x0 = int32_t(std::floor(k.scissorX0 * sx));
+                int32_t y0 = int32_t(std::floor((k.scissorY0 + rowOffset) * sy));
+                int32_t x1 = int32_t(std::ceil((k.scissorX1 + 1u) * sx));
+                int32_t y1 = int32_t(std::ceil((k.scissorY1 + 1u + rowOffset) * sy));
                 x0 = std::clamp<int32_t>(x0, 0, int32_t(m_passWidth));
                 y0 = std::clamp<int32_t>(y0, 0, int32_t(m_passHeight));
                 x1 = std::clamp<int32_t>(x1, x0, int32_t(m_passWidth));
@@ -1722,16 +1734,20 @@ namespace ben10::native
                 setVertexFormat();
                 setScissor(k, rowOffset);
                 std::memset(&m_push, 0, sizeof(m_push));
-                m_push.scale[0] = m_scale;
-                m_push.scale[1] = m_scale;
+                m_push.scale[0] = m_scaleX;
+                m_push.scale[1] = m_scaleY;
                 m_push.invTargetSize[0] = 1.0f / float(target->width);
                 m_push.invTargetSize[1] = 1.0f / float(target->height);
                 m_push.rowOffset = float(rowOffset);
                 m_push.sourceScale = 1.0f;
+                m_push.sourceScaleY = 1.0f;
                 m_pushBaseFlags = 0u;
                 // 16-bit targets: 5 bits per channel (and DTHE), unless the
                 // full-colour option is on.
                 m_pushTargetFlags = k.fba ? FLAG_FBA : 0u;
+                // Sprites edge-aligned above 1x (prim.vert, findings/43).
+                if (k.sprite)
+                    m_pushTargetFlags |= FLAG_SPRITE;
                 const bool sixteen = !target->depth && (k.fpsm == 0x02u || k.fpsm == 0x0Au);
                 if (sixteen && m_options.sixteenBitBuffers)
                 {
@@ -1778,7 +1794,8 @@ namespace ben10::native
                 if (source)
                 {
                     flags |= FLAG_SOURCE_RT;
-                    m_push.sourceScale = m_scale;
+                    m_push.sourceScale = m_scaleX;
+                    m_push.sourceScaleY = m_scaleY;
                     m_push.sourceOffset[1] = float(sourceRow);
                 }
                 m_pushBaseFlags = flags;
@@ -1809,7 +1826,7 @@ namespace ben10::native
                                      VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
                                      VK_ACCESS_2_TRANSFER_READ_BIT);
                 // From the buffer's first line in the surface down.
-                const uint32_t firstRow = std::min(s->height - 1u, uint32_t(std::lround(row * m_scale)));
+                const uint32_t firstRow = std::min(s->height - 1u, uint32_t(std::lround(row * m_scaleY)));
                 m_snapshotWidth = s->width;
                 m_snapshotHeight = s->height - firstRow;
                 Vulkan::BufferCreateInfo info = {};
@@ -1846,8 +1863,10 @@ namespace ben10::native
 
             float m_tracePixelX = -1.0f, m_tracePixelY = -1.0f; // tools: BEN10_NATIVE_PIXEL
 
-            float m_scale = 1.0f;       // surface pixels per PS2 pixel
-            float m_outputScale = 1.0f; // presented pixels per PS2 pixel
+            float m_scaleX = 1.0f;      // surface pixels per PS2 pixel, across
+            float m_scaleY = 1.0f;      // and down
+            float m_outputScaleX = 1.0f; // presented pixels per PS2 pixel, across
+            float m_outputScaleY = 1.0f; // and down (the same unless a picture size was asked for)
             uint32_t m_superSampling = 1;
             float m_lodBias = 0.0f;
             bool m_scaleSwitched = false; // tools: BEN10_NATIVE_SCALE_FROM=<V> done
@@ -1902,12 +1921,13 @@ namespace ben10::native
         };
     }
 
-    void requestScale(float scale, uint32_t superSampling, float mipBias)
+    void requestScale(float scale, float scaleY, uint32_t superSampling, float mipBias)
     {
         ScaleRequest &request = scaleRequest();
         std::lock_guard<std::mutex> lock(request.lock);
         request.pending = true;
         request.scale = scale;
+        request.scaleY = scaleY;
         request.superSampling = superSampling;
         request.mipBias = mipBias;
     }

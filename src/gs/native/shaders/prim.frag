@@ -17,6 +17,15 @@ layout(location = 0) noperspective in vec4 vColor;
 layout(location = 1) noperspective in vec3 vSTQ;
 layout(location = 2) noperspective in vec2 vUV;
 
+// The interpolated values where this pixel samples them (main). Sprites:
+// above 1x prim.vert places their edges on block boundaries; the values
+// are moved by -(scale - 1) / 2 target pixels, to where the triangles' rule
+// puts them (the PS2 pixel's centre on its block's centre, findings/43),
+// so textures and colours are sampled as before. Exact: the values are
+// linear in screen space.
+vec2 gUV;
+vec3 gSTQ;
+
 layout(location = 0) out vec4 oColor;
 
 #ifdef TEXTURED
@@ -51,7 +60,7 @@ vec4 fetchTexel(vec2 texel)
     // A decoded texture is stored at 1 pixel per texel; a render target
     // sampled as a texture at the renderer's scale, from its row offset.
     ivec2 size = textureSize(uTexture, gLevel);
-    ivec2 at = ivec2(floor((t + pc.sourceOffset) * pc.sourceScale + 0.5 * (pc.sourceScale - 1.0)));
+    ivec2 at = ivec2(floor((t + pc.sourceOffset) * sourceScale2() + 0.5 * (sourceScale2() - 1.0)));
     return texelFetch(uTexture, clamp(at, ivec2(0), size - 1), gLevel);
 }
 
@@ -80,7 +89,7 @@ int wrapAxis(int pixel, uint mode, float size, float regionMin, float regionMax,
 ivec2 wrapRenderTarget(ivec2 pixel, uint wms, uint wmt, ivec2 size)
 {
     ivec2 w = ivec2(wrapAxis(pixel.x, wms, pc.textureSize.x, pc.regionMin.x, pc.regionMax.x, pc.sourceOffset.x, pc.sourceScale),
-                    wrapAxis(pixel.y, wmt, pc.textureSize.y, pc.regionMin.y, pc.regionMax.y, pc.sourceOffset.y, pc.sourceScale));
+                    wrapAxis(pixel.y, wmt, pc.textureSize.y, pc.regionMin.y, pc.regionMax.y, pc.sourceOffset.y, pc.sourceScaleY));
     return clamp(w, ivec2(0), size - 1);
 }
 
@@ -89,7 +98,7 @@ vec4 sampleRenderTarget(vec2 texel)
     ivec2 size = textureSize(uTexture, 0);
     uint wms = (pc.flags >> FLAG_WMS_SHIFT) & 3u;
     uint wmt = (pc.flags >> FLAG_WMT_SHIFT) & 3u;
-    vec2 p = (texel + pc.sourceOffset) * pc.sourceScale;
+    vec2 p = (texel + pc.sourceOffset) * sourceScale2();
     if ((pc.flags & FLAG_LINEAR) == 0u)
         return texelFetch(uTexture, wrapRenderTarget(ivec2(floor(p)), wms, wmt, size), 0);
     vec2 q = p - 0.5;
@@ -105,8 +114,8 @@ vec4 sampleRenderTarget(vec2 texel)
 vec4 sampleTexture()
 {
     // Texel coordinates: UV directly, or S/Q, T/Q times the texture size.
-    vec2 texel = ((pc.flags & FLAG_FST) != 0u) ? vUV : (vSTQ.xy / vSTQ.z) * pc.textureSize;
-    if ((pc.flags & FLAG_SOURCE_RT) != 0u && pc.sourceScale != 1.0)
+    vec2 texel = ((pc.flags & FLAG_FST) != 0u) ? gUV : (gSTQ.xy / gSTQ.z) * pc.textureSize;
+    if ((pc.flags & FLAG_SOURCE_RT) != 0u && (pc.sourceScale != 1.0 || pc.sourceScaleY != 1.0))
     {
         vec4 rt = sampleRenderTarget(texel);
         return vec4(rt.rgb * 255.0, rt.a * 128.0);
@@ -125,7 +134,7 @@ vec4 sampleTexture()
     {
         uint mmin = (pc.mipInfo >> 3) & 7u;
         bool lcm = ((pc.mipInfo >> 6) & 1u) != 0u;
-        float f = lcm ? pc.lodK : pc.lodK - pc.lodScale * log2(abs(vSTQ.z));
+        float f = lcm ? pc.lodK : pc.lodK - pc.lodScale * log2(abs(gSTQ.z));
         float lod = ceil(f) * 0.0625 + pc.lodBias;
         bool minifying = lcm ? (pc.lodK * 0.0625 > 0.0) : (f > 0.0);
         linear = minifying ? (mmin == 4u || mmin == 5u) : (((pc.mipInfo >> 7) & 1u) != 0u);
@@ -181,9 +190,14 @@ bool alphaPasses(float a)
 
 void main()
 {
+    // See gUV above (0 at 1x).
+    vec2 shift = ((pc.flags & FLAG_SPRITE) != 0u) ? -0.5 * (pc.scale - 1.0) : vec2(0.0);
+    gUV = vUV + shift.x * dFdx(vUV) + shift.y * dFdy(vUV);
+    gSTQ = vSTQ + shift.x * dFdx(vSTQ) + shift.y * dFdy(vSTQ);
+    vec4 shade = vColor + shift.x * dFdx(vColor) + shift.y * dFdy(vColor);
     // The GS's colours are integers: Gouraud values are floor(value + 1/256)
     // (findings/30 s.4).
-    vec4 color = floor(vColor + 1.0 / 256.0);
+    vec4 color = floor(shade + 1.0 / 256.0);
 #ifdef TEXTURED
     vec4 tex = sampleTexture();
     uint tfx = (pc.flags >> FLAG_TFX_SHIFT) & 3u;

@@ -33,7 +33,8 @@ scale. Depth is Z × 2^-32 for every depth format (exact in a float for
 Z24 and Z16). Flat shading takes the last vertex's colour; sprites become
 two triangles. S, T, Q, U, V and colour are interpolated linearly in
 screen space (`noperspective`) and S/Q, T/Q divided per pixel, as the GS
-does.
+does. Sprites are placed differently above 1x (edges on block
+boundaries), see [43](43-native-picture-size.md) s.2.
 
 ### 2.2 Buffers (surfaces)
 

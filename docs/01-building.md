@@ -224,7 +224,7 @@ drawing (`gpu` or `show`); off by default, the game keeps the PS2's
 | `BEN10_GS_SSAA_TEXTURES=0` | render textures keep one sample (the 3D is then pixel-doubled; for comparisons) |
 | `BEN10_WINDOW=1920x1080` | the window's size |
 | `BEN10_FULLSCREEN=1` | starts in borderless fullscreen; **F11** switches at any time |
-| `BEN10_PRESENT_FILTER=nearest` | sharp pixels when the picture is scaled to the window (default: bilinear with super-sampling, nearest without) |
+| `BEN10_PRESENT_FILTER=nearest` | sharp pixels when the picture is scaled to the window; `linear` smooth; `auto` (default): bilinear with super-sampling or a picture larger than the PS2's, nearest without |
 | `BEN10_VSYNC=0` | the window does not wait for the display's refresh (lower latency, may tear) |
 | `BEN10_PRESENTER=sdl` | SDL's 2D renderer draws the picture instead of the Vulkan presenter (for a machine where the Vulkan presenter misbehaves; the log says which one draws) |
 
@@ -236,6 +236,7 @@ built and is off by default:
 |---|---|
 | `BEN10_GS_GPU=native` | the native renderer draws instead of paraLLEl-GS |
 | `BEN10_NATIVE_SCALE=3` | resolution as a multiple of the PS2's: `2.5` is 1600x1120, `3` is 1920x1344, `5` is 3200x2240 (default 1) |
+| `BEN10_NATIVE_SCALE=screen` | the picture drawn at exactly the size it fills on the screen (1920x1080 in a 1080p screen with widescreen, 1440x1080 in 4:3), one scale across and another down, so it reaches the screen pixel for pixel; follows the window when it is resized (findings/43) |
 | `BEN10_NATIVE_SSAA=2` | anti-aliasing: drawn at 2 (or 3, 4) times the scale, averaged per pixel (4 times the GPU work at 2) |
 | `BEN10_NATIVE_MIP_BIAS=auto` | sharper textures at a higher scale (mip levels chosen as if at the PS2's pixel size) |
 | `BEN10_NATIVE_SHARP=1` | one CRT circuit instead of the game's two-line anti-flicker blend |

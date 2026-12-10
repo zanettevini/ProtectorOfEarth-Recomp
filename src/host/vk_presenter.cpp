@@ -52,6 +52,7 @@
 #include "blit_frag.h"
 #include "blit_vert.h"
 
+#include <cmath>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
@@ -74,6 +75,7 @@ namespace ben10::host
     {
         SharedPictureSource *g_source = nullptr;
         Vulkan::WSI *g_wsi = nullptr; // for the vertical sync applier (window thread)
+        PictureAreaListener g_areaListener = nullptr;
 
         // The PC Settings menu's vertical sync (window thread, before
         // begin_frame: Granite recreates the swapchain at once).
@@ -316,6 +318,33 @@ namespace ben10::host
                     frame.pixels(*frame.runtime, m_pixels, m_pixelWidth, m_pixelHeight))
                     m_pixelsPending = true;
 
+                // The picture area (see setPictureAreaListener): the
+                // rectangle a picture of the display's aspect fills; the
+                // PS2's 640x448 ratio when the game sets none.
+                {
+                    int pixelWidth = 0, pixelHeight = 0;
+                    SDL_GetWindowSizeInPixels(m_window, &pixelWidth, &pixelHeight);
+                    const float screenWidth = float(std::max(0, pixelWidth));
+                    const float screenHeight = float(std::max(0, pixelHeight));
+                    const float aspect = frame.displayAspect > 0.0f ? frame.displayAspect : 640.0f / 448.0f;
+                    const float areaHeight = std::min(screenHeight, screenWidth / aspect);
+                    const uint32_t width = uint32_t(std::lround(areaHeight * aspect));
+                    const uint32_t height = uint32_t(std::lround(areaHeight));
+                    if (width != m_areaWidth || height != m_areaHeight)
+                    {
+                        m_areaWidth = width;
+                        m_areaHeight = height;
+                        m_areaFrames = 0;
+                    }
+                    else if (m_areaFrames < 30u && ++m_areaFrames == 30u && g_areaListener && width > 0u && height > 0u &&
+                             (width != m_reportedWidth || height != m_reportedHeight))
+                    {
+                        m_reportedWidth = width;
+                        m_reportedHeight = height;
+                        g_areaListener(width, height);
+                    }
+                }
+
                 // The PC Settings menu: input and changes, before the frame.
                 m_settings.update(frame.runtime, frame.linearFilter);
 
@@ -524,6 +553,9 @@ namespace ben10::host
 
             SDL_Window *m_window = nullptr;
             PcSettings m_settings;
+            // The picture area (setPictureAreaListener).
+            uint32_t m_areaWidth = 0, m_areaHeight = 0, m_areaFrames = 0;
+            uint32_t m_reportedWidth = 0, m_reportedHeight = 0;
             // The platform outlives the WSI (declared first, destroyed last).
             std::unique_ptr<SdlPlatform> m_platform;
             std::unique_ptr<Vulkan::WSI> m_wsi;
@@ -554,6 +586,11 @@ namespace ben10::host
         // Never destroyed: the host calls stop() before the window goes.
         static Presenter *presenter = new Presenter();
         runtime.setHostPresenter(presenter);
+    }
+
+    void setPictureAreaListener(PictureAreaListener listener)
+    {
+        g_areaListener = listener;
     }
 
     void setSharedPictureSource(SharedPictureSource *source)

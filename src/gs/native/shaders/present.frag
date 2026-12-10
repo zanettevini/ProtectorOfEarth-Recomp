@@ -15,10 +15,11 @@ layout(push_constant, std430) uniform PresentConstants
 {
     vec2 offset1;      // circuit 1: image pixel of the output's top-left
     vec2 offset2;
-    float scale1;      // image pixels per output pixel
-    float scale2;
+    vec2 scale1;       // image pixels per output pixel (across, down)
+    vec2 scale2;
     uint flags;        // bit 0 EN1, 1 EN2, 2 MMOD, 3 SLBG, 4 circuit 1 alpha is GS-scaled (render target)
     float alp;         // PMODE ALP / 255
+    vec2 pad;
     vec4 background;   // BGCOLOR, 0-1
 } pc;
 
@@ -27,17 +28,17 @@ layout(location = 0) out vec4 oColor;
 // `scale` image pixels per output pixel. Above 1 (super-sampling, an
 // option of the native renderer) the output pixel is the mean of the
 // scale x scale image pixels it covers: the anti-aliasing.
-vec4 readCircuit(sampler2D image, vec2 offset, float scale)
+vec4 readCircuit(sampler2D image, vec2 offset, vec2 scale)
 {
     ivec2 size = textureSize(image, 0);
-    if (scale < 1.5)
+    if (max(scale.x, scale.y) < 1.5)
     {
         ivec2 at = ivec2(floor(offset + gl_FragCoord.xy * scale));
         if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, size)))
             return vec4(0.0);
         return texelFetch(image, at, 0);
     }
-    int n = int(scale + 0.5);
+    int n = int(scale.x + 0.5); // super-sampling: the same factor both ways
     ivec2 base = ivec2(floor(offset)) + ivec2(floor(gl_FragCoord.xy)) * n;
     vec4 sum = vec4(0.0);
     for (int y = 0; y < n; ++y)

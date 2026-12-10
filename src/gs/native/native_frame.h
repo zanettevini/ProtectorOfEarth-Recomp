@@ -94,6 +94,9 @@ namespace ben10::native
         uint32_t scissorY0;
         uint32_t scissorY1;
         uint32_t fogRgb;
+        // 1: the primitives are sprites (drawn edge-aligned above 1x,
+        // prim.vert, findings/43)
+        uint32_t sprite;
     };
 
     struct Command

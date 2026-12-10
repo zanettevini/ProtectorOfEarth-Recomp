@@ -429,7 +429,7 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
             "${CMAKE_SOURCE_DIR}/src/gs/pgs_mirror.cpp"
             "${CMAKE_SOURCE_DIR}/src/gs/pgs_view.cpp")
         target_include_directories(ben10_pgs PRIVATE "${CMAKE_SOURCE_DIR}/src")
-        target_link_libraries(ben10_pgs PRIVATE parallel-gs ps2_runtime)
+        target_link_libraries(ben10_pgs PRIVATE parallel-gs ps2_runtime ben10_settings)
         target_link_libraries(ben10_poe PRIVATE ben10_pgs)
 
     endif()

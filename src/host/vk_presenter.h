@@ -61,6 +61,13 @@ namespace ben10::host
     // Before run(): the native renderer's shared pictures.
     void setSharedPictureSource(SharedPictureSource *source);
 
+    // The window's picture area (the rectangle the picture fills, in
+    // pixels) once it has stayed the same for half a second, and again each
+    // time it changes: the native renderer can then draw at exactly that
+    // size (BEN10_NATIVE_SCALE=screen, findings/43). Window thread.
+    using PictureAreaListener = void (*)(uint32_t width, uint32_t height);
+    void setPictureAreaListener(PictureAreaListener listener);
+
     // Closes an exported handle that nobody will import (Windows HANDLE or
     // file descriptor).
     void closeSharedHandle(intptr_t handle);

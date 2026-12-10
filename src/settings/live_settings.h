@@ -85,6 +85,12 @@ namespace ben10::settings
     // failure.
     bool save(const std::vector<std::pair<std::string, std::string>> &changes, std::string &error);
 
+    // BEN10_PRESENT_FILTER=auto (the default): the scaling the GS mode
+    // picked (bilinear for a picture larger than the PS2's), set by its
+    // set-up (native_install.cpp, pgs_mirror.cpp).
+    void setAutomaticFilter(bool linear);
+    bool automaticFilter();
+
     // While true the game's controllers read as released (players.cpp):
     // the PC Settings menu has the keyboard and gamepads.
     void setGameInputBlocked(bool blocked);

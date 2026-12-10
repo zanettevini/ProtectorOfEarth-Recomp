@@ -83,9 +83,12 @@ namespace ben10::gs_async
                 runtime.setHostFullscreen(true);
                 std::fprintf(stderr, "[window] borderless fullscreen (BEN10_FULLSCREEN; F11 toggles)\n");
             }
-            if (const char *filter = std::getenv("BEN10_PRESENT_FILTER"); filter && *filter)
+            // "auto" (the default) keeps the GS mode's choice; "bilinear"
+            // is what the first PC Settings menu wrote for "linear".
+            if (const char *filter = std::getenv("BEN10_PRESENT_FILTER");
+                filter && *filter && std::strcmp(filter, "auto") != 0)
             {
-                const bool linear = std::strcmp(filter, "linear") == 0;
+                const bool linear = std::strcmp(filter, "linear") == 0 || std::strcmp(filter, "bilinear") == 0;
                 runtime.setPresentationFilter(linear);
                 std::fprintf(stderr, "[window] %s scaling (BEN10_PRESENT_FILTER)\n", linear ? "bilinear" : "nearest-pixel");
             }

@@ -73,6 +73,7 @@ namespace ben10::native
             k.pabe = s.pabe ? 1u : 0u;
             k.colclamp = static_cast<uint32_t>(s.colclamp & 1u);
             k.dthe = static_cast<uint32_t>(s.dthe & 1u);
+            k.sprite = s.prim.type == GS_PRIM_SPRITE ? 1u : 0u;
             k.dimx = k.dthe ? s.dimx : 0u;
             k.abe = s.prim.abe ? 1u : 0u;
             k.tme = s.prim.tme ? 1u : 0u;

@@ -65,7 +65,9 @@ namespace ben10::host
         {
             if (!g_runtime)
                 return false;
-            g_runtime->setPresentationFilter(value == "bilinear");
+            // "auto": what the GS mode picked (settings::automaticFilter).
+            const bool linear = value == "auto" ? settings::automaticFilter() : (value == "linear" || value == "bilinear");
+            g_runtime->setPresentationFilter(linear);
             return true;
         }
 
@@ -389,13 +391,12 @@ namespace ben10::host
                     ImGui::SeparatorText(section);
                 }
                 // The value shown: the window's own state where the port
-                // knows it better than the variable (F11, a scale above 1
-                // switching the filter).
+                // knows it better than the variable (F11).
                 std::string value = settings::current(option);
                 if (std::strcmp(option.variable, "BEN10_FULLSCREEN") == 0)
                     value = ps2HostFullscreen() ? "1" : "0";
-                else if (std::strcmp(option.variable, "BEN10_PRESENT_FILTER") == 0)
-                    value = linearFilter ? "bilinear" : "nearest";
+                else if (std::strcmp(option.variable, "BEN10_PRESENT_FILTER") == 0 && value == "bilinear")
+                    value = "linear"; // the first menu wrote this name
                 int selected = -1;
                 for (size_t i = 0; i < option.choices.size(); ++i)
                 {
