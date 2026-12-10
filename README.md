@@ -12,7 +12,7 @@
 ![License](https://img.shields.io/badge/license-GPL--3.0-green)
 ![Built with PS2Recomp](https://img.shields.io/badge/built%20with-PS2Recomp-8A2BE2)
 
-**[About](#-about)** · **[Screenshots](#-screenshots)** · **[Going native](#-going-native)** · **[Building](#%EF%B8%8F-building)** · **[Documentation](#-documentation)** · **[Contributing](#-contributing)**
+**[About](#-about)** · **[Features](#-features)** · **[Screenshots](#-screenshots)** · **[Going native](#-going-native)** · **[Building](#%EF%B8%8F-building)** · **[Documentation](#-documentation)** · **[Contributing](#-contributing)**
 
 <img width="1920" height="620" alt="image" src="https://github.com/user-attachments/assets/cdbb1857-d102-478c-afb1-c35df26b8d5c" />
 <sub>Sebatime</sub>
@@ -22,7 +22,7 @@
 <br>
 
 > [!WARNING]
-> **Not playable yet.** The game's code is translated to C++, compiles in full and runs up to its menus and the loading of the first level. See the milestones below.
+> **In development, not released.** The game runs from its menus into the levels: the first two were played to the end on Windows, and the levels run at 60 fps and in widescreen as options. It has not been played through to the end yet, and there is no ready-made download: you build it yourself. See the milestones below.
 
 > [!IMPORTANT]
 > **No game files are included.** You need your own disc of *Ben 10: Protector of Earth* (PS2, **USA**, SLUS-21661) dumped to an `.iso`. The game is built on your computer from it.
@@ -34,6 +34,19 @@
 It isn't an emulator: the PS2 program is [translated into C++ ahead of time](docs/02-how-the-port-works.md) by [PS2Recomp](https://github.com/ran-j/PS2Recomp) and built as a native Windows or Linux program. The parts that still pretend to be a PS2 (the I/O processor, the vector units, the graphics chip, the sound) are then replaced, one by one, with the port's own code.
 
 The project follows the organisation of [Mind over Recomp](https://github.com/Maxilure/MindOver-Recomp): everything learned about the game becomes a note in [docs/findings/](docs/findings/README.md).
+
+## ✨ Features
+
+By default the port looks and plays like the PS2 game. Everything below is an option, set in **`ben10_poe.ini`** (written next to the program on its first run) or as an environment variable; the full list is in [Building](docs/01-building.md).
+
+| | |
+|---|---|
+| 🖥️ **Resolution** | the port's own Vulkan renderer draws the game's triangles at up to several times the PS2's 640x448, with anti-aliasing and sharper textures (`renderer = native`, `scale`, `antialiasing`; [findings/34](docs/findings/34-native-renderer.md)) |
+| 🎞️ **60 fps** | the levels at 60 frames per second, the game's own frame-rate setting, with gameplay timing kept (`fps60 = 1`; [findings/35](docs/findings/35-frame-rate.md)) |
+| ↔️ **Widescreen** | the game's own complete 16:9 mode: more of the world on the sides, nothing stretched (`widescreen = 1`; [findings/36](docs/findings/36-widescreen.md)) |
+| 🎮 **Controllers** | keyboard and any gamepad through SDL3, with vibration; two-player co-op with a second gamepad (`player2 = 1`), and a base for up to four ([findings/39](docs/findings/39-vibration.md), [findings/40](docs/findings/40-controllers-players-iop-modules.md)) |
+| 🪟 **Window** | SDL3 with a Vulkan swapchain, vertical sync, borderless fullscreen with **F11**, any window size ([findings/38](docs/findings/38-sdl3-host-vulkan-presenter.md)) |
+| 💾 **Saves** | memory cards kept as folders on the PC (`save_folder`) |
 
 ## 📸 Screenshots
 
@@ -65,17 +78,17 @@ The game's code is already translated to C++. What is still emulated is the **PS
 | Boot | ✅ | loads the 8 IOP modules and its data, runs past 3,000 frames once the runtime's own data left the game's heap (findings/15 s.15) |
 | First frame | ✅ | the memory card warning, drawn by the game under Xvfb, Linux (findings/15 s.16); not compared with PCSX2 yet |
 | Main menu | ✅ | memory card found (libmc bound), save created, title screen and main menu (findings/18) |
-| Playable level | 🔧 | the first two levels played to the end on Windows (findings/20 s.43); the first level runs at the game's own 30 fps, fights included, with clang-cl (29-31, one short dip to 27; findings/19 s.12) |
+| Playable level | 🔧 | the first two levels played to the end on Windows (findings/20 s.43); 60 fps option (findings/35), the game's own 16:9 widescreen (findings/36), up to 3x resolution with anti-aliasing at 60 VBlanks a second on Windows (findings/34, 37); the whole game not played through yet |
 
-**PS2 pieces replaced by the port's own code: 19 of 27 (70%)** `▰▰▰▰▰▰▰▱▱▱`
+**PS2 pieces replaced by the port's own code: 22 of 28 (79%)** `▰▰▰▰▰▰▰▰▱▱`
 
 | PS2 piece | Replaced | Becomes |
 |---|---|---|
-| IOP modules | `▰▰▰▰▱▱▱▱▱▱` 4 / 9 | port services answering each request (RPC) of the game, without running the IRX |
+| IOP modules | `▰▰▰▰▰▰▱▱▱▱` 5 / 9 | port services answering each request (RPC) of the game, without running the IRX |
 | VU microprograms | `▰▰▰▰▰▰▰▰▰▰` 9 / 9 | C++ translated at build time from the .DVP.ovlytab table (findings/11), run on the port's own VU model, src/vu/core (findings/21 s.35) |
-| Graphics (GS) | `▰▰▰▰▰▰▰▰▰▰` 4 / 4 | a Vulkan renderer: paraLLEl-GS (LGPL, Arntzen Software), built into the port and fed by it (decision D4) |
+| Graphics (GS) | `▰▰▰▰▰▰▰▰▰▰` 4 / 4 | Vulkan renderers: the port's own native renderer (any resolution, decision D19, findings/34) or paraLLEl-GS (LGPL, Arntzen Software, decision D4); the window on SDL3 with a Vulkan swapchain (findings/38) |
 | Sound | `▰▰▰▰▰▰▰▰▰▰` 2 / 2 | each audio frame straight to the PC's output |
-| Controllers | `▱▱▱▱▱▱▱▱▱▱` 0 / 1 | SDL3: keyboard, mouse and any controller |
+| Controllers | `▰▰▰▰▰▰▰▰▰▰` 2 / 2 | SDL3: keyboard and any gamepad, up to four players, vibration |
 | Saves | `▱▱▱▱▱▱▱▱▱▱` 0 / 1 | save files on the PC, no memory card |
 | Videos | `▱▱▱▱▱▱▱▱▱▱` 0 / 1 | the PC's video decoder (if the game has MPEG videos) |
 
@@ -84,7 +97,7 @@ Not counted: 42 EE kernel syscalls (threads, semaphores, interrupts), already tr
 
 ## 🛠️ Building
 
-The full walkthrough, Windows and Linux, is in **[Building](docs/01-building.md)**. You need CMake 3.21+, Ninja, Python 3, Git, a C++20 compiler (Visual Studio 2022 or GCC 13+/Clang) and, to analyse the executable, Ghidra 12.1 with JDK 21.
+The full walkthrough, Windows and Linux, is in **[Building](docs/01-building.md)**. You need CMake 3.21+, Ninja, Python 3, Git, a C++20 compiler (Visual Studio 2022 or GCC 13+/Clang) and, to analyse the executable, Ghidra 12.1 with JDK 21. CMake downloads the rest (SDL3, paraLLEl-GS, Granite...) at pinned versions. To run the game: a GPU with a Vulkan driver (without one, the CPU draws, more slowly).
 
 <details>
 <summary><b>Build commands</b></summary>
@@ -156,6 +169,8 @@ Contributions of any kind are welcome: code, reverse engineering, testing, bug r
 ## 💛 Credits
 
 - **[PS2Recomp](https://github.com/ran-j/PS2Recomp)** (ran-j and contributors): the recompiler and runtime this port is built on
+- **[SDL](https://github.com/libsdl-org/SDL)**: the window, keyboard, gamepads and sound
+- **[paraLLEl-GS](https://github.com/Arntzen-Software/parallel-gs)** and **[Granite](https://github.com/Themaister/Granite)** (Hans-Kristian Arntzen and contributors): a Vulkan GS and the Vulkan layer the port's own renderer and window are built on
 - **[PCSX2](https://github.com/PCSX2/pcsx2)**: the PS2 behaviour reference used by the tests
 - **[PS2SDK](https://github.com/ps2dev/ps2sdk)**: the open-source SDK used to recognise the Sony library functions in the executable
 - **[Mind over Recomp](https://github.com/Maxilure/MindOver-Recomp)** (Maxilure): the model for the organisation, the agent rules and this progress board
