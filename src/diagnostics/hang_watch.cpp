@@ -181,5 +181,8 @@ namespace ben10::hang_watch
     }
 }
 
+// The registration's names are made from its line number, and the port's
+// sources are built as unity batches: this line must not match another
+// source's registration line (vibration.cpp's is 184).
 PS2_REGISTER_GAME_OVERRIDE("Hang watch and heap refusals (BEN10_HANG_WATCH)", "SLUS_216.61", 0x00100008u, 0u,
                            &ben10::hang_watch::apply);
