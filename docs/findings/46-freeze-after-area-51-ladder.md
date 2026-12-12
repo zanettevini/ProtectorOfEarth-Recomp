@@ -68,3 +68,10 @@ With the hang watch in the build, a run from the map straight into Area
 ## 5. Open
 
 The cause of these stops: to be read from the hang watch's RAM copies.
+
+## 6. Later
+
+The game thread's pc at this freeze, 0x001C1CD8, is `scePadSetActDirect`,
+one of the port's native replacements that did not return to `$ra`; a call
+to it resumed by the scheduler runs again for ever. That bug is fixed in
+findings/48 s.5 and is the likely cause; not yet confirmed on Windows.

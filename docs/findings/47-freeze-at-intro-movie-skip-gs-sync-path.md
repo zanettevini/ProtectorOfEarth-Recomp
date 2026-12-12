@@ -81,3 +81,10 @@ EE-time point as before, reached with 32 times fewer checkpoints. A wait of
   this is the fix the analysis points to, not yet confirmed on Windows.
   If it happens again, the `[gs-sync]` line says which path the game was
   waiting for.
+
+## 7. Later
+
+findings/48 s.4-5 found a freeze of the same look (PS2 clock crawling at a
+movie) caused by native libpad functions that did not return to `$ra`; the
+pad is read while movies are skipped, so it is a likely cause here too. The
+`sceGsSyncPath` change stays: it removes the crawl of that wait either way.

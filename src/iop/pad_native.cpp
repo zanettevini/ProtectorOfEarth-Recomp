@@ -100,6 +100,8 @@ namespace ben10::pad_native
         // scePadInit (0x001C10C8)
         void padInit(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             std::lock_guard<std::mutex> lock(g_lock);
             for (auto &port : g_slots)
                 port.fill(Slot{});
@@ -110,6 +112,8 @@ namespace ben10::pad_native
         // frames); its first 32 bytes are cleared, as PS2Recomp's stub did.
         void padPortOpen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             const uint32_t dma = getRegU32(ctx, 6);
             uint8_t *area = dma != 0u ? getMemPtr(rdram, dma) : nullptr;
             std::lock_guard<std::mutex> lock(g_lock);
@@ -130,6 +134,8 @@ namespace ben10::pad_native
         // scePadRead (0x001C17B8): a2 = 32 bytes for the frame.
         void padRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             uint8_t *out = getMemPtr(rdram, getRegU32(ctx, 6));
             const int player = input::playerAt(arg(ctx, 4), arg(ctx, 5));
             Slot slot;
@@ -168,6 +174,8 @@ namespace ben10::pad_native
         // scePadGetState (0x001C1830)
         void padGetState(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             const bool present = hasController(ctx);
             std::lock_guard<std::mutex> lock(g_lock);
             Slot *slot = slotOf(ctx);
@@ -189,6 +197,8 @@ namespace ben10::pad_native
         // scePadSetReqState (0x001C18B0)
         void padSetReqState(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             std::lock_guard<std::mutex> lock(g_lock);
             if (Slot *slot = slotOf(ctx); slot && slot->open)
             {
@@ -201,6 +211,8 @@ namespace ben10::pad_native
         // scePadGetReqState (0x001C1968)
         void padGetReqState(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             std::lock_guard<std::mutex> lock(g_lock);
             const Slot *slot = slotOf(ctx);
             setReturnS32(ctx, int32_t(slot ? slot->requestState : 0u));
@@ -217,6 +229,8 @@ namespace ben10::pad_native
         // 2 and 4 are not read by the game: 0.
         void padInfoAct(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             std::lock_guard<std::mutex> lock(g_lock);
             const Slot *slot = slotOf(ctx);
             const int act = arg(ctx, 6);
@@ -238,6 +252,8 @@ namespace ben10::pad_native
         // extended ID, 3 current offset, 4 mode table), a3 = table index.
         void padInfoMode(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             std::lock_guard<std::mutex> lock(g_lock);
             const Slot *slot = slotOf(ctx);
             if (!slot || !slot->open)
@@ -259,6 +275,8 @@ namespace ben10::pad_native
         // scePadSetMainMode (0x001C1C20): a2 = 1 analog (DualShock), 0 digital.
         void padSetMainMode(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             std::lock_guard<std::mutex> lock(g_lock);
             Slot *slot = slotOf(ctx);
             if (!slot || !slot->open)
@@ -275,6 +293,8 @@ namespace ben10::pad_native
         // scePadSetButtonInfo (0x001C1E78): a2 = the pressure-sensitive buttons.
         void padSetButtonInfo(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             std::lock_guard<std::mutex> lock(g_lock);
             if (Slot *slot = slotOf(ctx); slot && slot->open)
             {
@@ -288,6 +308,8 @@ namespace ben10::pad_native
         // scePadInfoPressMode (0x001C1F28): the pad has pressure buttons.
         void padInfoPressMode(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             std::lock_guard<std::mutex> lock(g_lock);
             const Slot *slot = slotOf(ctx);
             setReturnS32(ctx, slot && slot->open ? 1 : 0);
@@ -296,6 +318,8 @@ namespace ben10::pad_native
         // scePadEnterPressMode (0x001C1FA8)
         void padEnterPressMode(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             std::lock_guard<std::mutex> lock(g_lock);
             Slot *slot = slotOf(ctx);
             if (!slot || !slot->open)
@@ -313,6 +337,8 @@ namespace ben10::pad_native
         // is not exceeded; PS2Recomp's stub answered 0x0200.
         void padGetModVersion(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             setReturnS32(ctx, 0x0200);
         }
 

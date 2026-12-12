@@ -1,0 +1,385 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] ps2xIOP: native module images, native SIF command handlers, SIF commands and disc lookups from native code
+
+What was missing:
+  The program could rewrite an IOP module natively only when the EE loads
+  it by file name (registerNativeModule) and talks to it by RPC
+  (registerNativeRpcServer). Ben 10's movie player loads its IOP sound
+  module from EE memory (sceSifLoadModuleBuffer, no file name) and talks to
+  it with SIF commands both ways (findings/25, findings/48), so the module
+  could only run in the IOP interpreter (the port's debt T1).
+
+The change (iop_native_imports.h, iop_emulator.cpp):
+  - registerNativeModuleImage(iopmodName, start, stop): a module image whose
+    .iopmod section names `iopmodName` (e.g. "RAD_IOP_SIDE") is not loaded
+    into IOP RAM nor run; the load gets a module ID and calls `start` with
+    argv (argv[0] = the path or "buffer@0x..."); its result is the start
+    result. Stopping that ID calls `stop`.
+  - setNativeSifCommandHandler(commandId, handler): sceSifSendCmd from the
+    EE for that command number goes to the handler (the whole packet), on
+    the IOP clock at the current cycle, before any guest module handler.
+  - NativeImportCall::sendSifCommand: the IOP's sceSifSendCmd for native
+    code (extra data from host memory, header filled as iop_rpc.cpp does).
+  - NativeImportCall::findDiscFile: sceCdSearchFile's lookup on the IOP's
+    virtual disc (lsn and size).
+  Nothing changes for modules that are not registered.
+
+How it was found / tested: reading the module (findings/48); the native
+  module in src/iop/bink_snd_native.cpp plays the five intro movies and the
+  cutscenes with the native module image, its commands and replies traced.
+--- a/ps2xIOP/include/ps2x/iop/iop_native_imports.h
++++ b/ps2xIOP/include/ps2x/iop/iop_native_imports.h
+@@ -18,6 +18,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <functional>
++#include <string>
+ #include <string_view>
+ #include <vector>
+ 
+@@ -64,6 +65,33 @@
+             return false;
+         }
+         [[nodiscard]] virtual uint32_t maxFreeMemory() const { return 0u; }
++        // Sends the EE a SIF command, as sceSifSendCmd / isceSifSendCmd do
++        // on the IOP: `packet` (16 to 112 bytes; the call fills its 12-byte
++        // header: size word, extra destination, command number) goes to the
++        // EE handler registered for `commandId`, and `extra` (host bytes, may
++        // be empty) is written to EE address `extraDestination` first.
++        // False when it was not sent.
++        virtual bool sendSifCommand(uint32_t commandId, const void *packet, size_t packetSize, const void *extra,
++                                    uint32_t extraSize, uint32_t extraDestination)
++        {
++            (void)commandId;
++            (void)packet;
++            (void)packetSize;
++            (void)extra;
++            (void)extraSize;
++            (void)extraDestination;
++            return false;
++        }
++        // sceCdSearchFile on the disc the IOP reads: the file's first sector
++        // and size in bytes. False when the file is not found (or the IOP
++        // reads a real disc image, whose files this lookup does not know).
++        [[nodiscard]] virtual bool findDiscFile(std::string_view path, uint32_t &lsn, uint32_t &sizeBytes)
++        {
++            (void)path;
++            (void)lsn;
++            (void)sizeBytes;
++            return false;
++        }
+     };
+ 
+     // Returns true when it handled the ordinal; false lets the call go to the
+@@ -98,4 +126,28 @@
+     // True when `name` (a path or file name, any case, with or without
+     // ".irx") was registered with registerNativeModule.
+     [[nodiscard]] bool isNativeModule(std::string_view name);
++
++    // Native module images: a program can rewrite an IOP module that the EE
++    // loads from its own memory (sceSifLoadModuleBuffer) or by path, and
++    // whose code then never runs. The module is recognised by the name in
++    // its IRX's .iopmod section (e.g. "RAD_IOP_SIDE"), case-sensitive. The
++    // load gives it a module ID and calls `start` (argv[0] is the module's
++    // path or "buffer@0x<address>", then one string per argument) instead
++    // of the IRX's entry; its result is the load's start result (0
++    // resident, 1 not resident, 2 removable resident, as loadcore). Stopping
++    // that module ID (PS2Runtime::stopIopModule) calls `stop`. Nothing of
++    // the IRX is copied to IOP RAM. Process-wide; an empty `start` removes
++    // the entry.
++    using NativeModuleStart = std::function<int32_t(NativeImportCall &context, const std::vector<std::string> &argv)>;
++    using NativeModuleStop = std::function<void(NativeImportCall &context)>;
++    void registerNativeModuleImage(std::string_view iopmodName, NativeModuleStart start, NativeModuleStop stop);
++
++    // Native SIF command handlers: a command the EE sends with
++    // sceSifSendCmd for `commandId` goes to `handler` (with the whole
++    // packet, header included) instead of an IOP module's handler. The
++    // handler runs on the IOP clock as the module's interrupt-time handler
++    // would (at the IOP's current cycle). An empty handler removes it.
++    // Process-wide.
++    using NativeSifCommandHandler = std::function<void(NativeImportCall &context, const std::vector<uint8_t> &packet)>;
++    void setNativeSifCommandHandler(uint32_t commandId, NativeSifCommandHandler handler);
+ }
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -20,6 +20,7 @@
+ #include "ps2x/iop/ps2_path.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <cctype>
+ #include <map>
+ #include <mutex>
+@@ -102,6 +103,93 @@
+             return {};
+         }
+ 
++        // Native module images (iop_native_imports.h): .iopmod name -> entries.
++        struct NativeModuleImage
++        {
++            std::string name;
++            NativeModuleStart start;
++            NativeModuleStop stop;
++        };
++
++        struct NativeModuleImageRegistry
++        {
++            std::mutex mutex;
++            std::vector<NativeModuleImage> images;
++        };
++
++        NativeModuleImageRegistry &nativeModuleImageRegistry()
++        {
++            static NativeModuleImageRegistry registry;
++            return registry;
++        }
++
++        std::optional<NativeModuleImage> findNativeModuleImage(std::string_view name)
++        {
++            NativeModuleImageRegistry &registry = nativeModuleImageRegistry();
++            std::lock_guard<std::mutex> lock(registry.mutex);
++            for (const auto &image : registry.images)
++                if (image.name == name)
++                    return image;
++            return std::nullopt;
++        }
++
++        // Native SIF command handlers (iop_native_imports.h): command -> handler.
++        struct NativeSifCommandRegistry
++        {
++            std::mutex mutex;
++            std::vector<std::pair<uint32_t, NativeSifCommandHandler>> handlers;
++        };
++
++        NativeSifCommandRegistry &nativeSifCommandRegistry()
++        {
++            static NativeSifCommandRegistry registry;
++            return registry;
++        }
++
++        NativeSifCommandHandler findNativeSifCommandHandler(uint32_t commandId)
++        {
++            NativeSifCommandRegistry &registry = nativeSifCommandRegistry();
++            std::lock_guard<std::mutex> lock(registry.mutex);
++            for (const auto &entry : registry.handlers)
++                if (entry.first == commandId)
++                    return entry.second;
++            return {};
++        }
++
++        // The module name an IRX carries in its .iopmod section (type
++        // 0x70000080): six words (module info, entry, gp, text, data and
++        // bss sizes), a 16-bit version, then the NUL-terminated name at
++        // +0x1A. Empty when the image has none.
++        std::string iopmodName(std::span<const uint8_t> image)
++        {
++            auto le16 = [&](size_t at) -> uint32_t
++            { return at + 2u <= image.size() ? static_cast<uint32_t>(image[at] | (image[at + 1u] << 8)) : 0u; };
++            auto le32 = [&](size_t at) -> uint32_t
++            { return at + 4u <= image.size() ? le16(at) | (le16(at + 2u) << 16) : 0u; };
++            if (image.size() < 0x34u || image[0] != 0x7Fu || image[1] != 'E' || image[2] != 'L' || image[3] != 'F')
++                return {};
++            const uint32_t shoff = le32(0x20u);
++            const uint32_t shentsize = le16(0x2Eu);
++            const uint32_t shnum = le16(0x30u);
++            if (shoff == 0u || shentsize < 0x28u)
++                return {};
++            for (uint32_t i = 0; i < shnum; ++i)
++            {
++                const size_t header = static_cast<size_t>(shoff) + static_cast<size_t>(i) * shentsize;
++                if (header + 0x28u > image.size() || le32(header + 4u) != 0x70000080u)
++                    continue;
++                const size_t offset = le32(header + 0x10u);
++                const size_t size = le32(header + 0x14u);
++                if (size <= 0x1Au || offset + size > image.size())
++                    return {};
++                std::string name;
++                for (size_t at = offset + 0x1Au; at < offset + size && image[at] != 0u; ++at)
++                    name.push_back(static_cast<char>(image[at]));
++                return name;
++            }
++            return {};
++        }
++
+         NativeImportHandler findNativeImportLibrary(std::string_view library)
+         {
+             NativeImportRegistry &registry = nativeImportRegistry();
+@@ -129,6 +217,10 @@
+             uint32_t entry = 0;
+             uint32_t gp = 0;
+             bool resident = false;
++            // A native module image (registerNativeModuleImage): no IRX
++            // in IOP RAM; stopping it calls this.
++            bool native = false;
++            NativeModuleStop nativeStop;
+         };
+ 
+         struct GuestCallback
+@@ -196,6 +288,38 @@
+             uint32_t allocateMemory(uint32_t size) override { return m_impl.memory.allocate(size, 16u); }
+             bool freeMemory(uint32_t address) override { return m_impl.memory.freeAllocation(address); }
+             uint32_t maxFreeMemory() const override { return m_impl.memory.maxFreeMemory(); }
++            bool sendSifCommand(uint32_t commandId, const void *packet, size_t packetSize, const void *extra,
++                                uint32_t extraSize, uint32_t extraDestination) override
++            {
++                // As iop_rpc.cpp's sceSifSendCmd: the extra data first, then
++                // the packet with its header, to the EE's handler.
++                constexpr size_t kHeaderSize = 16u;
++                constexpr size_t kMaxPacketSize = 112u;
++                if (!packet || packetSize < kHeaderSize || packetSize > kMaxPacketSize)
++                    return false;
++                if (extraSize > 0u &&
++                    (!extra || extraDestination == 0u || !m_impl.host.writeGuest(extraDestination, extra, extraSize)))
++                    return false;
++                std::vector<uint8_t> bytes(static_cast<const uint8_t *>(packet),
++                                           static_cast<const uint8_t *>(packet) + packetSize);
++                const uint32_t sizeWord = static_cast<uint32_t>(packetSize) | (extraSize << 8u);
++                const uint32_t destination = extraSize > 0u ? extraDestination : 0u;
++                std::memcpy(bytes.data() + 0u, &sizeWord, sizeof(sizeWord));
++                std::memcpy(bytes.data() + 4u, &destination, sizeof(destination));
++                std::memcpy(bytes.data() + 8u, &commandId, sizeof(commandId));
++                // A command no EE handler takes is still a finished DMA.
++                (void)m_impl.host.sendSifCommand(commandId, bytes.data(), bytes.size());
++                return true;
++            }
++            bool findDiscFile(std::string_view path, uint32_t &lsn, uint32_t &sizeBytes) override
++            {
++                const auto found = m_impl.cdvd.findFile(path);
++                if (!found)
++                    return false;
++                lsn = found->lsn;
++                sizeBytes = found->sizeBytes;
++                return true;
++            }
+ 
+         private:
+             Impl &m_impl;
+@@ -748,6 +872,13 @@
+         ModuleLoadResult loadImage(std::string path, std::span<const uint8_t> image, const void *arguments, uint32_t argumentSize)
+         {
+             ModuleLoadResult result{true, -1, -1};
++            // A module the program rewrote natively: its start runs instead
++            // of the IRX, nothing is loaded (registerNativeModuleImage).
++            if (const std::string name = iopmodName(image); !name.empty())
++            {
++                if (const auto native = findNativeModuleImage(name); native && native->start)
++                    return loadNativeImage(std::move(path), name, *native, arguments, argumentSize);
++            }
+             const IopImageLoadResult loaded = IopModuleLoader::load(image, memory, moduleCursor);
+             moduleCursor = loaded.nextModuleCursor;
+             if (!loaded)
+@@ -822,6 +953,43 @@
+             return result;
+         }
+ 
++        ModuleLoadResult loadNativeImage(std::string path, const std::string &name, const NativeModuleImage &native,
++                                         const void *arguments, uint32_t argumentSize)
++        {
++            Module module;
++            module.id = nextModuleId++;
++            module.path = std::move(path);
++            module.name = name;
++            module.native = true;
++            module.nativeStop = native.stop;
++            std::vector<std::string> argv{module.path};
++            if (arguments && argumentSize)
++            {
++                const char *text = static_cast<const char *>(arguments);
++                size_t at = 0u;
++                while (at < argumentSize)
++                {
++                    size_t end = at;
++                    while (end < argumentSize && text[end] != '\0')
++                        ++end;
++                    argv.emplace_back(text + at, end - at);
++                    at = end + 1u;
++                }
++            }
++            CpuState scratch{};
++            NativeCall context(*this, scratch);
++            const int32_t startResult = native.start(context, argv);
++            module.resident = startResult == 0 || startResult == 2;
++            ModuleLoadResult result{true, module.id, startResult};
++            std::ostringstream out;
++            out << "[IOP:native] module image '" << name << "' (" << module.path << ") is the program's own code; id="
++                << module.id << " start=" << startResult;
++            log(LogLevel::Info, out.str());
++            if (module.resident)
++                modules[module.id] = std::move(module);
++            return result;
++        }
++
+         ModuleLoadResult loadModule(std::string_view path, const void *arguments, uint32_t argumentSize)
+         {
+             std::vector<uint8_t> image;
+@@ -852,6 +1020,20 @@
+             auto it = modules.find(moduleId);
+             if (it == modules.end())
+                 return false;
++            if (it->second.native)
++            {
++                NativeModuleStop stop = it->second.nativeStop;
++                modules.erase(it);
++                if (stop)
++                {
++                    CpuState scratch{};
++                    NativeCall context(*this, scratch);
++                    stop(context);
++                }
++                if (result)
++                    *result = 1; // NO_RESIDENT_END, as the module's stop returns
++                return true;
++            }
+             // A removable IRX normally exposes a stop entry through module metadata. We do not guess it; terminate owned execution and release the image cleanly.
+             kernel.terminateThreadsInRange(it->second.base, it->second.size);
+             rpc.removeServersInRange(it->second.base, it->second.size);
+@@ -965,6 +1147,18 @@
+ 
+     bool IopEmulator::receiveEeCommand(uint32_t commandId, const void *packet, size_t packetSize)
+     {
++        if (NativeSifCommandHandler native = findNativeSifCommandHandler(commandId))
++        {
++            // A native module's handler (setNativeSifCommandHandler): run
++            // at the current IOP cycle, as the interrupt-time handler.
++            std::vector<uint8_t> bytes(static_cast<const uint8_t *>(packet),
++                                       static_cast<const uint8_t *>(packet) + packetSize);
++            Impl::ScheduledGuestCallback callback;
++            callback.native = [native = std::move(native), bytes = std::move(bytes)](NativeImportCall &context)
++            { native(context, bytes); };
++            m_impl->pendingGuestCallbacks.emplace(m_impl->totalCycles, std::move(callback));
++            return true;
++        }
+         uint32_t packetAddress = 0u;
+         const auto handler = m_impl->rpc.receiveEeCommand(commandId, packet, packetSize, packetAddress);
+         if (!handler)
+@@ -1108,6 +1302,30 @@
+         return std::find(registry.keys.begin(), registry.keys.end(), key) != registry.keys.end();
+     }
+ 
++    void registerNativeModuleImage(std::string_view iopmodName, NativeModuleStart start, NativeModuleStop stop)
++    {
++        detail::NativeModuleImageRegistry &registry = detail::nativeModuleImageRegistry();
++        std::lock_guard<std::mutex> lock(registry.mutex);
++        auto &images = registry.images;
++        images.erase(std::remove_if(images.begin(), images.end(),
++                                    [&](const detail::NativeModuleImage &image) { return image.name == iopmodName; }),
++                     images.end());
++        if (start)
++            images.push_back(detail::NativeModuleImage{std::string(iopmodName), std::move(start), std::move(stop)});
++    }
++
++    void setNativeSifCommandHandler(uint32_t commandId, NativeSifCommandHandler handler)
++    {
++        detail::NativeSifCommandRegistry &registry = detail::nativeSifCommandRegistry();
++        std::lock_guard<std::mutex> lock(registry.mutex);
++        auto &handlers = registry.handlers;
++        handlers.erase(std::remove_if(handlers.begin(), handlers.end(),
++                                      [&](const auto &entry) { return entry.first == commandId; }),
++                       handlers.end());
++        if (handler)
++            handlers.emplace_back(commandId, std::move(handler));
++    }
++
+     void registerNativeRpcServer(uint32_t sid, NativeRpcHandler handler)
+     {
+         detail::NativeRpcRegistry &registry = detail::nativeRpcRegistry();

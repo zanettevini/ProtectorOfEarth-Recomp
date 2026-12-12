@@ -167,6 +167,8 @@ namespace
     // "reply word != 0").
     void nativeQueueRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+        ctx->pc = getRegU32(ctx, 31);
         const uint32_t handle = getRegU32(ctx, 5);
         const uint32_t params = getRegU32(ctx, 6);
         const uint32_t callback = getRegU32(ctx, 7);
@@ -232,6 +234,8 @@ namespace
     // is no tray on the PC: always closed.
     void nativeCheckDoor(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+        ctx->pc = getRegU32(ctx, 31);
         const uint32_t callback = getRegU32(ctx, 5);
         const uint32_t argument = getRegU32(ctx, 6); // second RPC word, 0 in the game
         complete(rdram, runtime, 0u, callback, argument);

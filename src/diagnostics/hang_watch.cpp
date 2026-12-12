@@ -45,6 +45,7 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "game_overrides.h"
+#include "runtime/ee_scheduler.h"
 #include "runtime/ps2_memory.h"
 
 #include <atomic>
@@ -127,6 +128,27 @@ namespace ben10::hang_watch
         return written == PS2_RAM_SIZE;
     }
 
+    // The EE threads as the scheduler last published them (its snapshot,
+    // taken every few dispatches): where each one is and what it waits for.
+    void logThreads(PS2Runtime *runtime, const char *when)
+    {
+        static const char *const kStatus[] = {"running", "ready", "waiting", "waiting+suspended", "suspended",
+                                              "dormant"};
+        static const char *const kWait[] = {"", "sleep", "semaphore", "event flag", "vsync", "external", "mpeg"};
+        const EeKernelSnapshot snap = runtime->eeScheduler().snapshot();
+        std::fprintf(stderr, "[hang] EE threads (%s): cycle %llu, running thread %d\n", when,
+                     static_cast<unsigned long long>(snap.eeCycle), snap.runningThreadId);
+        for (const EeThreadSnapshot &t : snap.threads)
+        {
+            const unsigned status = static_cast<unsigned>(t.status);
+            const unsigned wait = static_cast<unsigned>(t.waitReason);
+            std::fprintf(stderr, "[hang]   thread %d %s%s%s (id %d) pc 0x%08X ra 0x%08X sp 0x%08X prio %d\n", t.id,
+                         status < 6u ? kStatus[status] : "?", wait != 0u ? " on " : "",
+                         wait < 7u ? kWait[wait] : "?", t.waitId, t.pc, t.ra, t.sp, t.currentPriority);
+        }
+        std::fflush(stderr);
+    }
+
     void report(PS2Runtime *runtime, const std::filesystem::path &dir, unsigned hang, double seconds, const char *what)
     {
         uint8_t *rdram = runtime->memory().getRDRAM();
@@ -137,12 +159,15 @@ namespace ben10::hang_watch
         const long long freeKb = (static_cast<long long>(limit) - static_cast<long long>(breakNow)) / 1024;
         std::fprintf(stderr, "[hang] heap: break 0x%08X, limit 0x%08X (%lld KB free); sbrk refusals: %u (last %u bytes)\n",
                      breakNow, limit, freeKb, g_refusals.load(), g_lastRefusedBytes.load());
+        logThreads(runtime, "now");
         for (int copy = 0; copy < 2; ++copy)
         {
             if (copy == 1)
                 std::this_thread::sleep_for(std::chrono::seconds(10));
             const std::filesystem::path file =
                 dir / ("hang_" + std::to_string(hang) + (copy == 0 ? "" : "_later") + ".bin");
+            if (copy == 1)
+                logThreads(runtime, "10 s later");
             if (writeRam(runtime, file))
                 std::fprintf(stderr, "[hang] RAM copy: %s\n", file.string().c_str());
             else

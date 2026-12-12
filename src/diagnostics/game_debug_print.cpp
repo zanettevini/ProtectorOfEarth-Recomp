@@ -49,6 +49,8 @@ namespace ben10::game_debug_print
 
         void nativePrint(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             const std::string format = guestString(rdram, ctx, runtime, getRegU32(ctx, 4));
             std::string out;
             int nextArg = 5; // $a1

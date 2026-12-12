@@ -108,6 +108,8 @@ namespace ben10::vibration
 
         void setActAlign(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             const int player = input::playerAt(static_cast<int>(getRegU32(ctx, 4)), static_cast<int>(getRegU32(ctx, 5)));
             std::array<uint8_t, 6> align{};
             if (player >= 0 && readSix(rdram, getRegU32(ctx, 6), align))
@@ -123,6 +125,8 @@ namespace ben10::vibration
 
         void setActDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
         {
+            // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
+            ctx->pc = getRegU32(ctx, 31);
             const int player = input::playerAt(static_cast<int>(getRegU32(ctx, 4)), static_cast<int>(getRegU32(ctx, 5)));
             std::array<uint8_t, 6> data{};
             if (player >= 0 && readSix(rdram, getRegU32(ctx, 6), data))

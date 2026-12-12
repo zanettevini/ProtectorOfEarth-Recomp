@@ -43,7 +43,10 @@ bars and sounds; the ImGui menu over the game removed (findings/42, 44).
 **Now (Windows):** Area 51 past its first "Loading" with patch 0107
 (the freeze of KNOWN_ISSUES B18, findings/45); skipping the intro
 movies with Cross (B25: the `sceGsSyncPath` crawl, `gs_sync_path.cpp`,
-findings/47; a `[gs-sync]` line names the path if it waits again); then in a level: pause, "PC
+findings/47; a `[gs-sync]` line names the path if it waits again) and
+the random freezes of B26 (native stubs that did not return to `$ra`,
+findings/48: the Area 51 ladder freeze of findings/46 too); the movies'
+sound with the native Bink module (findings/48); then in a level: pause, "PC
 Settings", each section, a change, "Accept Settings", and Triangle out;
 with a gamepad too. Open for the
 controllers: button remapping; the game's own four-player logic

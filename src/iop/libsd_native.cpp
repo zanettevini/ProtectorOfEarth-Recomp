@@ -64,6 +64,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -119,6 +120,10 @@ namespace ben10::libsd_native
             std::array<CoreRegs, 2> cores{};
             std::array<BlockTrans, 2> block{};
             std::array<uint32_t, 2> transHandler{}, transArg{};
+            // A native IOP module's transfer interrupt handler
+            // (ben10::libsd::setNativeTransIntrHandler); used instead of a
+            // guest one when set. Setting either clears the other.
+            std::array<std::function<void(NativeImportCall &, int)>, 2> nativeTransHandler{};
             uint32_t spu2Handler = 0, spu2Arg = 0;
             std::array<uint32_t, 2> transCallback{};
             uint32_t irqCallback = 0;
@@ -548,7 +553,11 @@ namespace ben10::libsd_native
             // The copy is done at once; the completion handler runs a little
             // later, as the DMA interrupt would.
             const State &s = state();
-            if (s.transHandler[channel])
+            if (const auto &native = s.nativeTransHandler[channel & 1u])
+                call.scheduleNativeCall([native, channel](NativeImportCall &next)
+                                        { native(next, static_cast<int>(channel & 1u)); },
+                                        2000u);
+            else if (s.transHandler[channel])
                 call.scheduleGuestCall(s.transHandler[channel], channel, s.transArg[channel], 2000u);
             else if (s.transCallback[channel])
                 call.scheduleGuestCall(s.transCallback[channel], 0u, 0u, 2000u);
@@ -592,7 +601,9 @@ namespace ben10::libsd_native
             b.half ^= 1u;
             const uint32_t frames = queueBlockHalf(call, core);
             const State &s = state();
-            if (s.transHandler[core])
+            if (const auto &native = s.nativeTransHandler[core])
+                call.scheduleNativeCall([native, core](NativeImportCall &next) { native(next, core); }, 0u);
+            else if (s.transHandler[core])
                 call.scheduleGuestCall(s.transHandler[core], static_cast<uint32_t>(core), s.transArg[core], 0u);
             else if (s.transCallback[core])
                 call.scheduleGuestCall(s.transCallback[core], 0u, 0u, 0u);
@@ -758,6 +769,7 @@ namespace ben10::libsd_native
                 result = state().transHandler[a0 & 1u];
                 state().transHandler[a0 & 1u] = a1;
                 state().transArg[a0 & 1u] = a2;
+                state().nativeTransHandler[a0 & 1u] = nullptr;
                 trace(ordinal, "sceSdSetTransIntrHandler", a0, a1, a2, result);
                 break;
             case 27u: // sceSdSetSpu2IntrHandler(func, arg) -> previous (no SPU2 interrupt yet)
@@ -964,8 +976,22 @@ namespace ben10::libsd
         const uint32_t previous = s.transHandler[channel & 1u];
         s.transHandler[channel & 1u] = function;
         s.transArg[channel & 1u] = argument;
+        s.nativeTransHandler[channel & 1u] = nullptr;
         trace(26u, "sceSdSetTransIntrHandler", channel, function, argument, previous);
         return previous;
+    }
+
+    void setNativeTransIntrHandler(Context &ctx, uint32_t channel, NativeTransIntrHandler handler)
+    {
+        (void)ctx;
+        State &s = state();
+        const uint32_t previous = s.transHandler[channel & 1u];
+        s.transHandler[channel & 1u] = 0u;
+        s.transArg[channel & 1u] = 0u;
+        s.nativeTransHandler[channel & 1u] = std::move(handler);
+        // Traced as the guest call, with function 0: the trace of the native
+        // module and the interpreted one differ only there.
+        trace(26u, "sceSdSetTransIntrHandler", channel, 0u, 0u, previous);
     }
 }
 

@@ -76,7 +76,7 @@ PIECES = [
       ("CDARB: the EE's disc reads and its init (src/iop/cdarb_native.cpp); CDARB.IRX no longer loaded (findings/40)", "native"),
       ("CDARB: ALASD's audio streams, now read by the native ALASD itself (findings/26)", "native"),
       ("ALASD (audio driver, engine's own): src/iop/alasd_native.cpp, same libsd calls as the interpreted module; ALASD.IRX no longer loaded (findings/26)", "native"),
-      ("the Bink movie player's sound module (embedded in the ELF, loaded for each movie, findings/25)", "interpreted")]),
+      ("the Bink movie player's sound module (RAD_IOP_SIDE, embedded in the ELF, loaded for each movie): src/iop/bink_snd_native.cpp, its IRX no longer run (findings/48)", "native")]),
     ("VU microprograms",
      "C++ translated at build time from the .DVP.ovlytab table (findings/11), run on the port's own VU model, src/vu/core (findings/21 s.35)",
      [("program A", "native"), ("program B", "native"),

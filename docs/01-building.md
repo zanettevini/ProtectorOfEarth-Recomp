@@ -296,7 +296,8 @@ For reverse engineering: `BEN10_RAM_DUMP=<folder>` saves the EE RAM to
 
 Freezes (findings/46): when the game stops (its VBlank handler has not run
 for 8 seconds, `BEN10_HANG_SECONDS` to change), the log gets `[hang]`
-lines (the game's heap: break, limit, refused allocations) and two RAM
+lines (the game's heap: break, limit, refused allocations; each EE
+thread's pc, ra and what it waits for) and two RAM
 copies are written, `hang_<n>.bin` and, 10 s later, `hang_<n>_later.bin`,
 in `BEN10_HANG_DIR` (the current folder without it). Wait about 20 seconds
 before closing a frozen game. Every allocation the game's heap refuses is
@@ -308,7 +309,9 @@ The libpad, memory-card, CDARB and LIBSD IRX modules are not loaded: the
 port answers for them (findings/40). For comparisons:
 `BEN10_NATIVE_PADMAN=0` (PS2Recomp's pad stubs and PADMAN.IRX),
 `BEN10_NATIVE_MCSERV=0` (MCMAN and MCSERV), `BEN10_NATIVE_CDARB=0`
-(CDARB.IRX serves the disc reads).
+(CDARB.IRX serves the disc reads). The movie player's IOP sound module is
+the port's code too (findings/48): `BEN10_NATIVE_BINK_SND=0` runs its IRX
+in the IOP interpreter instead.
 
 `BEN10_GS_GPU_READBACK=async` takes each picture one VBlank later without
 waiting for the GPU (findings/29). The CPU GS uses paraLLEl-GS's texture

@@ -18,6 +18,7 @@
 #include "ps2x/iop/iop_native_imports.h"
 
 #include <cstdint>
+#include <functional>
 
 namespace ben10::libsd
 {
@@ -64,4 +65,9 @@ namespace ben10::libsd
     int32_t setEffectAttr(Context &ctx, int core, const EffectAttr &attr);
     int32_t clearEffectWorkArea(Context &ctx, int core, uint32_t channel, uint32_t mode);
     uint32_t setTransIntrHandler(Context &ctx, uint32_t channel, uint32_t function, uint32_t argument);
+    // The same for a native module: `handler(context, core)` runs where the
+    // guest handler would (each half of a block transfer, the end of a
+    // voice transfer); nullptr clears it. Clears the guest handler.
+    using NativeTransIntrHandler = std::function<void(Context &context, int core)>;
+    void setNativeTransIntrHandler(Context &ctx, uint32_t channel, NativeTransIntrHandler handler);
 }
