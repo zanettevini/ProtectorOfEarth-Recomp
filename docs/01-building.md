@@ -301,7 +301,8 @@ copies are written, `hang_<n>.bin` and, 10 s later, `hang_<n>_later.bin`,
 in `BEN10_HANG_DIR` (the current folder without it). Wait about 20 seconds
 before closing a frozen game. Every allocation the game's heap refuses is
 logged at once (`[heap] sbrk refused ...`). `BEN10_HANG_WATCH=0` turns both
-off.
+off. A wait of 100 ms or more in the game's GS wait (`sceGsSyncPath`) is
+logged as `[gs-sync] ...` and names the path it waited for (findings/47).
 
 The libpad, memory-card, CDARB and LIBSD IRX modules are not loaded: the
 port answers for them (findings/40). For comparisons:
