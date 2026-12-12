@@ -294,6 +294,15 @@ For reverse engineering: `BEN10_RAM_DUMP=<folder>` saves the EE RAM to
 `tools/analyzer/strat_dump.py` lists script bytecode in them; findings/41,
 42). The copies are the game's memory: never commit them.
 
+Freezes (findings/46): when the game stops (its VBlank handler has not run
+for 8 seconds, `BEN10_HANG_SECONDS` to change), the log gets `[hang]`
+lines (the game's heap: break, limit, refused allocations) and two RAM
+copies are written, `hang_<n>.bin` and, 10 s later, `hang_<n>_later.bin`,
+in `BEN10_HANG_DIR` (the current folder without it). Wait about 20 seconds
+before closing a frozen game. Every allocation the game's heap refuses is
+logged at once (`[heap] sbrk refused ...`). `BEN10_HANG_WATCH=0` turns both
+off.
+
 The libpad, memory-card, CDARB and LIBSD IRX modules are not loaded: the
 port answers for them (findings/40). For comparisons:
 `BEN10_NATIVE_PADMAN=0` (PS2Recomp's pad stubs and PADMAN.IRX),

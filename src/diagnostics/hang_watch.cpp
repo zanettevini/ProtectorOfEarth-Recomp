@@ -1,0 +1,185 @@
+// hang_watch.cpp: notices when the game stops and writes what is needed to
+// find out why, without anyone having to catch the moment.
+//
+// WHY
+//   A freeze (the picture stops, no crash) cannot be studied from the log
+//   alone, and taking a RAM copy by hand at the right moment means playing
+//   to that point again (findings/45, 46). This file does it by itself.
+//
+// HOW IT KNOWS THE GAME HAS STOPPED
+//   The game's VBlank handler FUN_0012E5F8 (findings/15 s.12) runs 60 times
+//   a second on the game thread while the game runs, also during loading
+//   screens, movies and menus: the runtime delivers interrupts on that
+//   thread. When the thread is caught in a loop the handler stops running.
+//   The handler is wrapped (the wrapper stores the host time, then calls
+//   the original); a watcher thread looks every half second. No handler for
+//   BEN10_HANG_SECONDS seconds (default 8) is a hang.
+//
+// WHAT IT WRITES THEN (once per hang)
+//   - to the log: "[hang] ..." lines: how long, the game's heap (the newlib
+//     sbrk break at 0x00229248 against EndOfHeap) and the allocations the
+//     heap refused, if any;
+//   - a copy of the 32 MB of EE RAM: <BEN10_HANG_DIR>/hang_<n>.bin, or in
+//     the current folder without that variable; a second copy 10 s later,
+//     so that what still changes can be seen (tools/analyzer).
+//   The files are the game's memory: never commit them (AGENTS.md s.2).
+//
+// THE HEAP'S REFUSALS (always, cheap)
+//   The game's sbrk FUN_001C54B0 is wrapped: when it returns -1 (the heap
+//   cannot grow) the log says how much was asked, the break and the limit:
+//     [heap] sbrk refused 31744 bytes: break 0x01FDB000, limit 0x01FE0000
+//   That was the cause of the Area 51 freeze (findings/45). The game does
+//   not always check a failed allocation, so this line, written at the
+//   moment, is the most direct evidence there is.
+//
+// BEN10_HANG_WATCH=0 turns both off.
+
+#include "ps2_runtime.h"
+#include "ps2_runtime_macros.h"
+#include "game_overrides.h"
+#include "runtime/ps2_memory.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <system_error>
+#include <thread>
+
+// Named namespace: the port sources are compiled as one unity batch.
+namespace ben10::hang_watch
+{
+    constexpr uint32_t kVBlankHandler = 0x0012E5F8u; // the game's VBlank handler (findings/15 s.12)
+    constexpr uint32_t kSbrk = 0x001C54B0u;          // the game's newlib sbrk (findings/45 s.2)
+    constexpr uint32_t kSbrkBreak = 0x00229248u;     // its current break
+
+    PS2Runtime::RecompiledFunction g_originalVBlank = nullptr;
+    PS2Runtime::RecompiledFunction g_originalSbrk = nullptr;
+
+    // Host time of the latest VBlank handler, in steady-clock milliseconds
+    // (0 = none yet).
+    std::atomic<int64_t> g_lastVBlankMs{0};
+    std::atomic<uint32_t> g_refusals{0};
+    std::atomic<uint32_t> g_lastRefusedBytes{0};
+
+    int64_t nowMs()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    void watchedVBlank(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_lastVBlankMs.store(nowMs(), std::memory_order_relaxed);
+        g_originalVBlank(rdram, ctx, runtime);
+    }
+
+    void watchedSbrk(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const int32_t asked = static_cast<int32_t>(getRegU32(ctx, 4)); // a0 = increment
+        g_originalSbrk(rdram, ctx, runtime);
+        if (getRegU32(ctx, 2) != 0xFFFFFFFFu) // v0 = old break, or -1
+            return;
+        const uint32_t count = g_refusals.fetch_add(1, std::memory_order_relaxed) + 1u;
+        g_lastRefusedBytes.store(static_cast<uint32_t>(asked), std::memory_order_relaxed);
+        if (count <= 20u)
+        {
+            const uint32_t *brk = reinterpret_cast<const uint32_t *>(getConstMemPtr(rdram, kSbrkBreak));
+            std::fprintf(stderr, "[heap] sbrk refused %d bytes: break 0x%08X, limit 0x%08X\n", asked, brk ? *brk : 0u,
+                         runtime ? runtime->guestHeapLimit() : 0u);
+            std::fflush(stderr);
+        }
+    }
+
+    bool writeRam(PS2Runtime *runtime, const std::filesystem::path &file)
+    {
+        std::FILE *f = std::fopen(file.string().c_str(), "wb");
+        if (!f)
+            return false;
+        const size_t written = std::fwrite(runtime->memory().getRDRAM(), 1, PS2_RAM_SIZE, f);
+        std::fclose(f);
+        return written == PS2_RAM_SIZE;
+    }
+
+    void report(PS2Runtime *runtime, const std::filesystem::path &dir, unsigned hang, double seconds)
+    {
+        uint8_t *rdram = runtime->memory().getRDRAM();
+        const uint32_t *brk = reinterpret_cast<const uint32_t *>(getConstMemPtr(rdram, kSbrkBreak));
+        const uint32_t breakNow = brk ? *brk : 0u;
+        const uint32_t limit = runtime->guestHeapLimit();
+        std::fprintf(stderr, "[hang] the game has stopped: no VBlank handler for %.0f s (hang %u)\n", seconds, hang);
+        const long long freeKb = (static_cast<long long>(limit) - static_cast<long long>(breakNow)) / 1024;
+        std::fprintf(stderr, "[hang] heap: break 0x%08X, limit 0x%08X (%lld KB free); sbrk refusals: %u (last %u bytes)\n",
+                     breakNow, limit, freeKb, g_refusals.load(), g_lastRefusedBytes.load());
+        for (int copy = 0; copy < 2; ++copy)
+        {
+            if (copy == 1)
+                std::this_thread::sleep_for(std::chrono::seconds(10));
+            const std::filesystem::path file =
+                dir / ("hang_" + std::to_string(hang) + (copy == 0 ? "" : "_later") + ".bin");
+            if (writeRam(runtime, file))
+                std::fprintf(stderr, "[hang] RAM copy: %s\n", file.string().c_str());
+            else
+                std::fprintf(stderr, "[hang] could not write %s\n", file.string().c_str());
+            std::fflush(stderr);
+        }
+    }
+
+    void apply(PS2Runtime &runtime)
+    {
+        if (const char *off = std::getenv("BEN10_HANG_WATCH"); off && off[0] == '0')
+            return;
+        g_originalVBlank = runtime.lookupFunction(kVBlankHandler);
+        g_originalSbrk = runtime.lookupFunction(kSbrk);
+        if (!g_originalVBlank || !g_originalSbrk)
+        {
+            std::fprintf(stderr, "[hang] watch off: the VBlank handler or sbrk was not found\n");
+            return;
+        }
+        runtime.replaceFunction(kVBlankHandler, &watchedVBlank);
+        runtime.replaceFunction(kSbrk, &watchedSbrk);
+
+        double limitSeconds = 8.0;
+        if (const char *s = std::getenv("BEN10_HANG_SECONDS"); s && std::atof(s) >= 2.0)
+            limitSeconds = std::atof(s);
+        std::filesystem::path dir = ".";
+        if (const char *d = std::getenv("BEN10_HANG_DIR"); d && *d)
+            dir = d;
+        std::error_code error;
+        std::filesystem::create_directories(dir, error);
+        std::fprintf(stderr, "[hang] watch on: after %.0f s without a VBlank, RAM copies go to %s\n", limitSeconds,
+                     std::filesystem::absolute(dir, error).string().c_str());
+
+        PS2Runtime *rt = &runtime;
+        std::thread([rt, dir, limitSeconds] {
+            unsigned hangs = 0;
+            bool reported = false;
+            for (;;)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                const int64_t last = g_lastVBlankMs.load(std::memory_order_relaxed);
+                if (last == 0)
+                    continue; // the game has not started yet
+                const double seconds = static_cast<double>(nowMs() - last) / 1000.0;
+                if (seconds < limitSeconds)
+                {
+                    if (reported)
+                        std::fprintf(stderr, "[hang] the game runs again\n");
+                    reported = false;
+                    continue;
+                }
+                if (reported || hangs >= 3)
+                    continue;
+                reported = true;
+                report(rt, dir, ++hangs, seconds);
+            }
+        }).detach();
+    }
+}
+
+PS2_REGISTER_GAME_OVERRIDE("Hang watch and heap refusals (BEN10_HANG_WATCH)", "SLUS_216.61", 0x00100008u, 0u,
+                           &ben10::hang_watch::apply);
