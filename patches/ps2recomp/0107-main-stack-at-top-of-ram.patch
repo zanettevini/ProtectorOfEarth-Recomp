@@ -1,0 +1,111 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] SetupThread: the automatic main stack at the top of RAM, the heap up to it
+
+What broke:
+  Ben 10 froze at the "Loading" of its third level (Area 51) on every run.
+  A RAM copy taken during the freeze: the game thread looped in a resource
+  lookup (0x001D5CD8) over a list whose last node pointed at address 0xAC.
+  The sound-sample resources (0x7C bytes each) come from pools of 256; the
+  second pool's 31 KB block came from the game's newlib heap, sbrk refused it
+  (break 0x01FDB000, heap limit 0x01FE0000), the pool base was NULL and six
+  resources were built at 0x7C, 0xF8, ... over low RAM, where later writes
+  broke the list (findings/45).
+
+Why:
+  For SetupThread(stack = -1, size) the runtime returned sp = RAM end - size
+  and then also put the stack below that, [RAM end - 2 * size, RAM end -
+  size), so SetupHeap(-1) ended the heap one stack size too early. The
+  console kernel keeps the main stack in [RAM end - size, RAM end), returns a
+  stack pointer 0x2A0 bytes below the top, and ends a size -1 heap at the
+  stack's base (Play!'s PS2OS sc_SetupThread/sc_SetupHeap, STACKRES = 0x2A0).
+  With Ben 10's 64 KB stack the heap ends at 0x01FF0000, not 0x01FE0000.
+
+The fix:
+  System.cpp SetupThread, stack = -1: stack base = RAM end - size, sp = RAM
+  end - 0x2A0, the thread's recorded stack = the base, the heap limit = the
+  base. Other stack values are unchanged. ps2xTest's expected stack pointer
+  follows (the recorded stack is still RAM end - size).
+
+How it was found: the freeze's PC at exit (0x001D5F88, the list loop), the
+  saved registers on the game thread's stack in the RAM copy, the list walk,
+  the pool's registration (capacity 0x100, 0x106 made), the sbrk break
+  (0x00229248) against EndOfHeap.
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+@@ -508,22 +508,15 @@
+                                        : 0u;
+         if (stack == 0xFFFFFFFFu)
+         {
+-            if (stackSizeSigned > 0)
+-            {
+-                const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
+-                if (requestedSize < PS2_RAM_SIZE)
+-                {
+-                    sp = PS2_RAM_SIZE - requestedSize;
+-                }
+-                else
+-                {
+-                    sp = PS2_RAM_SIZE;
+-                }
+-            }
+-            else
+-            {
+-                sp = PS2_RAM_SIZE;
+-            }
++            // stack = -1: the kernel puts the main stack at the top of RAM,
++            // [RAM end - stack_size, RAM end), and returns a stack pointer
++            // 0x2A0 bytes below its top; the heap ("rest of RAM" in
++            // SetupHeap) ends where that stack starts (Play!'s PS2OS
++            // sc_SetupThread/sc_SetupHeap, STACKRES = 0x2A0).
++            constexpr uint32_t kMainStackReserve = 0x2A0u;
++            const uint32_t stackBase = (stackSize < PS2_RAM_SIZE) ? (PS2_RAM_SIZE - stackSize) : 0u;
++            sp = (stackSize >= kMainStackReserve) ? (PS2_RAM_SIZE - kMainStackReserve) : PS2_RAM_SIZE;
++            initialStack = stackBase;
+         }
+         else if (stack != 0u)
+         {
+@@ -535,25 +528,16 @@
+             {
+                 sp = stack;
+             }
++            initialStack = stack;
+         }
+ 
+         sp &= ~0xFu;
+-        if (stack == 0xFFFFFFFFu)
+-        {
+-            initialStack = sp;
+-        }
+-        else if (stack != 0u)
+-        {
+-            initialStack = stack;
+-        }
+ 
+         scheduler.setupCurrentThread(initialStack, stackSize, getRegU32(ctx, 28));
+-        if (stack == 0xFFFFFFFFu && runtime)
++        if (stack == 0xFFFFFFFFu && runtime && initialStack != 0u)
+         {
+-            // The stack was placed at the top of RAM: the heap ("rest of RAM"
+-            // in SetupHeap) has to end below its lowest address.
+-            const uint32_t stackFloor = (stackSize < sp) ? (sp - stackSize) : 0u;
+-            runtime->limitGuestHeapBelow(stackFloor);
++            // The heap has to end below the stack's lowest address.
++            runtime->limitGuestHeapBelow(initialStack);
+         }
+         setReturnU32(ctx, sp);
+     }
+diff --git a/ps2xTest/src/ps2_runtime_kernel_tests.cpp b/ps2xTest/src/ps2_runtime_kernel_tests.cpp
+index 63b12d9..4fce535 100644
+--- a/ps2xTest/src/ps2_runtime_kernel_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_kernel_tests.cpp
+@@ -1094,8 +1094,8 @@ void register_ps2_runtime_kernel_tests()
+             setRegU32(env.ctx, 6, kMainStackSize);
+             t.IsTrue(callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime),
+                      "SetupThread syscall should dispatch");
+-            t.Equals(::getRegU32(&env.ctx, 2), kExpectedStack,
+-                     "automatic main stack should start below the reserved top-of-RDRAM area");
++            t.Equals(::getRegU32(&env.ctx, 2), PS2_RAM_SIZE - 0x2A0u,
++                     "automatic main stack: the stack pointer starts 0x2A0 below the top of RDRAM");
+ 
+             // ReferThreadStatus can be called after many nested frames have moved $sp.
+             // It must report the initial stack recorded by SetupThread, not this live snapshot.

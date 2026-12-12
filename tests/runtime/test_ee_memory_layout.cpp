@@ -11,10 +11,18 @@
 //   (0x00020000-0x0007FFFF, ps2_kernel_ram.h) and lets the heap reach the main
 //   thread's stack.
 //
-// Where the expected values come from: the runtime's own definition of the
-// main stack (SetupThread with stack = -1 returns sp; the stack occupies
-// [sp - size, sp)) and the EE memory map (kernel RAM below 0x00080000, games
-// linked at 0x00100000).
+// Where the expected values come from: the console kernel's main stack
+// (SetupThread with stack = -1 keeps the stack in [RAM end - size, RAM end)
+// and returns a stack pointer 0x2A0 below the top; SetupHeap with size -1
+// ends the heap at the stack's base: Play!'s PS2OS sc_SetupThread and
+// sc_SetupHeap, STACKRES = 0x2A0; patch 0107) and the EE memory map (kernel
+// RAM below 0x00080000, games linked at 0x00100000).
+//
+// Patch 0107 (findings/45): the runtime used to return RAM end - size and
+// keep the stack below that, so the heap ended at 0x01FE0000 instead of
+// 0x01FF0000. In the third level (Area 51) the game's sbrk then refused a
+// 31 KB block (break 0x01FDB000), a resource pool got a NULL base and the
+// game froze at its "Loading".
 
 #include <gtest/gtest.h>
 
@@ -56,7 +64,8 @@ TEST(EeMemoryLayout, HeapReachesTheMainStack) {
     SET_GPR_U32(&env.ctx, T0, 0x00100280u);  // root function
     SET_GPR_U32(&env.ctx, SP, 0x0010FFF0u);
     const uint32_t sp = env.syscall(0x3C);  // SetupThread
-    const uint32_t stackFloor = sp - 0x00010000u;
+    EXPECT_EQ(sp, PS2_RAM_SIZE - 0x2A0u) << "the stack pointer starts 0x2A0 below the top of RAM";
+    const uint32_t stackFloor = PS2_RAM_SIZE - 0x00010000u;  // the stack's base
 
     SET_GPR_U32(&env.ctx, A0, 0x00285FCCu);  // heap base (_end)
     SET_GPR_U32(&env.ctx, A1, 0xFFFFFFFFu);  // size -1: the rest of RAM
@@ -65,6 +74,7 @@ TEST(EeMemoryLayout, HeapReachesTheMainStack) {
 
     EXPECT_EQ(heapEnd, stackFloor) << "the heap ends where the main stack starts";
     EXPECT_GE(heapEnd, 0x01F87000u) << "Ben 10's first sound bank needs the heap up to here";
+    EXPECT_GE(heapEnd, 0x01FE2C00u) << "Area 51's loading needs the heap up to here (break 0x01FDB000 + 0x7C00)";
 }
 
 TEST(EeMemoryLayout, CallbackStacksAreInKernelRam) {
