@@ -19,6 +19,8 @@ WHAT IT MEASURES
                         counts once it no longer needs them)
         "stub"          only pretends to answer
         "to measure"    not known yet how the boot handles it
+        "not used"      measured: the game never uses it; left out of the
+                        count and named in the "Not counted" line
 
     NOT COUNTED: the EE kernel (42 syscalls such as CreateThread,
     WaitSema...). The runtime already translates them 1:1 to the PC
@@ -103,7 +105,7 @@ PIECES = [
      [("memory card", "emulated")]),
     ("Videos",
      "the PC's video decoder (if the game has MPEG videos)",
-     [("IPU / MPEG", "to measure")]),
+     [("IPU / MPEG: the movies are Bink, decoded by the game's own code; no IPU register is touched while they play (findings/25 s.10)", "not used")]),
 ]
 
 NOT_COUNTED = "42 EE kernel syscalls (threads, semaphores, interrupts), already translated 1:1 by the runtime"
@@ -127,7 +129,7 @@ def render():
     for name, status, note in MILESTONES:
         lines.append(f"| {name} | {ICON[status]} | {note} |")
 
-    total = sum(len(items) for _, _, items in PIECES)
+    total = sum(1 for _, _, items in PIECES for _, st in items if st != "not used")
     done = sum(1 for _, _, items in PIECES for _, st in items if st == "native")
     pct = round(100 * done / total) if total else 0
     lines += ["",
@@ -135,11 +137,19 @@ def render():
               "",
               "| PS2 piece | Replaced | Becomes |",
               "|---|---|---|"]
+    unused = []
     for title, becomes, items in PIECES:
-        d = sum(1 for _, st in items if st == "native")
-        lines.append(f"| {title} | `{bar(d, len(items))}` {d} / {len(items)} | {becomes} |")
+        counted = [st for _, st in items if st != "not used"]
+        unused += [name.split(":")[0] for name, st in items if st == "not used"]
+        if not counted:
+            continue
+        d = sum(1 for st in counted if st == "native")
+        lines.append(f"| {title} | `{bar(d, len(counted))}` {d} / {len(counted)} | {becomes} |")
+    not_counted = NOT_COUNTED
+    if unused:
+        not_counted += "; not used by the game (measured): " + ", ".join(unused)
     lines += ["",
-              f"Not counted: {NOT_COUNTED}.",
+              f"Not counted: {not_counted}.",
               END]
     return "\n".join(lines)
 

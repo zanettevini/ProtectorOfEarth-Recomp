@@ -81,7 +81,7 @@ The game's code is already translated to C++. What is still emulated is the **PS
 | Main menu | ✅ | memory card found (libmc bound), save created, title screen and main menu (findings/18) |
 | Playable level | 🔧 | the first two levels played to the end on Windows (findings/20 s.43); 60 fps option (findings/35), the game's own 16:9 widescreen (findings/36), up to 3x resolution with anti-aliasing at 60 VBlanks a second on Windows (findings/34, 37); the whole game not played through yet |
 
-**PS2 pieces replaced by the port's own code: 25 of 29 (86%)** `▰▰▰▰▰▰▰▰▰▱`
+**PS2 pieces replaced by the port's own code: 25 of 28 (89%)** `▰▰▰▰▰▰▰▰▰▱`
 
 | PS2 piece | Replaced | Becomes |
 |---|---|---|
@@ -91,9 +91,8 @@ The game's code is already translated to C++. What is still emulated is the **PS
 | Sound | `▰▰▰▰▰▰▰▰▰▰` 2 / 2 | each audio frame straight to the PC's output |
 | Controllers | `▰▰▰▰▰▰▰▰▰▰` 2 / 2 | SDL3: keyboard and any gamepad, up to four players, vibration |
 | Saves | `▱▱▱▱▱▱▱▱▱▱` 0 / 1 | save files on the PC, no memory card |
-| Videos | `▱▱▱▱▱▱▱▱▱▱` 0 / 1 | the PC's video decoder (if the game has MPEG videos) |
 
-Not counted: 42 EE kernel syscalls (threads, semaphores, interrupts), already translated 1:1 by the runtime.
+Not counted: 42 EE kernel syscalls (threads, semaphores, interrupts), already translated 1:1 by the runtime; not used by the game (measured): IPU / MPEG.
 <!-- native-progress:end -->
 
 ## 🛠️ Building

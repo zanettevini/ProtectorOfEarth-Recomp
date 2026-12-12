@@ -234,3 +234,20 @@ Linux debug build, 2 cores, `BEN10_GAME_PRINT=1`:
   stripes (a row through the button-press shot changes gradually, where
   before it alternated grey and colour every movie pixel). Not yet checked
   on Windows, nor in the story cutscenes there.
+
+## 10. The IPU is not used
+
+- Question: the executable links Sony's libipu and resets the IPU DMA
+  channels when the player starts ("Resetting toIPU and fromIPU DMA
+  channels", findings/09); does the player decode with the IPU?
+- Measured on Linux (debug build): breakpoints on the runtime's IPU
+  register branches (writes and reads of 0x10002000-0x10002030, in
+  `PS2Memory::writeIORegister` and `readIORegister`) with a hit counter,
+  through the five intro movies: no hit. Without IPU commands the IPU does
+  nothing, and the runtime models no more than those registers, yet the
+  movies show the right picture.
+- So the Bink frames are decoded by the game's own code (EE and VU), and
+  the "IPU / MPEG" item of the README board is "not used" (left out of the
+  count, named in its "Not counted" line).
+- Not measured: the story cutscenes and the in-level movies; the same
+  player plays them, so the same is expected.
