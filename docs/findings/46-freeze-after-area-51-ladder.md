@@ -40,6 +40,31 @@ hand means playing to that point again. `src/diagnostics/hang_watch.cpp`
 Verified: it compiles (a syntax check with the build's flags). Not yet run;
 its first real use is the next run of this freeze.
 
-## 4. Open
+## 4. A third stop: a jump to 0xAAAAAAAA after Area 51's intro movie
 
-The cause of this freeze: to be read from the hang watch's RAM copies.
+With the hang watch in the build, a run from the map straight into Area
+51 stopped after the intro movie (`13_intro.BIK`), while the level pack
+`13_01` was opening ("Loading"). The log had
+`[guest-branch:missing-target] ... pc=0xaaaaaaaa ra=0x10b28c` and no
+`[hang]` lines:
+
+- `FUN_0010B1C0` (called by the pack loader `FUN_001977C0`, findings/15
+  s.14) gets a resource manager through a virtual call and calls its
+  lookup `FUN_001D5FB8` (findings/45) through vtable +0x14. That call
+  returned 0x001D5FB8 itself in `$v0` (the log's `s0`); the next virtual
+  call read a "vtable" from the function's first instruction word
+  (0x27BDFFD0) and slot +0x2C of that, at 0x01BDFFFC, holds 0xAAAAAAAA.
+- The game's main thread died there; the interrupt thread kept running
+  the VBlank handler, so the VBlank clock of the hang watch never stopped
+  and no RAM copy was written. The watch now has a second clock, the
+  game's frames, which stopped (the `[fps]` lines, written from the
+  DMA-end handler, stopped too).
+- Before patch 0107 the same path (map, Area 51, intro movie, `13_01`)
+  passed. The range the patch gave to the main stack, 0x01FF0000 to
+  0x02000000, was all zero in the RAM copies taken without it (the game
+  does not use it otherwise), so the link with the patch is not shown;
+  the RAM copies will say more.
+
+## 5. Open
+
+The cause of these stops: to be read from the hang watch's RAM copies.

@@ -7,12 +7,20 @@
 //   to that point again (findings/45, 46). This file does it by itself.
 //
 // HOW IT KNOWS THE GAME HAS STOPPED
-//   The game's VBlank handler FUN_0012E5F8 (findings/15 s.12) runs 60 times
-//   a second on the game thread while the game runs, also during loading
-//   screens, movies and menus: the runtime delivers interrupts on that
-//   thread. When the thread is caught in a loop the handler stops running.
-//   The handler is wrapped (the wrapper stores the host time, then calls
-//   the original); a watcher thread looks every half second. No handler for
+//   Two signs, each with its own clock (host time, stored by wrappers that
+//   then call the original):
+//   - the game's VBlank handler FUN_0012E5F8 (findings/15 s.12): it runs 60
+//     times a second while the game thread runs, also during loading
+//     screens, movies and menus; when the thread is caught in a loop it
+//     stops (findings/46 s.1);
+//   - the game's frames: the VIF1 DMA-end handler FUN_0012E670 with the
+//     "frame kicked" bit (game state +0x08 bit 0x08, as frame_rate.cpp
+//     counts them). The game draws 30-60 frames a second in levels, menus,
+//     loading screens and movies. When the main thread dies (a jump to a
+//     missing address, `[guest-branch:missing-target]`) the interrupt
+//     thread can still run VBlank handlers, so only this clock stops
+//     (findings/46 s.4).
+//   A watcher thread looks every half second; either clock older than
 //   BEN10_HANG_SECONDS seconds (default 8) is a hang.
 //
 // WHAT IT WRITES THEN (once per hang)
@@ -55,13 +63,18 @@ namespace ben10::hang_watch
     constexpr uint32_t kVBlankHandler = 0x0012E5F8u; // the game's VBlank handler (findings/15 s.12)
     constexpr uint32_t kSbrk = 0x001C54B0u;          // the game's newlib sbrk (findings/45 s.2)
     constexpr uint32_t kSbrkBreak = 0x00229248u;     // its current break
+    constexpr uint32_t kDmaEndHandler = 0x0012E670u; // VIF1 DMA end: a frame's DMA finished (frame_rate.cpp)
+    constexpr uint32_t kGameState = 0x00268540u;     // the game's state struct (findings/15 s.12)
+    constexpr uint32_t kFrameKickedBit = 0x08u;      // state +0x08: a frame's DMA was kicked
 
     PS2Runtime::RecompiledFunction g_originalVBlank = nullptr;
     PS2Runtime::RecompiledFunction g_originalSbrk = nullptr;
+    PS2Runtime::RecompiledFunction g_originalDmaEnd = nullptr;
 
     // Host time of the latest VBlank handler, in steady-clock milliseconds
     // (0 = none yet).
     std::atomic<int64_t> g_lastVBlankMs{0};
+    std::atomic<int64_t> g_lastFrameMs{0}; // the latest game frame, the same way
     std::atomic<uint32_t> g_refusals{0};
     std::atomic<uint32_t> g_lastRefusedBytes{0};
 
@@ -76,6 +89,15 @@ namespace ben10::hang_watch
     {
         g_lastVBlankMs.store(nowMs(), std::memory_order_relaxed);
         g_originalVBlank(rdram, ctx, runtime);
+    }
+
+    void watchedDmaEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // Read the flag before the original handler clears it.
+        const uint32_t *state = reinterpret_cast<const uint32_t *>(getConstMemPtr(rdram, kGameState + 0x08u));
+        if (state && (*state & kFrameKickedBit) != 0u)
+            g_lastFrameMs.store(nowMs(), std::memory_order_relaxed);
+        g_originalDmaEnd(rdram, ctx, runtime);
     }
 
     void watchedSbrk(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -105,13 +127,13 @@ namespace ben10::hang_watch
         return written == PS2_RAM_SIZE;
     }
 
-    void report(PS2Runtime *runtime, const std::filesystem::path &dir, unsigned hang, double seconds)
+    void report(PS2Runtime *runtime, const std::filesystem::path &dir, unsigned hang, double seconds, const char *what)
     {
         uint8_t *rdram = runtime->memory().getRDRAM();
         const uint32_t *brk = reinterpret_cast<const uint32_t *>(getConstMemPtr(rdram, kSbrkBreak));
         const uint32_t breakNow = brk ? *brk : 0u;
         const uint32_t limit = runtime->guestHeapLimit();
-        std::fprintf(stderr, "[hang] the game has stopped: no VBlank handler for %.0f s (hang %u)\n", seconds, hang);
+        std::fprintf(stderr, "[hang] the game has stopped: no %s for %.0f s (hang %u)\n", what, seconds, hang);
         const long long freeKb = (static_cast<long long>(limit) - static_cast<long long>(breakNow)) / 1024;
         std::fprintf(stderr, "[hang] heap: break 0x%08X, limit 0x%08X (%lld KB free); sbrk refusals: %u (last %u bytes)\n",
                      breakNow, limit, freeKb, g_refusals.load(), g_lastRefusedBytes.load());
@@ -135,12 +157,14 @@ namespace ben10::hang_watch
             return;
         g_originalVBlank = runtime.lookupFunction(kVBlankHandler);
         g_originalSbrk = runtime.lookupFunction(kSbrk);
-        if (!g_originalVBlank || !g_originalSbrk)
+        g_originalDmaEnd = runtime.lookupFunction(kDmaEndHandler);
+        if (!g_originalVBlank || !g_originalSbrk || !g_originalDmaEnd)
         {
-            std::fprintf(stderr, "[hang] watch off: the VBlank handler or sbrk was not found\n");
+            std::fprintf(stderr, "[hang] watch off: the VBlank handler, the DMA-end handler or sbrk was not found\n");
             return;
         }
         runtime.replaceFunction(kVBlankHandler, &watchedVBlank);
+        runtime.replaceFunction(kDmaEndHandler, &watchedDmaEnd);
         runtime.replaceFunction(kSbrk, &watchedSbrk);
 
         double limitSeconds = 8.0;
@@ -151,7 +175,7 @@ namespace ben10::hang_watch
             dir = d;
         std::error_code error;
         std::filesystem::create_directories(dir, error);
-        std::fprintf(stderr, "[hang] watch on: after %.0f s without a VBlank, RAM copies go to %s\n", limitSeconds,
+        std::fprintf(stderr, "[hang] watch on: after %.0f s without a VBlank or a game frame, RAM copies go to %s\n", limitSeconds,
                      std::filesystem::absolute(dir, error).string().c_str());
 
         PS2Runtime *rt = &runtime;
@@ -161,10 +185,15 @@ namespace ben10::hang_watch
             for (;;)
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                const int64_t last = g_lastVBlankMs.load(std::memory_order_relaxed);
-                if (last == 0)
+                const int64_t lastVBlank = g_lastVBlankMs.load(std::memory_order_relaxed);
+                const int64_t lastFrame = g_lastFrameMs.load(std::memory_order_relaxed);
+                if (lastVBlank == 0 || lastFrame == 0)
                     continue; // the game has not started yet
-                const double seconds = static_cast<double>(nowMs() - last) / 1000.0;
+                const int64_t now = nowMs();
+                const double vblankSeconds = static_cast<double>(now - lastVBlank) / 1000.0;
+                const double frameSeconds = static_cast<double>(now - lastFrame) / 1000.0;
+                const bool noVBlank = vblankSeconds >= limitSeconds;
+                const double seconds = noVBlank ? vblankSeconds : frameSeconds;
                 if (seconds < limitSeconds)
                 {
                     if (reported)
@@ -175,7 +204,7 @@ namespace ben10::hang_watch
                 if (reported || hangs >= 3)
                     continue;
                 reported = true;
-                report(rt, dir, ++hangs, seconds);
+                report(rt, dir, ++hangs, seconds, noVBlank ? "VBlank handler" : "game frame");
             }
         }).detach();
     }
