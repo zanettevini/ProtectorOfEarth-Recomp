@@ -57,10 +57,13 @@ The fix (`src/gs/native/native_renderer.cpp`):
   for memory)`).
 
 On Linux (lavapipe, 2x2 super-sampling, `BEN10_NATIVE_SURFACE_MB=24`, so
-that the budget is reached all the time) the game reached the first
-level and fought with surfaces being freed and their images reused;
-no crash, no wrong picture seen. The boss itself is to be tested on
-Windows.
+that the budget is reached all the time) the boot, the logos, the movies
+and the title screen ran with surfaces being freed and their images
+reused (8 freed in 7,200 VBlanks); no crash, the pictures right. The
+first try crashed on a barrier recorded inside a render pass (the reuse
+path did not end the pass first): fixed. The first level was not reached
+in that run (the test machine is too slow at 2x2); the level and the
+boss are to be tested on Windows.
 
 ## 2. Effects: the VIF1 worker is the limit
 
