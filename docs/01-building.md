@@ -207,8 +207,9 @@ builds the CPU GS alone.
 
 | Value | What draws |
 |---|---|
-| (unset) or `gpu` | paraLLEl-GS alone; the CPU GS draws nothing and starts no threads (findings/31) |
-| `cpu` | the CPU GS, as before D4 |
+| (unset) or `native` | the native renderer, the game's renderer (findings/51); without a working Vulkan device the CPU GS draws instead |
+| `gpu` | paraLLEl-GS alone; the CPU GS draws nothing and starts no threads (findings/31). For comparisons only |
+| `cpu` | the CPU GS, as before D4. For comparisons only |
 | `mirror` | the CPU GS, with paraLLEl-GS drawing beside it; every 5 seconds the log compares them (`[gs-gpu] check ...`); `BEN10_GS_GPU_DUMP=<folder>` saves the pictures, `BEN10_GS_GPU_CHECK_EVERY=<VBlanks>` changes the interval (findings/27) |
 | `show` | both; the window shows paraLLEl-GS's picture (findings/29) |
 | `record` | the CPU GS; with `BEN10_GS_GPU_RECORD=<file>` the GS's input goes to a file for `ben10_pgs_compare` (tools/pgs_compare, findings/30); the file is game data and stays out of the repository |
@@ -229,12 +230,13 @@ drawing (`gpu` or `show`); off by default, the game keeps the PS2's
 | `BEN10_PRESENTER=sdl` | SDL's 2D renderer draws the picture instead of the Vulkan presenter (for a machine where the Vulkan presenter misbehaves; the log says which one draws) |
 
 The native renderer (decision D19, findings/34) draws the game's
-primitives as Vulkan triangles at any resolution; it is still being
-built and is off by default:
+primitives as Vulkan triangles at any resolution. It is the default
+renderer and the only one in the PC Settings menu (findings/51):
 
 | Variable | Effect |
 |---|---|
-| `BEN10_GS_GPU=native` | the native renderer draws instead of paraLLEl-GS |
+| `BEN10_NATIVE_SURFACE_MB=2048` | the most GPU memory its render targets may use (default: a quarter of the GPU's memory, between 768 MB and 4 GB); past it the least recently used ones are freed (findings/51) |
+| `BEN10_NATIVE_SURFACE_LOG=1` | logs every new render target (`[gs-native] new colour surface at page ...`); without it, only the first 48 made while 12 or more exist |
 | `BEN10_NATIVE_SCALE=3` | resolution as a multiple of the PS2's: `2.5` is 1600x1120, `3` is 1920x1344, `5` is 3200x2240 (default 1) |
 | `BEN10_NATIVE_SCALE=screen` | the picture drawn at exactly the size it fills on the screen (1920x1080 in a 1080p screen with widescreen, 1440x1080 in 4:3), one scale across and another down, so it reaches the screen pixel for pixel; follows the window when it is resized (findings/43) |
 | `BEN10_NATIVE_SSAA=2` | anti-aliasing: drawn at 2 (or 3, 4) times the scale, averaged per pixel (4 times the GPU work at 2) |

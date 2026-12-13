@@ -199,6 +199,11 @@ game) and the [README](../README.md#-going-native) board.
   raylib's OpenGL (findings/38, patch 0106): keyboard, gamepads and sound
   also go through SDL; SDL's 2D renderer is the fallback where Vulkan does
   not work. Linux-tested; Windows untested.
+  It is now the default renderer and the only one in the PC Settings
+  menu; paraLLEl-GS and the CPU GS stay for comparisons. Its render
+  targets have a GPU memory budget with least-recently-used reuse: the
+  Area 51 boss had made 81 of 94 MB each and froze the PC
+  (findings/51). Linux-tested; the boss untested on Windows.
 - Higher resolution and anti-aliasing (findings/32), off by default:
   `BEN10_GS_SSAA=8` draws 1280x896 (twice the PS2's) with anti-aliasing
   through paraLLEl-GS's super-sampling, high-resolution scanout and

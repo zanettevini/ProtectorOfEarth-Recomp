@@ -83,7 +83,7 @@
 //   three; the comparison modes keep the set-up described above.
 //
 // BUILT ONLY WITH BEN10_PARALLEL_GS=ON (CMakeLists.txt, on by default); at
-// run time BEN10_GS_GPU=gpu (default), native, cpu, mirror, show or record.
+// run time BEN10_GS_GPU=native (default), gpu, cpu, mirror, show or record.
 
 #include "settings/live_settings.h"
 #include "ps2_runtime.h"
@@ -819,7 +819,11 @@ namespace ben10::pgs_mirror
 
     bool parseRenderer(const char *value, Renderer &out)
     {
+#if defined(BEN10_HAS_NATIVE_RENDERER)
+        const char *v = (value && *value) ? value : "native";
+#else
         const char *v = (value && *value) ? value : "gpu";
+#endif
         if (std::strcmp(v, "gpu") == 0)
             out = Renderer::Gpu;
         else if (std::strcmp(v, "native") == 0)
@@ -1151,11 +1155,16 @@ namespace ben10::pgs_mirror
 
     bool setUpOnce(PS2Runtime &runtime)
     {
-        // gpu (the default, D4 steps 3-4: paraLLEl-GS draws alone), cpu (the
-        // CPU GS draws, nothing of paraLLEl-GS runs), mirror (D4 step 1),
-        // show (D4 step 2) or record (findings/30).
+        // native (the default, findings/51: the game's renderer), gpu
+        // (paraLLEl-GS draws alone), cpu (the CPU GS draws), mirror (D4 step
+        // 1), show (D4 step 2) or record (findings/30); all but native are
+        // for comparisons.
         const char *setting = std::getenv("BEN10_GS_GPU");
+#if defined(BEN10_HAS_NATIVE_RENDERER)
+        const char *mode = (setting && *setting) ? setting : "native";
+#else
         const char *mode = (setting && *setting) ? setting : "gpu";
+#endif
         // gpu, native, cpu: the renderer switch (findings/49), which the PC
         // Settings menu can change while the game runs.
         if (Renderer wanted; parseRenderer(mode, wanted))

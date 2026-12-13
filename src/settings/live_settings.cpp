@@ -59,17 +59,19 @@ namespace ben10::settings
                 {"fps60_fallback", "BEN10_60FPS_FALLBACK", "Display", nullptr, nullptr, "", {}},
                 {"fps_log", "BEN10_FPS_LOG", "Display", nullptr, nullptr, "", {}},
                 // Graphics
-                {"renderer", "BEN10_GS_GPU", "Graphics", "Renderer", "Native: any resolution. paraLLEl-GS: as the PS2 draws", "gpu",
-                 {{"native", "Native"}, {"gpu", "paraLLEl-GS"}, {"cpu", "CPU"}}},
-                {"scale", "BEN10_NATIVE_SCALE", "Graphics", "Resolution", "Native renderer: the screen's, or a multiple of the PS2's 640x448", "1",
+                // The native renderer is the game's renderer (findings/51);
+                // paraLLEl-GS (gpu) and the CPU GS (cpu) stay for
+                // comparisons and are no longer in the menu.
+                {"renderer", "BEN10_GS_GPU", "Graphics", nullptr, nullptr, "native", {}},
+                {"scale", "BEN10_NATIVE_SCALE", "Graphics", "Resolution", "The screen's, or a multiple of the PS2's 640x448", "1",
                  {{"screen", "Screen"}, {"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"4", "4x"}, {"6", "6x"}}},
-                {"antialiasing", "BEN10_NATIVE_SSAA", "Graphics", "Anti-Aliasing", "Native renderer: draws larger and averages", "1",
+                {"antialiasing", "BEN10_NATIVE_SSAA", "Graphics", "Anti-Aliasing", "Draws larger and averages", "1",
                  {{"1", "Off"}, {"2", "2x2"}, {"4", "4x4"}}},
-                {"mip_bias", "BEN10_NATIVE_MIP_BIAS", "Graphics", "Sharp Textures", "Native renderer: at a higher resolution", "0",
+                {"mip_bias", "BEN10_NATIVE_MIP_BIAS", "Graphics", "Sharp Textures", "At a higher resolution", "0",
                  {{"0", "Off"}, {"auto", "On"}}},
-                {"no_flicker_blur", "BEN10_NATIVE_SHARP", "Graphics", "Anti-Flicker", "Native renderer: the PS2's blend of two lines", "0",
+                {"no_flicker_blur", "BEN10_NATIVE_SHARP", "Graphics", "Anti-Flicker", "The PS2's blend of two lines", "0",
                  {{"0", "On"}, {"1", "Off"}}},
-                {"full_colour", "BEN10_NATIVE_FULL_COLOUR", "Graphics", "Full Colour", "Native renderer: no 16-bit dithering", "0", kOnOff},
+                {"full_colour", "BEN10_NATIVE_FULL_COLOUR", "Graphics", "Full Colour", "No 16-bit dithering", "0", kOnOff},
                 {"presenter", "BEN10_PRESENTER", "Graphics", nullptr, nullptr, "", {}},
                 {"gpu_presentation", "BEN10_NATIVE_PRESENT", "Graphics", nullptr, nullptr, "", {}},
                 // Controls

@@ -319,6 +319,25 @@ namespace ben10::native
                 m_memory = std::make_unique<GSCpuBackend>();
                 m_memory->Initialize(m_vram.data(), kVramBytes);
 
+                // The surfaces' memory budget (findings/51): a quarter of the
+                // GPU's own memory, at least 768 MB and at most 4 GB;
+                // BEN10_NATIVE_SURFACE_MB sets it.
+                {
+                    const VkPhysicalDeviceMemoryProperties &mem = m_device->get_memory_properties();
+                    uint64_t local = 0;
+                    for (uint32_t i = 0; i < mem.memoryHeapCount; ++i)
+                        if (mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                            local = std::max<uint64_t>(local, mem.memoryHeaps[i].size);
+                    m_surfaceBudget = std::clamp<uint64_t>(local / 4u, 768ull << 20, 4096ull << 20);
+                    if (const char *log = std::getenv("BEN10_NATIVE_SURFACE_LOG"); log && *log == '1')
+                        m_logSurfaces = true;
+                    if (const char *mb = std::getenv("BEN10_NATIVE_SURFACE_MB"); mb && *mb)
+                        m_surfaceBudget = std::max<uint64_t>(16u, std::strtoull(mb, nullptr, 10)) << 20;
+                    std::fprintf(stderr, "[gs-native] surfaces: %llu MB at most (GPU memory %llu MB; BEN10_NATIVE_SURFACE_MB)\n",
+                                 static_cast<unsigned long long>(m_surfaceBudget >> 20),
+                                 static_cast<unsigned long long>(local >> 20));
+                }
+
                 const auto &props = m_device->get_gpu_properties();
                 char text[256];
                 std::snprintf(text, sizeof(text), "%s, Vulkan %u.%u.%u, scale %.2f x %.2f, super-sampling %ux%u",
@@ -840,15 +859,17 @@ namespace ben10::native
 
             std::string statsLine() const override
             {
-                char text[512];
+                char text[640];
                 std::snprintf(text, sizeof(text),
-                              "%llu draws, %llu passes, %zu surfaces (%llu images made), %zu textures (%llu decoded, %llu unchanged after "
+                              "%llu draws, %llu passes, %zu surfaces (%llu MB, %llu images made, %llu freed for memory), %zu textures (%llu decoded, %llu unchanged after "
                               "an upload), %llu depth "
                               "clears drawn as colour, %llu draws without their depth buffer, %llu blend "
                               "equations approximated, %llu feedback draws skipped",
                               static_cast<unsigned long long>(m_stats.draws),
                               static_cast<unsigned long long>(m_stats.passes), m_surfaces.size(),
-                              static_cast<unsigned long long>(m_stats.imagesCreated), m_textures.size(),
+                              static_cast<unsigned long long>(surfaceBytes() >> 20),
+                              static_cast<unsigned long long>(m_stats.imagesCreated),
+                              static_cast<unsigned long long>(m_stats.surfacesEvicted), m_textures.size(),
                               static_cast<unsigned long long>(m_stats.decoded),
                               static_cast<unsigned long long>(m_stats.revalidated),
                               static_cast<unsigned long long>(m_stats.colourIntoDepth),
@@ -919,14 +940,66 @@ namespace ben10::native
                         break;
                     }
                 }
+                const VkFormat format = depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
+                const uint64_t bytes = imageBytes(s->width, s->height, depth);
+                if (!s->image && surfaceBytes() + bytes > m_surfaceBudget)
+                {
+                    // At the budget: the image of the least recently used
+                    // surface of the same size is taken over (no new
+                    // allocation; an effect that draws into a new place every
+                    // few frames, findings/51).
+                    Surface *victim = nullptr;
+                    for (auto &o : m_surfaces)
+                        if (o->lastUse < m_frameNumber && o->image && o->width == s->width && o->height == s->height &&
+                            o->image->get_format() == format && (!victim || o->lastUse < victim->lastUse))
+                            victim = o.get();
+                    if (victim && (!victim->sampled || m_cmd))
+                    {
+                        endPass(); // barriers only outside a render pass
+                        Vulkan::ImageHandle image = victim->image;
+                        if (victim->sampled)
+                            ensureAttachment(*victim);
+                        victim->image.reset();
+                        removeSurface(victim);
+                        s->image = std::move(image);
+                        ++m_stats.surfacesEvicted;
+                    }
+                }
                 if (!s->image)
                 {
+                    // Room first: the least recently used surfaces go when
+                    // the new one would pass the budget (findings/51).
+                    makeRoom(bytes);
                     auto info = Vulkan::ImageCreateInfo::render_target(
                         s->width, s->height, depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT);
                     if (!depth)
                         info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
                     s->image = m_device->create_image(info);
+                    if (!s->image)
+                    {
+                        // Out of GPU memory: the draw is dropped, and every
+                        // surface not drawn this frame goes so that the next
+                        // frames have room (Granite frees them when this
+                        // frame's work is done). Before, a null image here
+                        // crashed the renderer (findings/51).
+                        makeRoom(UINT64_MAX);
+                        if (m_stats.allocationFailures++ < 8u)
+                            std::fprintf(stderr, "[gs-native] no GPU memory for a %ux%u surface: draw dropped\n",
+                                         s->width, s->height);
+                        return nullptr;
+                    }
                     ++m_stats.imagesCreated;
+                }
+                // Many surfaces at once is unusual (5 in most scenes): the
+                // new ones are logged then, to see an effect's pattern
+                // (BEN10_NATIVE_SURFACE_LOG=1 logs every new surface).
+                if ((m_logSurfaces || m_surfaces.size() >= 12u) && m_surfacesLogged < (m_logSurfaces ? ~0u : 48u))
+                {
+                    ++m_surfacesLogged;
+                    std::fprintf(stderr,
+                                 "[gs-native] new %s surface at page 0x%x, %u pages wide, format 0x%x (%zu surfaces, %llu MB)\n",
+                                 depth ? "depth" : "colour", page, s->fbw, psm, m_surfaces.size() + 1u,
+                                 static_cast<unsigned long long>(surfaceBytes() >> 20));
                 }
                 s->lastUse = m_frameNumber;
                 // Buffers of the same width starting inside the new one are
@@ -947,6 +1020,55 @@ namespace ben10::native
                 }
                 m_surfaces.push_back(std::move(s));
                 return m_surfaces.back().get();
+            }
+
+            static uint64_t imageBytes(uint32_t width, uint32_t height, bool depth)
+            {
+                return uint64_t(width) * height * (depth ? 4u : 8u); // D32F or RGBA16F
+            }
+
+            uint64_t surfaceBytes() const
+            {
+                uint64_t total = 0;
+                for (const auto &s : m_surfaces)
+                    if (s->image)
+                        total += imageBytes(s->width, s->height, s->depth);
+                for (const auto &image : m_imagePool)
+                    total += imageBytes(image->get_width(), image->get_height(),
+                                        image->get_format() == VK_FORMAT_D32_SFLOAT);
+                return total;
+            }
+
+            // Frees surfaces until `needed` more bytes fit in the budget:
+            // the pool's spare images first, then the surfaces least
+            // recently used, never one used in this frame (a draw may hold
+            // it). Some effects make a new 640-wide target at another
+            // address every few frames; each is 94 MB at 3x with 2x2
+            // super-sampling, and with only the 600-frame expiry the Area 51
+            // boss made 81 of them, past the GPU's memory (findings/51).
+            void makeRoom(uint64_t needed)
+            {
+                uint64_t total = surfaceBytes();
+                if (needed != UINT64_MAX && total + needed <= m_surfaceBudget)
+                    return;
+                m_imagePool.clear();
+                total = surfaceBytes();
+                while (needed == UINT64_MAX || total + needed > m_surfaceBudget)
+                {
+                    Surface *oldest = nullptr;
+                    for (auto &o : m_surfaces)
+                        if (o->lastUse < m_frameNumber && (!oldest || o->lastUse < oldest->lastUse))
+                            oldest = o.get();
+                    if (!oldest)
+                        break; // everything is this frame's: over the budget for now
+                    endPass();
+                    const uint64_t freed = oldest->image ? imageBytes(oldest->width, oldest->height, oldest->depth) : 0u;
+                    m_surfaces.erase(std::remove_if(m_surfaces.begin(), m_surfaces.end(),
+                                                    [&](const std::unique_ptr<Surface> &o) { return o.get() == oldest; }),
+                                     m_surfaces.end());
+                    total -= std::min(total, freed);
+                    ++m_stats.surfacesEvicted;
+                }
             }
 
             bool alive(const Surface *surface) const
@@ -1642,8 +1764,9 @@ namespace ben10::native
                             colourRow = 0;
                         }
                     }
-                    depth->lastUse = m_frameNumber;
-                    if (colour && (colourRow != depthRow || colour->width != depth->width ||
+                    if (depth)
+                        depth->lastUse = m_frameNumber;
+                    if (depth && colour && (colourRow != depthRow || colour->width != depth->width ||
                                    colour->height != depth->height))
                     {
                         // Colour and depth must share pixel positions in one
@@ -1665,6 +1788,8 @@ namespace ben10::native
                     sourceSurface = findSurface(k.tex0.tbp0 / 32u, k.tex0.tbw, sourceRow);
                     if (sourceSurface && sourceSurface->depth)
                         sourceSurface = nullptr;
+                    if (sourceSurface)
+                        sourceSurface->lastUse = m_frameNumber; // read this frame: kept by makeRoom
                     if (sourceSurface && (sourceSurface == colour))
                     {
                         // Reading the buffer being drawn: needs a copy (not done).
@@ -1894,7 +2019,12 @@ namespace ben10::native
                 uint64_t presented = 0;
                 uint64_t revalidated = 0;
                 uint64_t imagesCreated = 0;
+                uint64_t surfacesEvicted = 0;    // freed for the memory budget
+                uint64_t allocationFailures = 0; // surfaces the GPU had no memory for
             };
+            uint64_t m_surfaceBudget = 768ull << 20; // bytes (set in init)
+            bool m_logSurfaces = false;              // BEN10_NATIVE_SURFACE_LOG
+            uint32_t m_surfacesLogged = 0;
 
             float m_tracePixelX = -1.0f, m_tracePixelY = -1.0f; // tools: BEN10_NATIVE_PIXEL
 

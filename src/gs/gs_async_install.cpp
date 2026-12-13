@@ -145,9 +145,9 @@ namespace ben10::gs_async
 
     static void installRasteriser(PS2Runtime &runtime)
     {
-        // When paraLLEl-GS draws alone (BEN10_GS_GPU=gpu, the default, and a
-        // Vulkan device that works), pgs_mirror.cpp sets a backend that draws
-        // nothing: no band threads (D4 steps 3-4, findings/31). setUp()
+        // With the renderer switch (BEN10_GS_GPU=native, the default, gpu or
+        // cpu), pgs_mirror.cpp sets the backend: no band threads unless the
+        // CPU GS draws (findings/31, findings/49). setUp()
         // runs the GPU set-up once, whichever override comes first. Builds
         // without paraLLEl-GS always start the bands.
 #if defined(BEN10_HAS_PARALLEL_GS)

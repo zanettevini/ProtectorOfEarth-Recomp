@@ -2,6 +2,18 @@
 
 ## For the agent
 
+**Playable from start to end (the maintainer's goal, 2026-12-13).** The
+first run to the Area 51 boss had no crash or freeze until the boss,
+which froze the PC: the native renderer's render targets filled the
+GPU's memory (findings/51 s.1). Now: a memory budget with reuse of the
+least recently used targets, no crash on a failed allocation, the native
+renderer as the default (s.3). **Now (Windows):** the boss again; the
+`[gs-native] new colour surface ...` lines the boss writes tell which
+effect makes the targets. **Next:** the slowdowns with many effects: the
+VIF1 worker is saturated (findings/51 s.2): the GS front end on its own
+thread, then the effect microprogram's block `b0E98_148` and the FMAC
+slow path.
+
 **60 fps** ([findings/35](findings/35-frame-rate.md)): `BEN10_60FPS=1`.
 Works on Windows since patch 0097: 60 fps in menus and quiet parts, the
 port's fallback to 30 in fights (VU1 work limits it, s.8). The report

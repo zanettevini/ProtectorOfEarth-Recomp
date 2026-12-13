@@ -28,8 +28,9 @@ namespace ben10
         const char *sixty = std::getenv("BEN10_60FPS");
         if (sixty == nullptr || sixty[0] == '\0' || std::strcmp(sixty, "0") == 0)
             return false;
+        // The native renderer is the default (unset or empty, findings/51).
         const char *gpu = std::getenv("BEN10_GS_GPU");
-        if (gpu == nullptr || std::strcmp(gpu, "native") != 0)
+        if (gpu != nullptr && gpu[0] != '\0' && std::strcmp(gpu, "native") != 0)
             return false;
         return !envOff("BEN10_ASYNC_VU1") && !envOff("BEN10_ASYNC_VU1_DECOUPLED") && !envOff("BEN10_VBLANK_SLACK");
     }
