@@ -77,6 +77,10 @@ namespace ben10::native
         // buffers are reused); recording continues into an empty frame.
         void takeFrame(Frame &out);
 
+        // The renderer's GS memory becomes `vram` (4 MB): a LoadVram command
+        // at this point of the frame (the renderer switch, findings/49).
+        void recordVramLoad(const uint8_t *vram, size_t bytes);
+
         // Tools: before the next draw into frame buffer page `triggerPage`,
         // record a Snapshot of the colour buffer at (`page`, `fbw`), once.
         void requestSnapshot(uint32_t triggerPage, uint32_t page, uint32_t fbw);

@@ -58,7 +58,8 @@ namespace ben10::host
     // BEN10_PRESENTER=sdl).
     void installPresenter(PS2Runtime &runtime);
 
-    // Before run(): the native renderer's shared pictures.
+    // The native renderer's shared pictures (any time; the window thread
+    // asks it from its next frame).
     void setSharedPictureSource(SharedPictureSource *source);
 
     // The window's picture area (the rectangle the picture fills, in

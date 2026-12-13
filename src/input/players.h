@@ -44,6 +44,12 @@ namespace ben10::input
     int playerAt(int port, int slot);
     // Players with a controller (1-4).
     int playerCount();
+    // The count while the game runs (the PC Settings menu's Second Player):
+    // the game sees controllers in the new players' ports from its next
+    // read. 1..kMaxPlayers.
+    void setPlayerCount(int players);
+    // The count the options gave at start (BEN10_PLAYER2, BEN10_PLAYERS).
+    int startPlayerCount();
     // The host gamepad (0-3) of a player, or -1 when it has none.
     int gamepadOf(int player);
     // True when the player has a controller now (player 1 always: the

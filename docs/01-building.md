@@ -305,6 +305,13 @@ logged at once (`[heap] sbrk refused ...`). `BEN10_HANG_WATCH=0` turns both
 off. A wait of 100 ms or more in the game's GS wait (`sceGsSyncPath`) is
 logged as `[gs-sync] ...` and names the path it waited for (findings/47).
 
+Every option of the in-game PC Settings screen takes effect at once,
+the renderer included (findings/49). For tests, the same changes without
+the menu: `BEN10_SETTINGS_SCRIPT=<vblank>:<VARIABLE>=<value>;...` (e.g.
+`1800:BEN10_GS_GPU=native;2400:BEN10_WIDESCREEN=1`) or
+`BEN10_SETTINGS_FILE=<file>`, whose `VARIABLE=value` lines are applied
+each time the file changes. Nothing is saved to `ben10_poe.ini` by these.
+
 The libpad, memory-card, CDARB and LIBSD IRX modules are not loaded: the
 port answers for them (findings/40). For comparisons:
 `BEN10_NATIVE_PADMAN=0` (PS2Recomp's pad stubs and PADMAN.IRX),

@@ -47,7 +47,11 @@ findings/47; a `[gs-sync]` line names the path if it waits again) and
 the random freezes of B26 (native stubs that did not return to `$ra`,
 findings/48: the Area 51 ladder freeze of findings/46 too); the movies'
 sound with the native Bink module (findings/48); then in a level: pause, "PC
-Settings", each section, a change, "Accept Settings", and Triangle out;
+Settings", each section, a change (each takes effect at once now, the
+Renderer included: findings/49), "Accept Settings", and Triangle out;
+a profile of the first level's fights with `run-profile-60fps.bat` after
+patch 0110 (findings/50 s.4-5), the input for the unlocked frame rate
+(findings/50 s.6);
 with a gamepad too. Open for the
 controllers: button remapping; the game's own four-player logic
 (findings/40 s.5). Packaging needs a decision first: the

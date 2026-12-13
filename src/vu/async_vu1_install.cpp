@@ -29,6 +29,7 @@
 
 #include "ps2_runtime.h"
 #include "game_overrides.h"
+#include "vu/async_vu1.h"
 #include "vu/vblank_slack.h"
 
 #include <cstdio>
@@ -56,6 +57,29 @@ namespace ben10::async_vu1
     {
         const char *setting = std::getenv("BEN10_60FPS");
         return setting != nullptr && setting[0] != '\0' && std::strcmp(setting, "0") != 0;
+    }
+
+    // The 60 fps option changed in the PC Settings menu (frame_rate_60.cpp,
+    // findings/49): the delivery limit, decoupled completion and the slack
+    // follow it, as at start. Game thread; the transfers in flight end first.
+    void applyFrameRate(PS2Runtime &runtime)
+    {
+        PS2Memory &memory = runtime.memory();
+        if (!memory.asyncVif1Enabled())
+            return; // BEN10_ASYNC_VU1=0: nothing to change
+        memory.syncVif1(PS2Memory::Vif1SyncReason::Register);
+        uint64_t cycles = sixtyFpsOn() ? kSixtyFpsDeliveryCycles : kDefaultDeliveryCycles;
+        if (const char *c = std::getenv("BEN10_ASYNC_VU1_CYCLES"); c != nullptr && c[0] != '\0')
+            cycles = std::strtoull(c, nullptr, 10);
+        bool decoupled = sixtyFpsOn();
+        if (const char *d = std::getenv("BEN10_ASYNC_VU1_DECOUPLED"); d != nullptr && d[0] != '\0')
+            decoupled = d[0] != '0';
+        memory.setAsyncVif1(true, cycles);
+        memory.setAsyncVif1Decoupled(decoupled);
+        memory.setAsyncVif1VBlankSlack(decoupled && vblankSlackOn());
+        std::fprintf(stderr, "[vif1-async] 60 fps %s: delivery limit %llu EE cycles, %s, %s\n", sixtyFpsOn() ? "on" : "off",
+                     static_cast<unsigned long long>(cycles), decoupled ? "decoupled completion" : "completion with the transfer",
+                     memory.asyncVif1VBlankSlack() ? "one frame of slack" : "no slack");
     }
 
     void apply(PS2Runtime &runtime)

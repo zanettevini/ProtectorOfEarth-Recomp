@@ -70,6 +70,12 @@ namespace ben10::native
     // scaleY 0: the same as scale.
     void requestScale(float scale, float scaleY, uint32_t superSampling, float mipBias);
 
+    // The two picture options of the PC Settings menu while the game runs:
+    // the CRT circuits merged (anti-flicker) and the 16-bit buffers kept at
+    // 5 bits per channel. The renderer takes them at its next frame. Any
+    // thread.
+    void requestPictureOptions(bool mergeCircuits, bool sixteenBitBuffers);
+
     // A picture read back from the GPU, R,G,B,A bytes (alpha in the GS's
     // 0-255 scale, 128 = 1.0).
     struct Picture

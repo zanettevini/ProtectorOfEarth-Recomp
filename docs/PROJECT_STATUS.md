@@ -177,10 +177,10 @@ game) and the [README](../README.md#-going-native) board.
   at every pause; its screen is drawn with the game's text functions,
   layout, script globals, menu sounds and the options screen's bars
   (strat `HoverBoardUI`). The options are one list
-  (`src/settings/live_settings.cpp`); fullscreen, vertical sync, picture
-  scaling, the native renderer's resolution, anti-aliasing and mip bias,
-  vibration, the players' gamepads and 60 fps (off/on when on at start)
-  change while the game runs; the rest at the next start. "Accept
+  (`src/settings/live_settings.cpp`); every option changes while the
+  game runs, the renderer included (native, paraLLEl-GS and the CPU GS
+  switch at a VBlank with GS memory and registers handed over,
+  findings/49). "Accept
   Settings" saves to `ben10_poe.ini`. The first version, a Dear ImGui
   menu drawn over the game (F1), was removed. Linux: first level with the
   keyboard; Windows and gamepads untested.

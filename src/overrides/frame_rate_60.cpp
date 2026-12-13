@@ -33,12 +33,12 @@
 //   full speed), then tries 60 again (findings/35 s.7). The VIF1 transfers
 //   must also end within a VBlank: with BEN10_60FPS the async VIF1 worker
 //   gets a delivery limit (src/vu/async_vu1_install.cpp, patch 0097).
-//   Without the variable nothing is installed. The PC Settings menu
-//   (findings/41) can turn the option off and on again while the game
-//   runs when it was on at start (suspended: the replacements call the
-//   originals); turned on from off it takes effect at the next start,
-//   because the VIF1 delivery limit and the VBlank slack are chosen at
-//   start. Logic that counts updates
+//   The replacements are installed whether or not the option is on; off,
+//   they only call the originals. The PC Settings menu (findings/41, 49)
+//   turns the option on and off while the game runs: the next logic tick
+//   switches the level to 60 (or back to its own 30), and the VIF1
+//   delivery limit, decoupled completion and the VBlank slack follow
+//   (async_vu1::applyFrameRate). Logic that counts updates
 //   instead of using the time step runs twice as often at 60 (findings/35
 //   s.4); two such places are handled below: script waits (s.12) and the
 //   distance at which a rising object still counts as on the ground (s.14).
@@ -47,6 +47,7 @@
 #include "ps2_runtime_macros.h"
 #include "game_overrides.h"
 #include "settings/live_settings.h"
+#include "vu/async_vu1.h"
 
 #include <algorithm>
 #include <atomic>
@@ -352,26 +353,27 @@ namespace ben10::frame_rate_60
         }
     }
 
-    // The PC Settings menu (window thread).
-    bool g_startedOn = false;
+    // The PC Settings menu (game thread, inside the pause script's native
+    // call): from the next logic tick.
+    PS2Runtime *g_runtime = nullptr;
 
     bool applySetting(const std::string &value)
     {
+        if (!g_runtime || !g_original)
+            return false;
         const bool on = !value.empty() && value != "0";
-        if (!g_startedOn)
-            return false; // the delivery limit and slack come at the next start
         g_optionOn.store(on, std::memory_order_relaxed);
-        std::fprintf(stderr, "[60fps] %s (PC Settings)\n", on ? "on: from the next level mode" : "off: the game's own 30 fps");
+        async_vu1::applyFrameRate(*g_runtime);
+        std::fprintf(stderr, "[60fps] %s (PC Settings)\n", on ? "on" : "off: the game's own 30 fps");
         return true;
     }
 
     void apply(PS2Runtime &runtime)
     {
         const char *setting = std::getenv("BEN10_60FPS");
-        g_startedOn = setting && *setting && std::strcmp(setting, "0") != 0;
-        if (!g_startedOn)
-            return;
-        g_optionOn.store(true, std::memory_order_relaxed);
+        const bool on = setting && *setting && std::strcmp(setting, "0") != 0;
+        g_optionOn.store(on, std::memory_order_relaxed);
+        g_runtime = &runtime;
         g_original = runtime.lookupFunction(kTickFunction);
         if (!g_original)
         {
@@ -397,7 +399,8 @@ namespace ben10::frame_rate_60
             runtime.replaceFunction(kObjectProperty, &objectProperty);
         else
             std::fprintf(stderr, "[60fps] object property function not found: the jump may land at once (findings/35 s.14)\n");
-        std::fprintf(stderr, "[60fps] installed: the game flips every VBlank when it keeps up (BEN10_60FPS)\n");
+        if (on)
+            std::fprintf(stderr, "[60fps] on: the game flips every VBlank when it keeps up (BEN10_60FPS)\n");
     }
 }
 

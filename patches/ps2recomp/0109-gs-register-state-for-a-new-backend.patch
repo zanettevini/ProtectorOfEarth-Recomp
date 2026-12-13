@@ -1,0 +1,95 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] GS frontend: the last raw value of every GS register, for a GS that takes over mid-game
+
+What was missing:
+  GS::setRasterBackend already hands GS memory from the old backend to the
+  new one, but a GPU GS that parses the GIF stream itself (paraLLEl-GS)
+  keeps its own register state: started mid-game it would draw with
+  registers the game set long before (TEXA, FBA, DIMX, COLCLAMP, frame and
+  Z buffers...) left at their reset values. The frontend keeps only parsed
+  forms of them, not the raw words.
+
+The change (gs_frontend.h/.cpp):
+  writeRegisterUnlocked (every A+D write and every packed descriptor that
+  names a register, and the runtime's own writes) also stores the raw value
+  in m_rawRegisters[0x00-0x7F] and marks the address as written;
+  GS::copyRegisterState returns the written ones (under the state lock);
+  reset() clears them. One store per register write.
+
+Used by: the port's renderer switch (the PC Settings menu's Renderer,
+  findings/49), which replays them into paraLLEl-GS when it takes over.
+--- a/ps2xRuntime/include/runtime/gs/gs_frontend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_frontend.h
+@@ -6,6 +6,7 @@
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
++#include <utility>
+ #include <vector>
+ 
+ #include "runtime/gs/gs_backend.h"
+@@ -105,6 +106,12 @@
+     void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr);
+     void reset();
+     void setRasterBackend(std::unique_ptr<GSRasterBackend> backend);
++    // The last value written to each GS register (address 0x00-0x7F) since
++    // reset, as written (A+D, packed descriptors that name a register, the
++    // runtime's own writes): another GS that takes over mid-game (a GPU GS)
++    // gets the same state by replaying them. Registers never written are
++    // left out. Takes the state lock.
++    void copyRegisterState(std::vector<std::pair<uint8_t, uint64_t>> &out) const;
+ 
+     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
+     bool processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes);
+@@ -184,6 +191,10 @@
+     mutable std::mutex m_backendLifetimeMutex;
+     mutable std::mutex m_presentationMutex;
+ 
++    // copyRegisterState: raw values and which addresses were written.
++    uint64_t m_rawRegisters[0x80] = {};
++    uint64_t m_rawRegistersWritten[2] = {};
++
+     GSContext m_ctx[2];
+     GSPrimReg m_prim{};
+     GSPrimReg m_primRegister{};
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -126,6 +126,8 @@
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     std::memset(m_ctx, 0, sizeof(m_ctx));
++    std::memset(m_rawRegisters, 0, sizeof(m_rawRegisters));
++    m_rawRegistersWritten[0] = m_rawRegistersWritten[1] = 0u;
+     m_prim = {};
+     m_primRegister = {};
+     m_prmodeRegister = {};
+@@ -1068,6 +1070,11 @@
+ 
+ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+ {
++    if (regAddr < 0x80u)
++    {
++        m_rawRegisters[regAddr] = value;
++        m_rawRegistersWritten[regAddr >> 6] |= 1ull << (regAddr & 63u);
++    }
+     const bool interestingReg =
+         regAddr == GS_REG_PRIM ||
+         regAddr == GS_REG_RGBAQ ||
+@@ -1662,6 +1669,17 @@
+     m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
+ }
+ 
++void GS::copyRegisterState(std::vector<std::pair<uint8_t, uint64_t>> &out) const
++{
++    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    out.clear();
++    for (uint32_t addr = 0; addr < 0x80u; ++addr)
++    {
++        if ((m_rawRegistersWritten[addr >> 6] >> (addr & 63u)) & 1u)
++            out.emplace_back(static_cast<uint8_t>(addr), m_rawRegisters[addr]);
++    }
++}
++
+ uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);

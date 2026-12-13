@@ -75,8 +75,15 @@
 //   missed). The mirror is never torn down (process exit ends it), so
 //   no Vulkan teardown runs at exit.
 //
+// THE RENDERER SWITCH (findings/49)
+//   gpu (paraLLEl-GS alone), native (the native renderer) and cpu (the CPU
+//   GS) are the renderers a player chooses; the PC Settings menu changes
+//   the choice while the game runs. They go through the switch further
+//   down (the section "The renderer switch"), which owns the hooks for all
+//   three; the comparison modes keep the set-up described above.
+//
 // BUILT ONLY WITH BEN10_PARALLEL_GS=ON (CMakeLists.txt, on by default); at
-// run time BEN10_GS_GPU=gpu (default), cpu, mirror, show or record.
+// run time BEN10_GS_GPU=gpu (default), native, cpu, mirror, show or record.
 
 #include "settings/live_settings.h"
 #include "ps2_runtime.h"
@@ -89,6 +96,8 @@
 #include "host/vk_presenter.h"
 #endif
 #include "gs/pgs_view.h"
+#include "vu/vblank_slack.h"
+#include "runtime/ee_scheduler.h"
 
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_cpu_backend.h"
@@ -124,6 +133,7 @@ namespace ben10::pgs_mirror
             Gif,
             VBlank,
             Sync, // GPU-only mode: copy paraLLEl-GS's memory out once the work before it is done
+            LoadVram, // the renderer switch: paraLLEl-GS's memory becomes `data` (4 MB)
         } kind = Kind::Gif;
         std::vector<uint8_t> *syncOut = nullptr;     // Sync: where the 4 MB go
         std::promise<void> *syncDone = nullptr;      // Sync: set when they are there
@@ -250,6 +260,47 @@ namespace ben10::pgs_mirror
         }
 
         std::mutex &feedLock() { return m_feedLock; }
+
+        // The renderer switch (findings/49): paraLLEl-GS takes over from
+        // another renderer. Its memory becomes `vram` and its registers the
+        // values the GS frontend last saw (`registers`), sent as one A+D
+        // packet. Registers that draw or move data (vertex kicks, TRXDIR,
+        // HWREG) and the event registers are left out.
+        void loadState(const uint8_t *vram, size_t vramBytes, const std::vector<std::pair<uint8_t, uint64_t>> &registers)
+        {
+            Item load;
+            load.kind = Item::Kind::LoadVram;
+            load.data.assign(vram, vram + vramBytes);
+            push(std::move(load));
+            std::vector<uint64_t> words;
+            for (const auto &[addr, value] : registers)
+            {
+                switch (addr)
+                {
+                case 0x04: case 0x05: case 0x0C: case 0x0D: // XYZF2, XYZ2, XYZF3, XYZ3 (vertex kicks)
+                case 0x53: case 0x54:                       // TRXDIR, HWREG
+                case 0x60: case 0x61: case 0x62:            // SIGNAL, FINISH, LABEL
+                    continue;
+                default:
+                    words.push_back(value);
+                    words.push_back(addr);
+                }
+            }
+            if (words.empty())
+                return;
+            // GIFtag: NLOOP = registers, EOP, PACKED, NREG 1, REGS = A+D (0xE).
+            const uint64_t count = words.size() / 2u;
+            std::vector<uint64_t> packet;
+            packet.reserve(words.size() + 2u);
+            packet.push_back(count | (1ull << 15) | (1ull << 60));
+            packet.push_back(0xEull);
+            packet.insert(packet.end(), words.begin(), words.end());
+            Item item;
+            item.kind = Item::Kind::Gif;
+            const auto *bytes = reinterpret_cast<const uint8_t *>(packet.data());
+            item.data.assign(bytes, bytes + packet.size() * sizeof(uint64_t));
+            push(std::move(item));
+        }
 
         // GPU-only mode: paraLLEl-GS's memory after every packet queued so
         // far (blocks until the GPU thread got there). Called from inside the
@@ -425,6 +476,11 @@ namespace ben10::pgs_mirror
                 {
                     device->readVram(*item.syncOut); // waits for the GPU
                     item.syncDone->set_value();
+                    continue;
+                }
+                if (item.kind == Item::Kind::LoadVram)
+                {
+                    device->writeVram(item.data.data(), item.data.size());
                     continue;
                 }
                 device->privileged(item.regs);
@@ -717,6 +773,382 @@ namespace ben10::pgs_mirror
     }
 
     // The set-up for BEN10_GS_GPU's mode; true when paraLLEl-GS draws alone.
+
+    // ---- The renderer switch (findings/49) --------------------------------
+    //
+    // BEN10_GS_GPU = gpu (paraLLEl-GS, the default), native or cpu chooses
+    // the renderer at start; the PC Settings menu's Renderer changes it while
+    // the game runs. Each renderer is created the first time it is needed and
+    // then kept (their threads live until the process exits): the CPU GS's
+    // band backend (gs_async_install.cpp, through a factory), paraLLEl-GS
+    // (Mirror and GpuOnlyBackend above) and the native renderer
+    // (native_install.h). Hooks installed once, at start, for all three:
+    //   - the game's VBlank handler: the original, then a pending switch,
+    //     then the active renderer's VBlank work;
+    //   - the GIF arbiter: every packet goes to the GS frontend, and also to
+    //     paraLLEl-GS while it is the active renderer;
+    //   - the window's frame source: the active renderer's picture (the CPU
+    //     GS's latched frame for the CPU renderer).
+    // A switch, at a VBlank on the game thread, with the feed lock held (no
+    // GIF packet in between): GS::setRasterBackend makes the new renderer's
+    // backend the frontend's (it copies GS memory out of the old backend into
+    // the runtime's GS memory buffer first: PS2Recomp's hand-off format), then
+    // the new renderer takes that memory: the CPU GS draws into the buffer
+    // itself, paraLLEl-GS gets it and the GS registers' last values
+    // (Mirror::loadState, patch 0109), the native renderer gets it as a
+    // LoadVram command. What a GPU renderer drew is not in its CPU-side copy
+    // (the native renderer keeps only uploads there): the game draws every
+    // frame again, so at most one frame shows old contents.
+    enum class Renderer : int
+    {
+        Cpu = 0,
+        Gpu = 1,
+        Native = 2,
+    };
+
+    const char *rendererName(Renderer renderer)
+    {
+        switch (renderer)
+        {
+        case Renderer::Cpu: return "the CPU GS";
+        case Renderer::Gpu: return "paraLLEl-GS";
+        case Renderer::Native: return "the native renderer";
+        }
+        return "?";
+    }
+
+    bool parseRenderer(const char *value, Renderer &out)
+    {
+        const char *v = (value && *value) ? value : "gpu";
+        if (std::strcmp(v, "gpu") == 0)
+            out = Renderer::Gpu;
+        else if (std::strcmp(v, "native") == 0)
+            out = Renderer::Native;
+        else if (std::strcmp(v, "cpu") == 0)
+            out = Renderer::Cpu;
+        else
+            return false;
+        return true;
+    }
+
+    // The GS frontend owns its backend (and deletes it when replaced); the
+    // switch keeps its renderers, so the frontend gets one of these, which
+    // only forwards.
+    class BorrowedBackend final : public GSRasterBackend
+    {
+    public:
+        explicit BorrowedBackend(GSRasterBackend &target) : m_target(target) {}
+        void Initialize(uint8_t *vram, uint32_t vramSize) override { m_target.Initialize(vram, vramSize); }
+        void Reset() override { m_target.Reset(); }
+        void Submit(const GSPrimitiveBatch &batch) override { m_target.Submit(batch); }
+        void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override { m_target.LoadClut(tex0, texclut); }
+        void BeginTransfer(const GSTransferCommand &command) override { m_target.BeginTransfer(command); }
+        void UploadImage(const uint8_t *data, uint32_t sizeBytes) override { m_target.UploadImage(data, sizeBytes); }
+        void Flush() override { m_target.Flush(); }
+        void TextureFlush() override { m_target.TextureFlush(); }
+        void Sync(GSSyncReason reason) override { m_target.Sync(reason); }
+        PresentationFrame Present(const GSPresentationRequest &request) override { return m_target.Present(request); }
+        bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override { return m_target.ClearFramebuffer(context, rgba); }
+        uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override
+        {
+            return m_target.ConsumeLocalToHostBytes(dst, maxBytes);
+        }
+        uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override
+        {
+            return m_target.ReadVram(psm, base, bw, x, y);
+        }
+        void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override
+        {
+            m_target.WriteVram(psm, base, bw, x, y, value);
+        }
+        void SnapshotVram(std::vector<uint8_t> &out) const override { m_target.SnapshotVram(out); }
+        GSTransferSnapshot GetTransferSnapshot() const override { return m_target.GetTransferSnapshot(); }
+
+    private:
+        GSRasterBackend &m_target;
+    };
+
+    CpuBackendFactory g_cpuFactory = nullptr;
+
+    struct Switch
+    {
+        PS2Runtime *runtime = nullptr;
+        Renderer active = Renderer::Cpu;          // game thread
+        std::atomic<int> shown{0};                // the active renderer, for the window thread
+        std::atomic<int> requested{-1};           // a switch waiting for the next VBlank
+        std::unique_ptr<GSRasterBackend> cpu;     // the CPU GS (created when first needed)
+        std::unique_ptr<GpuOnlyBackend> gpu;      // paraLLEl-GS's backend, with g_mirror
+        bool nativeReady = false;
+        std::atomic<bool> gpuFed{false};          // the tap feeds paraLLEl-GS
+        std::mutex feed;                          // no GIF packet during a switch
+        uint64_t cpuTick = ~0ull;                 // window thread: the CPU frame last latched
+        PS2Runtime::RecompiledFunction originalVBlank = nullptr;
+    };
+    Switch g_switch;
+
+    // paraLLEl-GS for the gpu renderer: show mode, the CPU GS draws nothing.
+    // Picture quality from BEN10_GS_SSAA, _HIRES, _SSAA_TEXTURES (see
+    // setUpOnce); readback from BEN10_GS_GPU_READBACK.
+    bool startGpu(PS2Runtime &runtime)
+    {
+        if (g_mirror)
+            return true;
+        bool asyncReadback = false;
+        if (const char *readback = std::getenv("BEN10_GS_GPU_READBACK"); readback && std::strcmp(readback, "async") == 0)
+            asyncReadback = true;
+        pgs::Options quality;
+        if (const char *ssaa = std::getenv("BEN10_GS_SSAA"); ssaa && *ssaa)
+            quality.superSampling = static_cast<uint32_t>(std::strtoul(ssaa, nullptr, 10));
+        quality.highResolution = quality.superSampling >= 4u;
+        quality.superSampledTextures = quality.superSampling > 1u;
+        if (const char *hires = std::getenv("BEN10_GS_HIRES"); hires && *hires)
+            quality.highResolution = std::strcmp(hires, "0") != 0;
+        if (const char *tex = std::getenv("BEN10_GS_SSAA_TEXTURES"); tex && *tex)
+            quality.superSampledTextures = std::strcmp(tex, "0") != 0;
+        if (quality.highResolution && quality.superSampling < 4u)
+            quality.superSampling = 4u;
+        auto *mirror = new Mirror(runtime, true, asyncReadback, 0u, std::string(), std::string(), quality);
+        if (!mirror->waitReady())
+            return false; // its thread has ended; the object stays (never freed, see THREADS)
+        g_mirror = mirror;
+        const pgs::Options q = g_mirror->quality();
+        std::fprintf(stderr, "[gs-gpu] paraLLEl-GS ready: %ux super-sampling (BEN10_GS_SSAA), %s resolution (BEN10_GS_HIRES)%s\n",
+                     q.superSampling, q.highResolution ? "twice the PS2's" : "the PS2's",
+                     q.superSampledTextures ? ", super-sampled render textures" : "");
+        return true;
+    }
+
+    // Creates `renderer` if it does not exist yet. Game thread.
+    bool prepare(Renderer renderer)
+    {
+        PS2Runtime &runtime = *g_switch.runtime;
+        switch (renderer)
+        {
+        case Renderer::Cpu:
+            if (!g_switch.cpu)
+                g_switch.cpu = g_cpuFactory ? g_cpuFactory() : std::make_unique<GSCpuBackend>();
+            return true;
+        case Renderer::Gpu:
+            if (!startGpu(runtime))
+                return false;
+            if (!g_switch.gpu)
+                g_switch.gpu = std::make_unique<GpuOnlyBackend>(*g_mirror);
+            return true;
+        case Renderer::Native:
+#if defined(BEN10_HAS_NATIVE_RENDERER)
+            if (!g_switch.nativeReady)
+                g_switch.nativeReady = native::create(runtime);
+            return g_switch.nativeReady;
+#else
+            std::fprintf(stderr, "[gs] the native renderer is not built (Python 3 was not found at configure)\n");
+            return false;
+#endif
+        }
+        return false;
+    }
+
+    GSRasterBackend &backendOf(Renderer renderer)
+    {
+        switch (renderer)
+        {
+        case Renderer::Gpu: return *g_switch.gpu;
+#if defined(BEN10_HAS_NATIVE_RENDERER)
+        case Renderer::Native: return native::backend();
+#endif
+        default: return *g_switch.cpu;
+        }
+    }
+
+    // How the picture is scaled to the window when BEN10_PRESENT_FILTER is
+    // "auto": bilinear for a picture larger than the PS2's.
+    bool linearFor(Renderer renderer)
+    {
+        switch (renderer)
+        {
+        case Renderer::Gpu:
+            return g_mirror && (g_mirror->quality().highResolution || g_mirror->quality().superSampling > 1u);
+#if defined(BEN10_HAS_NATIVE_RENDERER)
+        case Renderer::Native: return native::wantsLinearFilter();
+#endif
+        default: return false;
+        }
+    }
+
+    // Makes `next` the renderer (see the section comment). Game thread, at a
+    // VBlank (or at start, `initial`).
+    void activate(Renderer next, bool initial)
+    {
+        PS2Runtime &runtime = *g_switch.runtime;
+        const Renderer old = g_switch.active;
+        {
+            std::lock_guard<std::mutex> feed(g_switch.feed);
+#if defined(BEN10_HAS_NATIVE_RENDERER)
+            if (!initial && old == Renderer::Native)
+                native::setActive(false, nullptr, 0);
+#endif
+            g_switch.gpuFed.store(false, std::memory_order_relaxed);
+            runtime.gs().setRasterBackend(std::make_unique<BorrowedBackend>(backendOf(next)));
+            const uint8_t *vram = runtime.memory().getGSVRAM();
+            if (next == Renderer::Gpu)
+            {
+                if (!initial)
+                {
+                    std::vector<std::pair<uint8_t, uint64_t>> registers;
+                    runtime.gs().copyRegisterState(registers);
+                    g_mirror->loadState(vram, kVramBytes, registers);
+                }
+                g_switch.gpuFed.store(true, std::memory_order_relaxed);
+            }
+#if defined(BEN10_HAS_NATIVE_RENDERER)
+            if (next == Renderer::Native)
+                native::setActive(true, initial ? nullptr : vram, kVramBytes);
+#endif
+            g_switch.active = next;
+            g_switch.shown.store(static_cast<int>(next), std::memory_order_release);
+        }
+        // The window's scaling, when the player left it automatic.
+        const bool linear = linearFor(next);
+        settings::setAutomaticFilter(linear);
+        const char *filter = std::getenv("BEN10_PRESENT_FILTER");
+        if (!filter || !*filter || std::strcmp(filter, "auto") == 0)
+            runtime.setPresentationFilter(linear);
+        // One frame of VIF1 slack only with the native renderer, which
+        // presents one VBlank late (vblank_slack.h): set between transfers.
+        PS2Memory &memory = runtime.memory();
+        if (memory.asyncVif1Enabled())
+        {
+            const bool slack = memory.asyncVif1Decoupled() && vblankSlackOn() && next == Renderer::Native;
+            if (slack != memory.asyncVif1VBlankSlack())
+            {
+                if (!initial)
+                    memory.syncVif1(PS2Memory::Vif1SyncReason::Register);
+                memory.setAsyncVif1VBlankSlack(slack);
+            }
+        }
+        if (initial)
+            std::fprintf(stderr, "[gs] %s draws (BEN10_GS_GPU; the PC Settings menu can change it while the game runs)\n",
+                         rendererName(next));
+        else
+            std::fprintf(stderr, "[gs] the renderer is now %s (was %s; PC Settings)\n", rendererName(next), rendererName(old));
+    }
+
+    void switchVBlank(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_switch.originalVBlank(rdram, ctx, runtime);
+        const int requested = g_switch.requested.exchange(-1, std::memory_order_acq_rel);
+        if (requested >= 0 && static_cast<Renderer>(requested) != g_switch.active)
+            activate(static_cast<Renderer>(requested), false);
+        switch (g_switch.active)
+        {
+        case Renderer::Gpu:
+            g_mirror->onVBlank();
+            break;
+#if defined(BEN10_HAS_NATIVE_RENDERER)
+        case Renderer::Native:
+            native::onVBlank();
+            break;
+#endif
+        default:
+            break;
+        }
+    }
+
+    // The window thread (PS2Runtime::HostFrameSource): the active renderer's
+    // newest picture; false when none is newer.
+    bool switchFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, void *)
+    {
+        switch (static_cast<Renderer>(g_switch.shown.load(std::memory_order_acquire)))
+        {
+        case Renderer::Gpu:
+            return g_mirror && g_mirror->takeFrame(rgba, width, height);
+#if defined(BEN10_HAS_NATIVE_RENDERER)
+        case Renderer::Native:
+            return native::takePicture(rgba, width, height);
+#endif
+        default:
+            break;
+        }
+        // The CPU GS: its frame latched once per VSync, as the runtime's own
+        // host does without a frame source.
+        PS2Runtime &runtime = *g_switch.runtime;
+        const uint64_t tick = runtime.eeScheduler().currentVSyncTick();
+        if (tick == g_switch.cpuTick)
+            return false;
+        g_switch.cpuTick = tick;
+        runtime.gs().latchHostPresentationFrame();
+        if (!runtime.gs().copyLatchedHostPresentationFrame(rgba, width, height))
+        {
+            width = 640; // nothing displayed: black (findings/28: the game's display size)
+            height = 448;
+            rgba.assign(size_t(width) * height * 4u, 0u);
+            for (size_t i = 3; i < rgba.size(); i += 4u)
+                rgba[i] = 0xFFu;
+            return true;
+        }
+        return width != 0u && height != 0u && rgba.size() >= size_t(width) * height * 4u;
+    }
+
+    // The PC Settings menu's Renderer (game thread): the renderer is made
+    // now (a second at most), the switch happens at the next VBlank.
+    bool applyRenderer(const std::string &value)
+    {
+        if (!g_switch.runtime)
+            return false; // a comparison mode (mirror, show, record): no switch
+        Renderer next;
+        if (!parseRenderer(value.c_str(), next) || !prepare(next))
+            return false;
+        g_switch.requested.store(static_cast<int>(next), std::memory_order_release);
+        return true;
+    }
+
+    // Start: the renderer BEN10_GS_GPU asks for, or the CPU GS when it cannot
+    // run; the hooks above. Always true (the CPU GS's band threads are this
+    // switch's, not gs_async_install.cpp's).
+    bool startSwitch(PS2Runtime &runtime, Renderer wanted)
+    {
+        g_switch.runtime = &runtime;
+        g_switch.originalVBlank = runtime.lookupFunction(kVBlankHandler);
+        if (!g_switch.originalVBlank)
+        {
+            std::fprintf(stderr, "[gs] the game's VBlank handler was not found: the CPU GS draws, no renderer switch\n");
+            g_switch.runtime = nullptr;
+            return false;
+        }
+#if defined(BEN10_HAS_NATIVE_RENDERER)
+        native::registerAppliers();
+#endif
+        Renderer first = wanted;
+        if (!prepare(first))
+        {
+            std::fprintf(stderr, "[gs] %s cannot run: the CPU GS draws the picture (fallback)\n", rendererName(first));
+            first = Renderer::Cpu;
+            (void)prepare(first);
+        }
+        runtime.replaceFunction(kVBlankHandler, &switchVBlank);
+        GS &gs = runtime.gs();
+        runtime.gifArbiter().setProcessPacketFn([&gs](const uint8_t *data, uint32_t sizeBytes) {
+            std::lock_guard<std::mutex> feed(g_switch.feed);
+            if (g_switch.gpuFed.load(std::memory_order_relaxed))
+                g_mirror->pushGif(data, sizeBytes);
+            gs.processGIFPacket(data, sizeBytes);
+        });
+        runtime.setHostFrameSource(&switchFrame, nullptr);
+        activate(first, true);
+        settings::registerApplier("BEN10_GS_GPU", &applyRenderer);
+        // The window's first size: up to twice the PS2's for a larger picture
+        // (BEN10_WINDOW and BEN10_FULLSCREEN override it).
+        if (first == Renderer::Gpu && g_mirror->quality().highResolution)
+            runtime.setHostWindowSize(1280, 896);
+#if defined(BEN10_HAS_NATIVE_RENDERER)
+        if (first == Renderer::Native && native::wantsLinearFilter())
+        {
+            const float scale = native::windowScale();
+            runtime.setHostWindowSize(int(640 * scale), int(448 * scale));
+        }
+#endif
+        return true;
+    }
+
     bool setUpOnce(PS2Runtime &runtime)
     {
         // gpu (the default, D4 steps 3-4: paraLLEl-GS draws alone), cpu (the
@@ -724,26 +1156,30 @@ namespace ben10::pgs_mirror
         // show (D4 step 2) or record (findings/30).
         const char *setting = std::getenv("BEN10_GS_GPU");
         const char *mode = (setting && *setting) ? setting : "gpu";
-        // native: the native renderer (decision D19, src/gs/native) instead
-        // of paraLLEl-GS; the CPU GS draws when it cannot start.
-        if (std::strcmp(mode, "native") == 0)
+        // gpu, native, cpu: the renderer switch (findings/49), which the PC
+        // Settings menu can change while the game runs.
+        if (Renderer wanted; parseRenderer(mode, wanted))
         {
-#if defined(BEN10_HAS_NATIVE_RENDERER)
-            return native::setUp(runtime);
-#else
-            std::fprintf(stderr, "[gs-native] the native renderer is not built (Python 3 was not found at "
-                                 "configure): paraLLEl-GS draws\n");
-            mode = "gpu";
+#if !defined(BEN10_HAS_NATIVE_RENDERER)
+            if (wanted == Renderer::Native)
+            {
+                std::fprintf(stderr, "[gs-native] the native renderer is not built (Python 3 was not found at "
+                                     "configure): paraLLEl-GS draws\n");
+                wanted = Renderer::Gpu;
+            }
 #endif
+            return startSwitch(runtime, wanted);
         }
+        // The comparison modes (no renderer switch): the CPU GS draws and
+        // reads; paraLLEl-GS watches (mirror), shows its picture (show), or
+        // its input is recorded (record).
         const bool mirror = std::strcmp(mode, "mirror") == 0;
-        const bool gpuOnly = std::strcmp(mode, "gpu") == 0;            // the CPU GS draws nothing
-        const bool show = gpuOnly || std::strcmp(mode, "show") == 0;   // the window shows paraLLEl-GS
+        const bool show = std::strcmp(mode, "show") == 0; // the window shows paraLLEl-GS
         const bool record = std::strcmp(mode, "record") == 0;
         if (!mirror && !show && !record)
         {
-            std::fprintf(stderr, "[gs-gpu] BEN10_GS_GPU=%s: the CPU GS draws (gpu, the default, lets paraLLEl-GS draw "
-                                 "alone; mirror, show and record are for comparisons)\n",
+            std::fprintf(stderr, "[gs-gpu] BEN10_GS_GPU=%s: the CPU GS draws (gpu, the default, native and cpu choose "
+                                 "the renderer; mirror, show and record are for comparisons)\n",
                          mode);
             return false;
         }
@@ -764,7 +1200,7 @@ namespace ben10::pgs_mirror
         // Checks wait for the GPU and copy both GS memories: on by default
         // only when comparing.
         uint32_t checkEvery = mirror ? 300u : record ? 600u : 0u;
-        if (const char *every = std::getenv("BEN10_GS_GPU_CHECK_EVERY"); every && *every && !gpuOnly)
+        if (const char *every = std::getenv("BEN10_GS_GPU_CHECK_EVERY"); every && *every)
             checkEvery = static_cast<uint32_t>(std::strtoul(every, nullptr, 10)); // GPU-only: no CPU picture to compare
         std::string dumpDir;
         if (const char *dir = std::getenv("BEN10_GS_GPU_DUMP"); dir && *dir)
@@ -843,14 +1279,6 @@ namespace ben10::pgs_mirror
             if (q.highResolution)
                 runtime.setHostWindowSize(1280, 896);
         }
-        if (gpuOnly)
-        {
-            // The CPU GS stops drawing (gs_async_install.cpp leaves its band
-            // threads out in this mode); GS memory the CPU side reads comes
-            // from paraLLEl-GS.
-            runtime.gs().setRasterBackend(std::make_unique<GpuOnlyBackend>(*g_mirror));
-        }
-
         // The tap: the same packets, in the same order, to both GS.
         GS &gs = runtime.gs();
         runtime.gifArbiter().setProcessPacketFn([&gs](const uint8_t *data, uint32_t sizeBytes) {
@@ -859,12 +1287,16 @@ namespace ben10::pgs_mirror
             gs.processGIFPacket(data, sizeBytes);
         });
         std::fprintf(stderr, "[gs-gpu] paraLLEl-GS %s; a check every %u VBlanks (BEN10_GS_GPU_CHECK_EVERY, 0 = none)%s%s\n",
-                     record    ? "not run: recording the GS's input for tools/pgs_compare"
-                     : gpuOnly ? "draws alone: the CPU GS draws nothing, GS memory reads come from the GPU"
-                     : show    ? "draws the window (the CPU GS still runs for the game's readbacks)"
-                               : "mirror on",
+                     record ? "not run: recording the GS's input for tools/pgs_compare"
+                     : show ? "draws the window (the CPU GS still runs for the game's readbacks)"
+                            : "mirror on",
                      checkEvery, dumpDir.empty() ? "" : ", pictures in ", dumpDir.c_str());
-        return gpuOnly;
+        return false; // the CPU GS draws (and starts its band threads)
+    }
+
+    void setCpuBackendFactory(CpuBackendFactory factory)
+    {
+        g_cpuFactory = factory;
     }
 
     bool setUp(PS2Runtime &runtime)

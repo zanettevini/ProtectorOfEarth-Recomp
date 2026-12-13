@@ -43,6 +43,7 @@
 #include "prim_vert.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -244,6 +245,10 @@ namespace ben10::native
             return request;
         }
 
+        // requestPictureOptions: bit 0 merge circuits, bit 1 sixteen-bit
+        // buffers, bit 2 set when a request is waiting.
+        std::atomic<uint32_t> g_pictureOptions{0};
+
         class GraniteRenderer final : public Renderer
         {
         public:
@@ -354,9 +359,36 @@ namespace ben10::native
                              m_superSampling, m_lodBias);
             }
 
+            // The renderer switch (findings/49): GS memory as the previous
+            // renderer left it. What this renderer drew before is dropped:
+            // every surface starts again from GS memory.
+            void loadVram(const Frame &frame, const Command &c)
+            {
+                endPass();
+                m_device->submit(m_cmd);
+                m_device->wait_idle();
+                m_surfaces.clear();
+                m_imagePool.clear();
+                const size_t bytes = std::min<size_t>(c.count, m_vram.size());
+                if (c.first + bytes <= frame.data.size())
+                    std::memcpy(m_vram.data(), frame.data.data() + c.first, bytes);
+                m_cmd = m_device->request_command_buffer();
+                std::fprintf(stderr, "[gs-native] VBlank %llu: GS memory taken from the previous renderer\n",
+                             static_cast<unsigned long long>(frame.vblank));
+            }
+
             void execute(const Frame &frame) override
             {
                 ++m_frameNumber;
+                if (const uint32_t picture = g_pictureOptions.exchange(0u, std::memory_order_acq_rel); picture & 4u)
+                {
+                    m_options.mergeCircuits = (picture & 1u) != 0u;
+                    m_options.sixteenBitBuffers = (picture & 2u) != 0u;
+                    std::fprintf(stderr, "[gs-native] VBlank %llu: %s, %s from now on\n",
+                                 static_cast<unsigned long long>(frame.vblank),
+                                 m_options.mergeCircuits ? "CRT circuits merged" : "one CRT circuit",
+                                 m_options.sixteenBitBuffers ? "16-bit buffers dithered" : "full colour");
+                }
                 if (!m_scaleSwitched && m_options.scaleFromVBlank != 0u && frame.vblank >= m_options.scaleFromVBlank)
                 {
                     // Tools (BEN10_NATIVE_SCALE_FROM=<V>): the requested
@@ -430,6 +462,9 @@ namespace ben10::native
                         break; // textures are invalidated by the uploads themselves
                     case Command::Kind::Snapshot:
                         snapshot(c.snapshotPage, c.snapshotFbw);
+                        break;
+                    case Command::Kind::LoadVram:
+                        loadVram(frame, c);
                         break;
                     }
                 }
@@ -1930,6 +1965,11 @@ namespace ben10::native
         request.scaleY = scaleY;
         request.superSampling = superSampling;
         request.mipBias = mipBias;
+    }
+
+    void requestPictureOptions(bool mergeCircuits, bool sixteenBitBuffers)
+    {
+        g_pictureOptions.store(4u | (mergeCircuits ? 1u : 0u) | (sixteenBitBuffers ? 2u : 0u), std::memory_order_release);
     }
 
     std::unique_ptr<Renderer> Renderer::create(const RendererOptions &options, std::string &error)

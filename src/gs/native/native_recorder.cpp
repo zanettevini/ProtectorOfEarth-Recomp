@@ -423,6 +423,18 @@ namespace ben10::native
         return m_memory->GetTransferSnapshot();
     }
 
+    void Recorder::recordVramLoad(const uint8_t *vram, size_t bytes)
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        Command load;
+        load.kind = Command::Kind::LoadVram;
+        load.first = static_cast<uint32_t>(m_frame.data.size());
+        load.count = static_cast<uint32_t>(bytes);
+        m_frame.data.insert(m_frame.data.end(), vram, vram + bytes);
+        m_frame.commands.push_back(load);
+        m_haveLastKey = false;
+    }
+
     void Recorder::takeFrame(Frame &out)
     {
         std::lock_guard<std::mutex> lock(m_lock);

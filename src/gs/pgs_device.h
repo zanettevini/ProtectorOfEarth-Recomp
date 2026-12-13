@@ -98,5 +98,9 @@ namespace ben10::pgs
         // All of GS memory (4 MB, GS address order) after the queued work
         // (waits for the GPU).
         virtual void readVram(std::vector<uint8_t> &out) = 0;
+
+        // All of GS memory (4 MB, GS address order) replaced by `vram`, after
+        // the queued work (the renderer switch, findings/49).
+        virtual void writeVram(const uint8_t *vram, size_t sizeBytes) = 0;
     };
 }

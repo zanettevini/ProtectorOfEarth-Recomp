@@ -13,19 +13,38 @@
 //   from that gamepad only (patch 0104, PSPadBackend::setSecondController).
 //   Off by default: a device that the system wrongly reports as a gamepad
 //   would otherwise appear as player 2.
+//
+//   The PC Settings menu turns it on and off while the game runs: the
+//   player count (src/input/players.cpp) and PS2Recomp's pad backend
+//   (used with BEN10_NATIVE_PADMAN=0) follow at once (findings/49).
 
 #include "ps2_runtime.h"
 #include "game_overrides.h"
+#include "input/players.h"
+#include "settings/live_settings.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace ben10::second_player
 {
+    // The PC Settings menu: two players or one. BEN10_PLAYERS above 2 (a
+    // file-only option) is kept when the option turns on.
+    bool applySetting(const std::string &value)
+    {
+        const bool on = !value.empty() && value != "0";
+        const int start = input::startPlayerCount();
+        input::setPlayerCount(on ? (start > 2 ? start : 2) : 1);
+        PSPadBackend::setSecondController(on);
+        return true;
+    }
+
     void apply(PS2Runtime &runtime)
     {
         (void)runtime;
+        settings::registerApplier("BEN10_PLAYER2", &applySetting);
         const char *value = std::getenv("BEN10_PLAYER2");
         if (!value || !*value || std::strcmp(value, "0") == 0)
             return;

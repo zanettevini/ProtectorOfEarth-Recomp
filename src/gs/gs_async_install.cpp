@@ -14,10 +14,10 @@
 //     BEN10_GS_IDLE_SPIN_US=N how long the dispatcher polls an empty queue
 //                        before sleeping (default 100 with 8+ hardware
 //                        threads and more than one band, else 0)
-//     (default, with paraLLEl-GS built and a Vulkan device that works)
-//                        nothing is swapped here: paraLLEl-GS draws alone and
-//                        pgs_mirror.cpp sets its own backend (findings/31);
-//                        BEN10_GS_GPU=cpu brings the band threads back
+//     (builds with paraLLEl-GS) the renderer switch in pgs_mirror.cpp
+//                        chooses the renderer (BEN10_GS_GPU, the PC Settings
+//                        menu, findings/49) and makes the CPU GS's backend
+//                        through makeCpuBackend below when it is needed
 //     BEN10_GS_SYNC=1    nothing is swapped: the original synchronous backend
 //   With BEN10_GS_RECORD=<file> the backend is wrapped in the GS command
 //   recorder (gs_record.h) for tools/gs_replay.
@@ -26,6 +26,7 @@
 #include "ps2_runtime.h"
 #include "game_overrides.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_cpu_backend.h"
 
 #include "gs_async_backend.h"
 #if defined(BEN10_HAS_PARALLEL_GS)
@@ -120,6 +121,21 @@ namespace ben10::gs_async
     }
 
     static void installRasteriser(PS2Runtime &runtime);
+    static std::unique_ptr<GSRasterBackend> makeCpuBackend();
+
+#if defined(BEN10_HAS_PARALLEL_GS)
+    namespace
+    {
+        // The renderer switch (pgs_mirror.cpp, findings/49) makes the CPU
+        // GS's backend itself, when the CPU renderer is first needed (at
+        // start or from the PC Settings menu).
+        struct RegisterCpuFactory
+        {
+            RegisterCpuFactory() { ben10::pgs_mirror::setCpuBackendFactory(&makeCpuBackend); }
+        };
+        const RegisterCpuFactory g_registerCpuFactory;
+    }
+#endif
 
     void apply(PS2Runtime &runtime)
     {
@@ -136,15 +152,21 @@ namespace ben10::gs_async
         // without paraLLEl-GS always start the bands.
 #if defined(BEN10_HAS_PARALLEL_GS)
         if (ben10::pgs_mirror::setUp(runtime))
-        {
-            std::fprintf(stderr, "[gs] the GPU draws alone (paraLLEl-GS or the native renderer): no CPU rasteriser threads\n");
-            return;
-        }
+            return; // the renderer switch has set the backend (or paraLLEl-GS draws alone)
 #endif
+        if (std::unique_ptr<GSRasterBackend> backend = makeCpuBackend())
+            runtime.gs().setRasterBackend(std::move(backend));
+    }
+
+    // The CPU GS's backend: the row bands (or, with BEN10_GS_SYNC, the
+    // runtime's synchronous one), wrapped in the recorder with
+    // BEN10_GS_RECORD.
+    static std::unique_ptr<GSRasterBackend> makeCpuBackend()
+    {
         if (const char *sync = std::getenv("BEN10_GS_SYNC"); sync && *sync && *sync != '0')
         {
             std::fprintf(stderr, "[gs] BEN10_GS_SYNC set: the rasteriser stays on the submitting thread\n");
-            return;
+            return std::make_unique<GSCpuBackend>();
         }
         const unsigned hw = std::thread::hardware_concurrency();
         uint32_t bands = hw >= 4u ? std::min(6u, hw - 2u) : 1u;
@@ -180,10 +202,10 @@ namespace ben10::gs_async
             std::fprintf(stderr, "[gs-record] will record into %s (BEN10_GS_RECORD_AFTER, BEN10_GS_RECORD_SECONDS%s)\n", record,
                          (key && *key && *key != '0') ? "; starts when F9 is held" : "");
         }
-        runtime.gs().setRasterBackend(std::move(backend));
         std::fprintf(stderr, "[gs] rasteriser off the game thread, %u row band(s) (BEN10_GS_THREADS; BEN10_GS_SYNC=1 turns it off), "
                              "idle poll %u us (BEN10_GS_IDLE_SPIN_US), band poll %u us (BEN10_GS_BAND_SPIN_US)\n",
                      bands, idleSpinMicros, bandSpinMicros);
+        return backend;
     }
 }
 

@@ -71,7 +71,11 @@ namespace ben10::host
 {
     namespace
     {
-        SharedPictureSource *g_source = nullptr;
+        // Set by the native renderer when it starts (at start or when the
+        // PC Settings menu switches to it, findings/49): read by the window
+        // thread.
+        std::atomic<SharedPictureSource *> g_sharedSource{nullptr};
+        SharedPictureSource *currentSource() { return g_sharedSource.load(std::memory_order_acquire); }
         Vulkan::WSI *g_wsi = nullptr; // for the vertical sync applier (window thread)
         PictureAreaListener g_areaListener = nullptr;
 
@@ -267,10 +271,10 @@ namespace ben10::host
                 }
 
                 // Sharing with the native renderer, decided once its device exists.
-                if (g_source && !m_sharingDecided)
+                if (currentSource() && !m_sharingDecided)
                 {
                     bool decided = false;
-                    m_sharing = g_source->decideSharing(m_identity, decided);
+                    m_sharing = currentSource()->decideSharing(m_identity, decided);
                     m_sharingDecided = decided;
                 }
 
@@ -278,11 +282,11 @@ namespace ben10::host
                 int releaseSlot = -1;
                 bool acquireShared = false;
                 int state = 0;
-                if (g_source && m_sharing)
+                if (currentSource() && m_sharing)
                 {
                     uint32_t slot = 0;
                     native::SharedPicture shared;
-                    state = g_source->takeShared(slot, shared);
+                    state = currentSource()->takeShared(slot, shared);
                     if (state == 2)
                     {
                         std::string why;
@@ -482,7 +486,7 @@ namespace ben10::host
 
             void releasePicture(Vulkan::Device &device, uint32_t slot)
             {
-                if (!g_source)
+                if (!currentSource())
                     return;
                 Vulkan::Semaphore done = device.request_semaphore_external(
                     VK_SEMAPHORE_TYPE_BINARY, Vulkan::ExternalHandle::get_opaque_semaphore_handle_type());
@@ -503,7 +507,7 @@ namespace ben10::host
                     stopSharing(device, "exporting a finished picture's semaphore failed");
                     return;
                 }
-                g_source->releaseShared(slot, value);
+                currentSource()->releaseShared(slot, value);
             }
 
             // An import or export failed: pixels from now. What the source
@@ -512,8 +516,8 @@ namespace ben10::host
             {
                 m_sharing = false;
                 m_shownSlot = -1;
-                if (g_source)
-                    g_source->sharingFailed(why);
+                if (currentSource())
+                    currentSource()->sharingFailed(why);
             }
 
             void uploadPixels(Vulkan::Device &device, Vulkan::CommandBuffer &cmd)
@@ -588,7 +592,7 @@ namespace ben10::host
 
     void setSharedPictureSource(SharedPictureSource *source)
     {
-        g_source = source;
+        g_sharedSource.store(source, std::memory_order_release);
     }
 
     void closeSharedHandle(intptr_t handle)

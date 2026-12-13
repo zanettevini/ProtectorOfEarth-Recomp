@@ -34,6 +34,7 @@
 #include "gs_interface.hpp"
 #include "thread_id.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 
@@ -164,6 +165,17 @@ namespace ben10::pgs
             }
 
             uint64_t lastReadbackWaitMicros() const override { return m_lastWaitMicros; }
+
+            void writeVram(const uint8_t *vram, size_t sizeBytes) override
+            {
+                constexpr size_t kVramBytes = 4u * 1024u * 1024u;
+                const size_t bytes = std::min(sizeBytes, kVramBytes);
+                if (bytes == 0)
+                    return;
+                auto *dst = static_cast<uint8_t *>(m_gs.map_vram_write(0, bytes));
+                std::memcpy(dst, vram, bytes);
+                m_gs.end_vram_write(0, bytes);
+            }
 
             void readVram(std::vector<uint8_t> &out) override
             {

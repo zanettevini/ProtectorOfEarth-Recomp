@@ -26,15 +26,30 @@
 // ORIGINAL BEHAVIOUR
 //   BEN10_WIDESCREEN=1 turns the mode on; off by default (AGENTS.md s.6):
 //   the game runs in its 4:3 mode, like a PS2 on a 4:3 TV.
+//
+// WHILE THE GAME RUNS (the PC Settings menu, findings/49)
+//   The hooks are always installed and follow the option's current value:
+//   the flag readers, sceScfGetAspect (the original's answer when off) and
+//   the window's aspect switch at once. The HUD panels keep the x scale the
+//   scripts gave them when they were made (ass_SetPanelScaleWideScreen
+//   multiplies it by 4/3 only when the flag is on), so every such call is
+//   noted (panel handle, the script's scale) and the panels still alive get
+//   their scale again for the new mode.
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "game_overrides.h"
 
+#include "settings/live_settings.h"
+
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include <utility>
 
 namespace ben10::widescreen
@@ -70,18 +85,19 @@ namespace ben10::widescreen
     constexpr size_t kReaderCount = sizeof(kFlagReaders) / sizeof(kFlagReaders[0]);
     PS2Runtime::RecompiledFunction g_originalReaders[kReaderCount] = {};
     uint64_t g_flagSet = 0;
-    uint32_t g_flagValue = 0;
+    std::atomic<uint32_t> g_flagValue{0};
 
     void setFlag(uint8_t *rdram)
     {
         const uint32_t settings = FAST_READ32(kSettingsPointer);
         if (settings < 0x00100000u || settings >= 0x02000000u || (settings & 3u) != 0u)
             return; // no settings block yet
-        if (FAST_READ32(settings + kSettingsWidescreen) != g_flagValue)
+        const uint32_t value = g_flagValue.load(std::memory_order_relaxed);
+        if (FAST_READ32(settings + kSettingsWidescreen) != value)
         {
-            FAST_WRITE32(settings + kSettingsWidescreen, g_flagValue);
-            if (g_flagSet++ < 2u)
-                std::fprintf(stderr, "[widescreen] the game's widescreen flag set to %u (settings 0x%08X + 4)\n", g_flagValue, settings);
+            FAST_WRITE32(settings + kSettingsWidescreen, value);
+            if (g_flagSet++ < 4u)
+                std::fprintf(stderr, "[widescreen] the game's widescreen flag set to %u (settings 0x%08X + 4)\n", value, settings);
         }
     }
 
@@ -95,7 +111,7 @@ namespace ben10::widescreen
     // (pillarboxed); everything else at 16:9.
     constexpr uint32_t kMovieStart = 0x0017CDB0u;
     constexpr uint32_t kMoviePlaying = 0x0021E058u;
-    bool g_wide = false;
+    std::atomic<bool> g_wide{false};
     bool g_movieAnamorphic = true;
     float g_shownAspect = 0.0f;
     bool g_sourceAspect = false;
@@ -110,20 +126,102 @@ namespace ben10::widescreen
 
     void updateAspect(uint8_t *rdram, PS2Runtime *runtime)
     {
-        if (!g_wide)
+        if (!g_wide.load(std::memory_order_relaxed))
+        {
+            showAspect(runtime, 4.0f / 3.0f); // the shape a 4:3 TV gave the picture
             return;
+        }
         const bool movie4x3 = FAST_READ32(kMoviePlaying) == 1u && !g_movieAnamorphic;
         showAspect(runtime, movie4x3 ? 4.0f / 3.0f : 16.0f / 9.0f);
+    }
+
+    // HUD panels (see WHILE THE GAME RUNS). ass_SetPanelScaleWideScreen
+    // (0x001799D0) and ass_SetPanelScaleNormWideScreen (0x00179AB0) get the
+    // script's argument slots in a1: +0 the panel handle, +4 x scale, +8 y
+    // scale, +0xC "widescreen-aware" (the 4/3 applies only when it is not 0
+    // and the flag is on). The handle's low 9 bits index the panel table at
+    // 0x0026FA60 (8 bytes an entry: the handle again, the panel); the panel's
+    // +0x14 points at its transform: +0x14 x scale, +0x18 y scale, +0x48 a
+    // "changed" word (FUN_0018ef00, which these natives call).
+    constexpr uint32_t kSetPanelScaleWide = 0x001799D0u;
+    constexpr uint32_t kSetPanelScaleNormWide = 0x00179AB0u;
+    constexpr uint32_t kPanelTable = 0x0026FA60u;
+    constexpr float kWideFactor = 4.0f / 3.0f; // 0x3FAAAAAB in the natives
+    std::mutex g_panelLock;
+    std::unordered_map<uint32_t, float> g_panelScale; // handle -> the script's x scale (wide-aware calls only)
+
+    float readFloat(uint8_t *rdram, uint32_t address)
+    {
+        const uint32_t bits = FAST_READ32(address);
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+
+    void writeFloat(uint8_t *rdram, uint32_t address, float value)
+    {
+        uint32_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        FAST_WRITE32(address, bits);
+    }
+
+    bool guestPointer(uint32_t address)
+    {
+        return address >= 0x00100000u && address < 0x02000000u && (address & 3u) == 0u;
+    }
+
+    void notePanelScale(uint8_t *rdram, R5900Context *ctx)
+    {
+        const uint32_t args = GPR_U32(ctx, 5);
+        if (!guestPointer(args))
+            return;
+        const uint32_t handle = FAST_READ32(args);
+        const bool wideAware = FAST_READ32(args + 0xCu) != 0u;
+        std::lock_guard<std::mutex> lock(g_panelLock);
+        if (!wideAware)
+        {
+            g_panelScale.erase(handle);
+            return;
+        }
+        if (g_panelScale.size() < 4096u || g_panelScale.count(handle))
+            g_panelScale[handle] = readFloat(rdram, args + 4u);
+    }
+
+    // The option changed: the noted panels still alive get their x scale
+    // for the new mode.
+    void rescalePanels(uint8_t *rdram, bool wide)
+    {
+        std::lock_guard<std::mutex> lock(g_panelLock);
+        uint32_t done = 0;
+        for (auto it = g_panelScale.begin(); it != g_panelScale.end();)
+        {
+            const uint32_t handle = it->first;
+            const uint32_t entry = kPanelTable + (handle & 0x1FFu) * 8u;
+            const uint32_t panel = FAST_READ32(entry) == handle ? FAST_READ32(entry + 4u) : 0u;
+            const uint32_t transform = guestPointer(panel) ? FAST_READ32(panel + 0x14u) : 0u;
+            if (!guestPointer(transform))
+            {
+                it = g_panelScale.erase(it); // the panel is gone
+                continue;
+            }
+            writeFloat(rdram, transform + 0x14u, it->second * (wide ? kWideFactor : 1.0f));
+            FAST_WRITE32(transform + 0x48u, 1u);
+            ++done;
+            ++it;
+        }
+        std::fprintf(stderr, "[widescreen] %u HUD panel(s) rescaled for %s\n", done, wide ? "16:9" : "4:3");
     }
 
     template <size_t Index>
     void flagReader(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         setFlag(rdram);
+        if (kFlagReaders[Index] == kSetPanelScaleWide || kFlagReaders[Index] == kSetPanelScaleNormWide)
+            notePanelScale(rdram, ctx);
         if (kFlagReaders[Index] == kMovieStart)
         {
             g_movieAnamorphic = (GPR_U32(ctx, 6) & 1u) != 0u;
-            if (g_wide)
+            if (g_wide.load(std::memory_order_relaxed))
                 std::fprintf(stderr, "[widescreen] movie: %s\n", g_movieAnamorphic ? "16:9 anamorphic, shown at 16:9" : "4:3, shown at 4:3");
         }
         g_originalReaders[Index](rdram, ctx, runtime);
@@ -149,13 +247,38 @@ namespace ben10::widescreen
          ...);
     }
 
-    // sceScfGetAspect for a console set to a 16:9 TV.
+    // sceScfGetAspect: a console set to a 16:9 TV with the option, the
+    // original's answer without it.
+    PS2Runtime::RecompiledFunction g_originalGetAspect = nullptr;
     void getAspectWide(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
-        (void)runtime;
+        if (!g_wide.load(std::memory_order_relaxed) && g_originalGetAspect)
+        {
+            g_originalGetAspect(rdram, ctx, runtime);
+            return;
+        }
         SET_GPR_U32(ctx, 2, kAspectWide);
         ctx->pc = GPR_U32(ctx, 31); // return to the caller ($ra)
+    }
+
+    // The PC Settings menu (game thread, inside the pause script's native
+    // call): the new mode from now on.
+    PS2Runtime *g_runtime = nullptr;
+    bool applySetting(const std::string &value)
+    {
+        if (!g_runtime)
+            return false;
+        const bool wide = !value.empty() && value != "0";
+        if (wide == g_wide.load(std::memory_order_relaxed))
+            return true;
+        g_wide.store(wide, std::memory_order_relaxed);
+        g_flagValue.store(wide ? 1u : 0u, std::memory_order_relaxed);
+        uint8_t *rdram = g_runtime->memory().getRDRAM();
+        setFlag(rdram);
+        rescalePanels(rdram, wide);
+        updateAspect(rdram, g_runtime);
+        std::fprintf(stderr, "[widescreen] %s from now on (PC Settings)\n", wide ? "the game's own 16:9 mode" : "4:3");
+        return true;
     }
 
     bool settingOn(const char *name)
@@ -168,24 +291,24 @@ namespace ben10::widescreen
     {
         const char *aspect = std::getenv("BEN10_ASPECT");
         g_sourceAspect = aspect && std::strcmp(aspect, "source") == 0;
-        g_wide = settingOn("BEN10_WIDESCREEN");
-        g_flagValue = g_wide ? 1u : 0u;
+        const bool wide = settingOn("BEN10_WIDESCREEN");
+        g_wide.store(wide);
+        g_flagValue.store(wide ? 1u : 0u);
+        g_runtime = &runtime;
         installReaders(runtime, std::make_index_sequence<kReaderCount>{});
-        if (!g_wide)
-        {
-            if (!g_sourceAspect)
-                runtime.setDisplayAspect(4.0f / 3.0f);
-            return;
-        }
+        g_originalGetAspect = runtime.lookupFunction(kGetAspect);
         runtime.replaceFunction(kGetAspect, &getAspectWide);
         g_originalMovieDraw = runtime.lookupFunction(kMovieDraw);
         if (g_originalMovieDraw)
             runtime.replaceFunction(kMovieDraw, &movieDraw);
+        settings::registerApplier("BEN10_WIDESCREEN", &applySetting);
         if (!g_sourceAspect)
         {
-            g_shownAspect = 16.0f / 9.0f;
+            g_shownAspect = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
             runtime.setDisplayAspect(g_shownAspect);
         }
+        if (!wide)
+            return;
         std::fprintf(stderr, "[widescreen] the console's TV type is 16:9 and the game's widescreen flag is on: the game's own 16:9 mode (BEN10_WIDESCREEN)\n");
     }
 }

@@ -1,20 +1,22 @@
 // native_install.cpp: runs the native renderer in the game, BEN10_GS_GPU=native (decision D19).
 //
-// HOW IT HOOKS IN (the same points as paraLLEl-GS's set-up, pgs_mirror.cpp)
-//   - GS::setRasterBackend(Recorder): PS2Recomp's GS frontend parses the
-//     GIF stream as before and hands the recorder every primitive, upload
-//     and CLUT load (native_recorder.h). The CPU rasteriser draws nothing.
-//   - The game's VBlank handler (0x0012E5F8, src/diagnostics/frame_rate.cpp)
-//     is replaced by a function that calls it and then takes the work
-//     recorded since the last VBlank, with the CRT registers, to the
-//     renderer's thread.
+// HOW IT HOOKS IN (through the renderer switch, pgs_mirror.cpp, findings/49)
+//   - While it is the active renderer the recorder is the GS frontend's
+//     backend: PS2Recomp's GS frontend parses the GIF stream as before and
+//     hands it every primitive, upload and CLUT load (native_recorder.h).
+//   - The switch's wrapper of the game's VBlank handler (0x0012E5F8) calls
+//     onVBlank(), which takes the work recorded since the last VBlank, with
+//     the CRT registers, to the renderer's thread.
+//   - On activation the renderer first takes GS memory as the previous
+//     renderer left it (a LoadVram command); its surfaces start again.
 //   - The renderer's thread owns the Vulkan device (Granite's thread 0):
 //     it draws each VBlank's work, presents the CRT output and hands the
 //     picture to the window through PS2Runtime::setHostFrameSource (patch
 //     0090).
 //
-// OPTIONS (environment, read once; the PC Settings menu changes the
-// scale, super-sampling and mip bias while the game runs, findings/41)
+// OPTIONS (environment, read when the renderer starts; the PC Settings menu
+// changes the scale, super-sampling, mip bias, anti-flicker and full colour
+// while the game runs, findings/41, 49)
 //   BEN10_NATIVE_SCALE=<factor>   resolution as a multiple of the PS2's
 //                                 (default 1; 2.5 gives 1600x1120, 3 gives
 //                                 1920x1344)
@@ -88,7 +90,6 @@
 
 #include "ps2_runtime.h"
 #include "ThreadNaming.h"
-#include "vu/vblank_slack.h"
 #include "runtime/gs/gs_frontend.h"
 
 #include <algorithm>
@@ -112,7 +113,6 @@ namespace ben10::native
 {
     namespace
     {
-        constexpr uint32_t kVBlankHandler = 0x0012E5F8u; // the game's VBlank handler (src/diagnostics/frame_rate.cpp)
         constexpr size_t kMaxQueued = 3;                 // VBlanks waiting for the renderer
         constexpr uint64_t kReportEvery = 600;           // VBlanks between status lines (10 s)
 
@@ -121,6 +121,7 @@ namespace ben10::native
             std::unique_ptr<Frame> frame;
             uint64_t regs[15] = {};
             uint64_t number = 0;
+            bool presentLate = false; // the VIF1 slack was on (vblank_slack.h): show the previous VBlank's registers
         };
 
         class Installation final : public host::SharedPictureSource
@@ -158,6 +159,7 @@ namespace ben10::native
                     job.frame = std::make_unique<Frame>();
                 m_recorder.takeFrame(*job.frame);
                 job.frame->vblank = job.number;
+                job.presentLate = m_runtime.memory().asyncVif1VBlankSlack();
                 const GSRegisters &gs = m_runtime.memory().gs();
                 const uint64_t regs[15] = {gs.pmode,   gs.smode1,   gs.smode2,  gs.srfsh,    gs.synch1,
                                            gs.synch2,  gs.syncv,    gs.dispfb1, gs.display1, gs.dispfb2,
@@ -238,6 +240,8 @@ namespace ben10::native
             int takeShared(uint32_t &slot, SharedPicture &picture) override
             {
                 std::lock_guard<std::mutex> lock(m_pictureLock);
+                if (!m_active.load(std::memory_order_acquire))
+                    return 0; // another renderer draws (the PC Settings menu): pixels from the frame source
                 if (!m_gpuNewest)
                     return 0; // the newest picture is pixels (nothing displayed: black)
                 if (m_publishedSlot < 0)
@@ -402,7 +406,7 @@ namespace ben10::native
                     // other VBlank.
                     const bool changed = !job.frame->empty() || !m_havePresented ||
                                          std::memcmp(job.regs, m_presentedRegs, sizeof(m_presentedRegs)) != 0 ||
-                                         (m_presentLate && std::memcmp(job.regs, m_previousRegs, sizeof(m_previousRegs)) != 0);
+                                         (job.presentLate && std::memcmp(job.regs, m_previousRegs, sizeof(m_previousRegs)) != 0);
                     renderer->execute(*job.frame);
                     if (job.number % kReportEvery == 0u)
                         m_reportPending = true; // printed with the next picture
@@ -422,7 +426,7 @@ namespace ben10::native
                     // One VBlank late with the VIF1 slack (vblank_slack.h):
                     // the previous VBlank's registers, after this VBlank's
                     // work (the rest of that frame) has been drawn.
-                    const uint64_t(&shownRegs)[15] = m_presentLate ? m_previousRegs : job.regs;
+                    const uint64_t(&shownRegs)[15] = job.presentLate ? m_previousRegs : job.regs;
                     bool shownOnGpu = false;
                     bool nothingShown = false;
                     if (m_gpuPath.load(std::memory_order_acquire) == 1)
@@ -506,7 +510,6 @@ namespace ben10::native
             Recorder &m_recorder;
             RendererOptions m_options;
             std::thread m_thread;
-            bool m_presentLate = vblankSlackOn();  // one VBlank late (vblank_slack.h)
             uint64_t m_previousRegs[15] = {};      // the previous VBlank's CRT registers
             std::promise<bool> m_ready;
             std::future<bool> m_readyFuture;
@@ -548,21 +551,29 @@ namespace ben10::native
         public:
             void disableGpu() { m_gpuWanted = false; }
             void forceGpu() { m_gpuForced = true; }
+
+            // Another renderer draws (false) or this one again (true). Game
+            // thread, at a VBlank, with no VBlank job being made.
+            void setActive(bool active)
+            {
+                m_active.store(active, std::memory_order_release);
+                if (active)
+                {
+                    // The picture shown last was this renderer's before it
+                    // stopped: the next one comes from the new work.
+                    std::lock_guard<std::mutex> lock(m_pictureLock);
+                    m_takenSerial = m_pictureSerial;
+                }
+            }
+
+        private:
+            std::atomic<bool> m_active{true};
         };
 
-        Installation *g_installation = nullptr;
-        PS2Runtime::RecompiledFunction g_originalVBlank = nullptr;
+        Installation *g_installation = nullptr; // never freed (its thread lives until the process exits)
+        Recorder *g_recorder = nullptr;          // the same
+        PS2Runtime *g_runtime = nullptr;
 
-        void vblank(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
-        {
-            g_originalVBlank(rdram, ctx, runtime);
-            g_installation->onVBlank();
-        }
-
-        bool takePicture(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, void *userData)
-        {
-            return static_cast<Installation *>(userData)->takePicture(rgba, width, height);
-        }
 
 
         // The window's picture area (pixels) as the presenter last reported
@@ -621,6 +632,20 @@ namespace ben10::native
             return true;
         }
 
+        bool envFlag(const char *name)
+        {
+            const char *value = std::getenv(name);
+            return value && *value && std::strcmp(value, "0") != 0;
+        }
+
+        // Anti-Flicker (BEN10_NATIVE_SHARP) or Full Colour
+        // (BEN10_NATIVE_FULL_COLOUR) changed in the PC Settings menu.
+        bool applyPicture(const std::string &)
+        {
+            requestPictureOptions(!envFlag("BEN10_NATIVE_SHARP"), !envFlag("BEN10_NATIVE_FULL_COLOUR"));
+            return true;
+        }
+
         // The presenter's picture area changed (window thread): with
         // BEN10_NATIVE_SCALE=screen the renderer follows it.
         void pictureArea(uint32_t width, uint32_t height)
@@ -636,21 +661,26 @@ namespace ben10::native
             requestScale(options.scale, options.scaleY, options.superSampling, options.mipBias);
         }
 
-        bool envFlag(const char *name)
-        {
-            const char *value = std::getenv(name);
-            return value && *value && std::strcmp(value, "0") != 0;
-        }
     }
 
-    bool setUp(PS2Runtime &runtime)
+    void registerAppliers()
     {
-        g_originalVBlank = runtime.lookupFunction(kVBlankHandler);
-        if (!g_originalVBlank)
-        {
-            std::fprintf(stderr, "[gs-native] VBlank handler not found: the CPU GS draws\n");
-            return false;
-        }
+        // The resolution and the picture options can change while the game
+        // runs (findings/41, 49), whichever renderer draws: the native
+        // renderer takes the variables' values when it starts.
+        settings::registerApplier("BEN10_NATIVE_SCALE", &applyScale);
+        settings::registerApplier("BEN10_NATIVE_SSAA", &applyScale);
+        settings::registerApplier("BEN10_NATIVE_MIP_BIAS", &applyScale);
+        settings::registerApplier("BEN10_NATIVE_SHARP", &applyPicture);
+        settings::registerApplier("BEN10_NATIVE_FULL_COLOUR", &applyPicture);
+        host::setPictureAreaListener(&pictureArea);
+    }
+
+    bool create(PS2Runtime &runtime)
+    {
+        if (g_installation)
+            return true;
+        g_runtime = &runtime;
         RendererOptions options;
         readScale(options);
         options.mergeCircuits = !envFlag("BEN10_NATIVE_SHARP");
@@ -666,42 +696,73 @@ namespace ben10::native
         options.sixteenBitBuffers = !envFlag("BEN10_NATIVE_FULL_COLOUR");
 
         auto recorder = std::make_unique<Recorder>();
-        Recorder &recorderRef = *recorder;
-        g_installation = new Installation(runtime, recorderRef, options);
-        if (!g_installation->waitReady())
+        auto installation = std::make_unique<Installation>(runtime, *recorder, options);
+        if (!installation->waitReady())
         {
-            std::fprintf(stderr, "[gs-native] the CPU GS draws the picture (fallback)\n");
+            // The renderer's thread has ended; the objects stay (never freed,
+            // as on success) so that nothing it touched goes away.
+            (void)recorder.release();
+            (void)installation.release();
             return false;
         }
-        runtime.gs().setRasterBackend(std::move(recorder));
-        runtime.replaceFunction(kVBlankHandler, &vblank);
-        runtime.setHostFrameSource(&takePicture, g_installation);
+        g_recorder = recorder.release();
+        g_installation = installation.release();
+        g_installation->setActive(false);
         if (const char *present = std::getenv("BEN10_NATIVE_PRESENT"); present && std::strcmp(present, "readback") == 0)
             g_installation->disableGpu();
         else if (present && std::strcmp(present, "gpu") == 0)
             g_installation->forceGpu();
         host::setSharedPictureSource(g_installation);
-        // The resolution can change while the game runs (findings/41).
-        settings::registerApplier("BEN10_NATIVE_SCALE", &applyScale);
-        settings::registerApplier("BEN10_NATIVE_SSAA", &applyScale);
-        settings::registerApplier("BEN10_NATIVE_MIP_BIAS", &applyScale);
-        host::setPictureAreaListener(&pictureArea);
-        // A picture larger than the PS2's is scaled to the window
-        // bilinearly, and the window opens at up to twice the PS2's size
-        // (BEN10_WINDOW and BEN10_FULLSCREEN override it).
-        if (options.scale > 1.0f || screenScale())
-        {
-            runtime.setPresentationFilter(true);
-            settings::setAutomaticFilter(true);
-            const float windowScale = screenScale() ? 2.0f : std::min(options.scale, 2.0f);
-            runtime.setHostWindowSize(int(640 * windowScale), int(448 * windowScale));
-        }
         std::fprintf(stderr,
-                     "[gs-native] the native renderer draws (decision D19): scale %s (BEN10_NATIVE_SCALE), "
+                     "[gs-native] the native renderer is ready (decision D19): scale %s (BEN10_NATIVE_SCALE), "
                      "super-sampling %ux%u (BEN10_NATIVE_SSAA), %s (BEN10_NATIVE_SHARP), %s (BEN10_NATIVE_FULL_COLOUR)\n",
                      screenScale() ? "of the screen's picture area" : std::to_string(options.scale).c_str(),
                      options.superSampling, options.superSampling, options.mergeCircuits ? "CRT circuits merged as on the PS2" : "one CRT circuit",
                      options.sixteenBitBuffers ? "16-bit display buffer dithered as on the PS2" : "full colour");
         return true;
+    }
+
+    GSRasterBackend &backend()
+    {
+        return *g_recorder;
+    }
+
+    void setActive(bool active, const uint8_t *vram, size_t vramBytes)
+    {
+        if (!g_installation)
+            return;
+        // Work recorded before (another renderer's turn, or the old turn's
+        // last partial frame) is dropped; on activation the renderer first
+        // takes GS memory as the previous renderer left it.
+        Frame dropped;
+        g_recorder->takeFrame(dropped);
+        if (active && vram)
+            g_recorder->recordVramLoad(vram, vramBytes);
+        g_installation->setActive(active);
+    }
+
+    void onVBlank()
+    {
+        if (g_installation)
+            g_installation->onVBlank();
+    }
+
+    bool takePicture(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height)
+    {
+        return g_installation && g_installation->takePicture(rgba, width, height);
+    }
+
+    bool wantsLinearFilter()
+    {
+        RendererOptions options;
+        readScale(options);
+        return options.scale > 1.0f || screenScale();
+    }
+
+    float windowScale()
+    {
+        RendererOptions options;
+        readScale(options);
+        return screenScale() ? 2.0f : std::min(options.scale, 2.0f);
     }
 }

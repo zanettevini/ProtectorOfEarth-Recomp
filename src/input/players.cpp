@@ -47,6 +47,10 @@ namespace ben10::input
         // window thread.
         std::array<std::atomic<int>, kMaxPlayers> g_gamepadChoice = {-1, -1, -1, -1};
 
+        // The player count as the menu last set it (-1: the start's value,
+        // Options::players). "Second Player" (BEN10_PLAYER2) sets it.
+        std::atomic<int> g_playerCountChoice{-1};
+
         template <int Player>
         bool applyGamepad(const std::string &value)
         {
@@ -147,6 +151,22 @@ namespace ben10::input
     }
 
     int playerCount()
+    {
+        const int chosen = g_playerCountChoice.load(std::memory_order_relaxed);
+        return chosen >= 1 ? chosen : options().players;
+    }
+
+    void setPlayerCount(int players)
+    {
+        if (players < 1)
+            players = 1;
+        if (players > kMaxPlayers)
+            players = kMaxPlayers;
+        g_playerCountChoice.store(players, std::memory_order_relaxed);
+        std::fprintf(stderr, "[players] %d player(s) from now on\n", players);
+    }
+
+    int startPlayerCount()
     {
         return options().players;
     }

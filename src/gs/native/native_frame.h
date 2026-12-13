@@ -109,6 +109,7 @@ namespace ben10::native
             Clut,          // a CLUT load (tex0, texclut); bumps the CLUT serial
             TextureFlush,  // TEXFLUSH: textures read from GS memory may have changed
             Snapshot,      // tools only: copy a surface now (snapshotPage, snapshotFbw)
+            LoadVram,      // GS memory becomes bytes [first, first + count) of Frame::data (the renderer switch)
         };
         Kind kind = Kind::Draw;
         uint32_t first = 0;
