@@ -1,0 +1,51 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] EeScheduler: no locks or host clock in processPendingEvents when nothing can be due
+
+What it cost:
+  The EE run loop calls processPendingEvents before every dispatch (every
+  time guest code comes back to the loop: checkpoints that are due, jumps
+  the generated code does not resolve itself, the game's script
+  interpreter continuing an object's update). Each call took the event
+  mutex three times, read the host clock (steady_clock::now in
+  processDueDeadlines) and constructed and destroyed a std::deque, even
+  when no event was posted and the next deadline's cycle was far away. A
+  Linux profile of the game thread in the first level (perf, call graphs)
+  had 32% of its samples in those locks and clock reads (findings/50).
+
+The fix:
+  A fast path at the top: when no event is pending (m_checkpointPending,
+  which postEvent sets under the mutex), no EE timer interrupt is pending,
+  no stop is asked and the next deadline's cycle has not come
+  (m_nextDeadlineCycle, kept by updateNextDeadline under the mutex), only
+  applyPendingPreemption runs. processDueDeadlines looks only at deadlines
+  whose cycle has come, so nothing is skipped: anything posted meanwhile is
+  seen on the next call, as before a checkpoint.
+
+How it was tested: ctest; the game from boot to the first level on Linux.
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1810,6 +1810,24 @@
+ void EeScheduler::processPendingEvents()
+ {
+     assertExecutor();
++    // Fast path: nothing can be due. Other threads post events and set
++    // m_checkpointPending under m_eventMutex; a deadline whose cycle has
++    // not come cannot be due whatever the host time (processDueDeadlines
++    // only looks at deadlines with deadlineCycle <= m_eeCycle). The run
++    // loop calls this before every dispatch; the slow path below locks the
++    // event mutex three times, reads the host clock and makes a deque each
++    // time, which took about a third of the game thread when the game's
++    // script interpreter came back to the loop often (findings/50).
++    if (!m_checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u &&
++        !m_stopRequested.load(std::memory_order_acquire))
++    {
++        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
++        if (nextEventCycle == 0u || m_eeCycle < nextEventCycle)
++        {
++            applyPendingPreemption();
++            return;
++        }
++    }
+     processDueDeadlines();
+     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
+     m_pendingEeTimerInterrupts = 0u;
