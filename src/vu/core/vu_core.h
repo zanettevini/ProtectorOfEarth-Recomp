@@ -534,8 +534,11 @@ private:
     void applyDestAcc(const float *result, uint8_t dest);
     // elideMode (findings/21 s.34): -1 reads m_flagElide, 0 and 1 give it
     // (translated code that knows it at build time).
+    // zeroSum (findings/52 s.4): the word is a plain sum or difference
+    // (ADD/SUB and their forms, no product), so a zero result is exact.
     bool fmacFlagsFast(const float *result, uint8_t dest, bool productSum, bool operands,
-                       const float *productLeft, const float *productRight, int elideMode = -1);
+                       const float *productLeft, const float *productRight, int elideMode = -1,
+                       bool zeroSum = false);
     // opLeft/opRight: the product operands (normalised) of a product or
     // product-sum instruction, as its executor already has them (nullptr:
     // read from the registers, fmacProductOperands4; findings/21 s.32).

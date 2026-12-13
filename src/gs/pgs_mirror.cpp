@@ -120,6 +120,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -923,19 +924,24 @@ namespace ben10::pgs_mirror
             m_threadId = m_thread.get_id();
         }
 
-        // Any producer thread: queue a copy.
+        // Any producer thread: queue a copy. Kept cheap, it runs on the
+        // VIF1 worker after every XGKICK (findings/52 s.2): the buffer grows
+        // without zero-filling, and the front end is woken only when a
+        // batch is worth it (kWakeBytes) or someone waits (sync); otherwise
+        // it picks the packets up within kPollMs.
         void push(const uint8_t *data, uint32_t sizeBytes)
         {
             bool wake = false;
             {
                 std::lock_guard<std::mutex> lock(m_lock);
-                const size_t at = m_pending.size();
                 const size_t padded = (size_t(sizeBytes) + 15u) & ~size_t(15u);
-                m_pending.resize(at + 16u + padded);
-                std::memcpy(m_pending.data() + at, &sizeBytes, sizeof(sizeBytes));
-                std::memcpy(m_pending.data() + at + 16u, data, sizeBytes);
+                uint8_t *at = m_pending.append(16u + padded);
+                std::memcpy(at, &sizeBytes, sizeof(sizeBytes));
+                std::memcpy(at + 16u, data, sizeBytes);
                 ++m_queued;
-                wake = m_sleeping;
+                wake = m_sleeping && m_pending.size() >= kWakeBytes;
+                if (wake)
+                    m_sleeping = false; // one wake-up per sleep
             }
             if (wake)
                 m_workReady.notify_one();
@@ -953,7 +959,14 @@ namespace ben10::pgs_mirror
             if (m_processed >= target)
                 return;
             ++m_syncWaits;
+            ++m_waiters;
+            if (m_sleeping)
+            {
+                m_sleeping = false;
+                m_workReady.notify_one();
+            }
             m_doneCv.wait(lock, [&] { return m_processed >= target; });
+            --m_waiters;
         }
 
         static void syncHook(void *self) { static_cast<GsFrontEndThread *>(self)->sync(); }
@@ -961,9 +974,51 @@ namespace ben10::pgs_mirror
         uint64_t syncWaits() const { return m_syncWaits; }
 
     private:
+        // A byte buffer that grows without value-initialising (a
+        // std::vector's resize zero-fills every packet before the copy).
+        class Bytes
+        {
+        public:
+            uint8_t *append(size_t n)
+            {
+                if (m_size + n > m_capacity)
+                {
+                    size_t capacity = std::max<size_t>(m_capacity * 2u, 256u << 10);
+                    while (capacity < m_size + n)
+                        capacity *= 2u;
+                    std::unique_ptr<uint8_t[]> grown(new uint8_t[capacity]);
+                    if (m_size)
+                        std::memcpy(grown.get(), m_data.get(), m_size);
+                    m_data = std::move(grown);
+                    m_capacity = capacity;
+                }
+                uint8_t *at = m_data.get() + m_size;
+                m_size += n;
+                return at;
+            }
+            const uint8_t *data() const { return m_data.get(); }
+            size_t size() const { return m_size; }
+            bool empty() const { return m_size == 0; }
+            void clear() { m_size = 0; }
+            void swap(Bytes &other)
+            {
+                std::swap(m_data, other.m_data);
+                std::swap(m_size, other.m_size);
+                std::swap(m_capacity, other.m_capacity);
+            }
+
+        private:
+            std::unique_ptr<uint8_t[]> m_data;
+            size_t m_size = 0;
+            size_t m_capacity = 0;
+        };
+
+        static constexpr size_t kWakeBytes = 16u << 10; // about 100 small packets
+        static constexpr int kPollMs = 1;
+
         void loop()
         {
-            std::vector<uint8_t> work;
+            Bytes work;
             for (;;)
             {
                 uint64_t count = 0;
@@ -972,7 +1027,7 @@ namespace ben10::pgs_mirror
                     while (m_pending.empty())
                     {
                         m_sleeping = true;
-                        m_workReady.wait(lock);
+                        m_workReady.wait_for(lock, std::chrono::milliseconds(kPollMs));
                         m_sleeping = false;
                     }
                     work.swap(m_pending);
@@ -996,15 +1051,15 @@ namespace ben10::pgs_mirror
                         at += 16u + ((size_t(size) + 15u) & ~size_t(15u));
                     }
                 }
+                work.clear();
+                bool waiters = false;
                 {
                     std::lock_guard<std::mutex> lock(m_lock);
                     m_processed += count;
+                    waiters = m_waiters != 0;
                 }
-                m_doneCv.notify_all();
-                // A batch's buffer goes back for the next one (no
-                // allocation once it has grown to a frame's size).
-                if (work.capacity() > (64u << 20))
-                    std::vector<uint8_t>().swap(work);
+                if (waiters)
+                    m_doneCv.notify_all();
             }
         }
 
@@ -1014,11 +1069,12 @@ namespace ben10::pgs_mirror
         std::mutex m_lock;
         std::condition_variable m_workReady;
         std::condition_variable m_doneCv;
-        std::vector<uint8_t> m_pending;
+        Bytes m_pending;
         uint64_t m_queued = 0;    // packets pushed
         uint64_t m_taken = 0;     // packets taken into a batch
         uint64_t m_processed = 0; // packets the GS has processed
         bool m_sleeping = false;
+        uint32_t m_waiters = 0;               // threads in sync()
         std::atomic<uint64_t> m_syncWaits{0}; // syncs that had to wait
     };
     // Made once at start (never freed: its thread waits for work until the

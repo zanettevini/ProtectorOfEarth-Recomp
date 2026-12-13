@@ -1,0 +1,118 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] VIF1 UNPACK: a fast path for unmasked, non-adding unpacks of every format
+
+Why:
+  In effect-heavy fights the VIF1 worker is the limit at 60 fps, and
+  processVIF1Data's own code was 7.5% of its time (Windows sample
+  profile, findings/52 s.3), most of it in the general UNPACK loop: one
+  division and one modulo by WL per vector, a read of the destination,
+  a jump table on the format and two copies, for every vector of an S-16
+  or V3-32 unpack. Only V4-32 with CL == WL had a fast path (a copy).
+
+The fix:
+  unpackPlain<VL, VN>: the format is a template argument, the write
+  position is counted (no division), and the destination is read only for
+  V2/V3 (the fields they do not write stay). Taken when there is no write
+  mask, MODE is 0 or 3 (no row addition) and CL >= WL, for every format
+  but V1-5/V2-5/V3-5 (which do not exist; the general loop keeps them).
+  The result is the general loop's for those cases, byte for byte.
+
+How it was tested: a fuzz test of unpackPlain against the general
+loop's code for that case (162,475 random unpacks: every format, counts
+1-256, CL/WL 1-255, sign and zero extension, every start address); the
+game on Linux; ctest.
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -31,6 +31,80 @@
+ {
+     constexpr uint8_t kGifFmtImage = 2u;
+ 
++    // UNPACK without a write mask and without row addition (MODE 0 or 3),
++    // with CL >= WL (every write takes a source vector): the common case.
++    // The general loop below does a division and a modulo per vector and
++    // a jump table per format; here the format is a template argument and
++    // the write position is counted. Same result as the general loop:
++    // S formats fill all four fields, V2/V3 keep the fields they do not
++    // write, V4-5 splits the 16-bit colour (port: findings/52 s.3).
++    template <uint32_t VL, uint32_t VN>
++    void unpackPlain(uint8_t *vu, const uint8_t *src, uint32_t count, uint32_t vuAddr, uint32_t cl, uint32_t wl,
++                     bool zeroExtend)
++    {
++        constexpr uint32_t kComponents = VN + 1u;
++        constexpr uint32_t kBytes = (VL == 3u) ? 2u : (kComponents * (VL == 0u ? 4u : VL == 1u ? 2u : 1u));
++        uint32_t block = vuAddr; // first VU address of the current CL block
++        uint32_t cyclePos = 0u;
++        for (uint32_t i = 0; i < count; ++i, src += kBytes)
++        {
++            uint8_t *dest = vu + (((block + cyclePos) & 0x3FFu) * 16u);
++            if (++cyclePos == wl)
++            {
++                cyclePos = 0u;
++                block += cl;
++            }
++            uint32_t out[4];
++            if constexpr (VL == 3u)
++            {
++                uint16_t packed;
++                std::memcpy(&packed, src, 2u);
++                out[0] = packed & 0x1Fu;
++                out[1] = (packed >> 5) & 0x1Fu;
++                out[2] = (packed >> 10) & 0x1Fu;
++                out[3] = (packed >> 15) & 0x01u;
++            }
++            else
++            {
++                if constexpr (VN == 1u || VN == 2u)
++                    std::memcpy(out, dest, 16u); // fields past the format stay
++                for (uint32_t c = 0; c < kComponents; ++c)
++                {
++                    uint32_t v;
++                    if constexpr (VL == 0u)
++                    {
++                        std::memcpy(&v, src + c * 4u, 4u);
++                    }
++                    else if constexpr (VL == 1u)
++                    {
++                        uint16_t raw;
++                        std::memcpy(&raw, src + c * 2u, 2u);
++                        v = zeroExtend ? uint32_t(raw) : uint32_t(int32_t(int16_t(raw)));
++                    }
++                    else
++                    {
++                        const uint8_t raw = src[c];
++                        v = zeroExtend ? uint32_t(raw) : uint32_t(int32_t(int8_t(raw)));
++                    }
++                    out[c] = v;
++                }
++                if constexpr (VN == 0u)
++                    out[1] = out[2] = out[3] = out[0];
++            }
++            std::memcpy(dest, out, 16u);
++        }
++    }
++
++    using UnpackPlainFn = void (*)(uint8_t *, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, bool);
++    // Indexed by the UNPACK opcode's low 4 bits (VN << 2 | VL); null for
++    // V1-5/V2-5/V3-5, which do not exist.
++    constexpr UnpackPlainFn kUnpackPlain[16] = {
++        &unpackPlain<0, 0>, &unpackPlain<1, 0>, &unpackPlain<2, 0>, nullptr,
++        &unpackPlain<0, 1>, &unpackPlain<1, 1>, &unpackPlain<2, 1>, nullptr,
++        &unpackPlain<0, 2>, &unpackPlain<1, 2>, &unpackPlain<2, 2>, nullptr,
++        &unpackPlain<0, 3>, &unpackPlain<1, 3>, &unpackPlain<2, 3>, &unpackPlain<3, 3>,
++    };
++
+     uint32_t pendingGifImageQwc(const uint8_t *data, uint32_t sizeBytes)
+     {
+         if (!data || sizeBytes < 16u)
+@@ -592,6 +666,11 @@
+                     done += run;
+                 }
+             }
++            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes && !maskEnable &&
++                     (unpackMode == 0u || unpackMode == 3u) && cl >= wl && kUnpackPlain[(vn << 2) | vl] != nullptr)
++            {
++                kUnpackPlain[(vn << 2) | vl](m_vu1Data, data + pos, writeVectorCount, vuAddr, cl, wl, zeroExtend);
++            }
+             else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+             {
+                 const uint8_t *srcBase = data + pos;

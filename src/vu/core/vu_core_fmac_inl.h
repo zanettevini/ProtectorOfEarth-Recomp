@@ -552,7 +552,8 @@ BEN10_VU_FMAC_INLINE void Core::updateFmacFlags(const uint8_t laneFlags[4], uint
 // of the products) and returns true; otherwise it changes nothing and
 // returns false, and the per-lane code runs.
 BEN10_VU_FMAC_INLINE bool Core::fmacFlagsFast(const float *result, uint8_t dest, bool productSum, bool operands,
-                                                      const float *productLeft, const float *productRight, int elideMode)
+                                                      const float *productLeft, const float *productRight, int elideMode,
+                                                      bool zeroSum)
 {
 #if BEN10_VU_FMAC_SIMD
     if (dest == 0u)
@@ -604,8 +605,27 @@ BEN10_VU_FMAC_INLINE bool Core::fmacFlagsFast(const float *result, uint8_t dest,
         }
         zeroLanes = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(zeroResult))) & destLanes;
     }
-    else if ((static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(fast))) & destLanes) != destLanes)
-        return false;
+    else
+    {
+        if (zeroSum)
+        {
+            // A sum or difference of two normalised operands (no
+            // denormals: normalizeOperand) is zero only when the exact
+            // value is zero: a nonzero difference smaller than FLT_MIN is
+            // a multiple of 2^-149 and so a denormal, never a zero, in any
+            // rounding mode (no flush-to-zero on the host). Its sign is
+            // the exact value's: +0 unless both operands are -0, as
+            // calculateFmacExactResult computes it in the same mode. The
+            // slow path gives Z and that sign, and the same result bits
+            // (findings/52 s.4). Effects often add a vector to its
+            // negation (a lane going to zero), which took the slow path.
+            const __m128i resultZero = _mm_cmpeq_epi32(_mm_and_si128(rBits, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128());
+            fast = _mm_or_si128(fast, resultZero);
+            zeroLanes = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(resultZero))) & destLanes;
+        }
+        if ((static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(fast))) & destLanes) != destLanes)
+            return false;
+    }
 
     // Every lane qualifies: the result adds no U or O flag, only Z and S
     // (its own, and the products'). In a translated block that marked this
@@ -737,6 +757,8 @@ BEN10_VU_FMAC_INLINE void Core::applyFmacDest(float *dst, float *result, uint8_t
                 fmacProductOperands4(left, right);
             done = fmacFlagsFast(result, dest, false, true, pl, pr, elideMode);
         }
+        else if (!productSum)
+            done = fmacFlagsFast(result, dest, false, false, nullptr, nullptr, elideMode, true);
         if (!done)
             applyFmacSlow(result, dest, productSum, pl, pr);
     }
@@ -776,6 +798,8 @@ BEN10_VU_FMAC_INLINE void Core::applyFmacDestAcc(float *result, uint8_t dest, co
                 fmacProductOperands4(left, right);
             done = fmacFlagsFast(result, dest, false, true, pl, pr, elideMode);
         }
+        else if (!productSum)
+            done = fmacFlagsFast(result, dest, false, false, nullptr, nullptr, elideMode, true);
         if (!done)
             applyFmacSlow(result, dest, productSum, pl, pr);
     }
