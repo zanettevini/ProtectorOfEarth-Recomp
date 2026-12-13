@@ -902,9 +902,17 @@ namespace ben10::native
                     if (delta % std::max(1u, fbw) != 0u || delta >= s->pages())
                         continue;
                     const uint32_t offset = (delta / std::max(1u, fbw)) * pageLines(s->psm);
-                    if (offset + lines > s->lines)
-                        continue;
                     const bool exact = delta == 0u;
+                    // A buffer starting exactly here is this surface even
+                    // when the caller wants more lines than it keeps (a
+                    // scissor past line 512: what lies below is clipped).
+                    // Without this, such a draw made a second surface at the
+                    // same address every time, and draws then went to one or
+                    // the other: the Area 51 boss's 81 surfaces, and a frame
+                    // buffer split in two that showed only part of each frame
+                    // (findings/53).
+                    if (!exact && offset + lines > s->lines)
+                        continue;
                     if (!exact && offset >= s->usedLines)
                         continue;
                     if (!best || (exact && !bestExact) || (exact == bestExact && s->lastUse > best->lastUse))
@@ -1005,13 +1013,14 @@ namespace ben10::native
                 // Buffers of the same width starting inside the new one are
                 // parts of it now (the first frame's depth clear writes its
                 // lower half as a buffer of its own before the depth buffer
-                // exists).
+                // exists), and one at the same address is replaced: two
+                // surfaces for one buffer split its draws (findings/53).
                 const uint32_t first = s->base, end = s->base + s->pages();
                 const uint32_t fbwNew = s->fbw;
                 for (size_t i = 0; i < m_surfaces.size();)
                 {
                     Surface &o = *m_surfaces[i];
-                    if (o.fbw == fbwNew && o.base > first && o.base < end)
+                    if (o.fbw == fbwNew && o.base >= first && o.base < end)
                     {
                         removeSurface(&o);
                         continue;
