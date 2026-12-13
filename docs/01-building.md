@@ -236,6 +236,7 @@ renderer and the only one in the PC Settings menu (findings/51):
 | Variable | Effect |
 |---|---|
 | `BEN10_NATIVE_SURFACE_MB=2048` | the most GPU memory its render targets may use (default: a quarter of the GPU's memory, between 768 MB and 4 GB); past it the least recently used ones are freed (findings/51) |
+| `BEN10_GS_THREAD=0` | the GS front end (GIF packet parsing, the recording of each primitive) runs where the packets arrive (the VIF1 worker, the game thread) instead of on its own thread (findings/51 s.4) |
 | `BEN10_NATIVE_SURFACE_LOG=1` | logs every new render target (`[gs-native] new colour surface at page ...`); without it, only the first 48 made while 12 or more exist |
 | `BEN10_NATIVE_SCALE=3` | resolution as a multiple of the PS2's: `2.5` is 1600x1120, `3` is 1920x1344, `5` is 3200x2240 (default 1) |
 | `BEN10_NATIVE_SCALE=screen` | the picture drawn at exactly the size it fills on the screen (1920x1080 in a 1080p screen with widescreen, 1440x1080 in 4:3), one scale across and another down, so it reaches the screen pixel for pixel; follows the window when it is resized (findings/43) |

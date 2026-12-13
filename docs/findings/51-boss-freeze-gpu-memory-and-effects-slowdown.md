@@ -91,9 +91,7 @@ Three ways to give the worker room, largest first:
 
 1. **The GS front end on its own thread** (13%, findings/50 s.5 item 3):
    the worker hands each XGKICK packet to a queue and goes on with VU1.
-   The GS's state is then written on another thread; what reads it
-   (the VBlank's frame cut, CSR/SIGNAL/FINISH, GS memory reads) must
-   wait for the queue first.
+   Done: s.4.
 2. **The effect's block**: `b0E98_148` runs every pair through the
    cycle-accurate pair executor (`blockPairLocalUpperLower`: stall
    checks, issue cycles, flag pipelines). A whole-block fast path when
@@ -115,3 +113,45 @@ when the native renderer cannot start (no Vulkan device). The one-frame
 slack of findings/35 s.13 (`src/vu/vblank_slack.h`) now counts an unset
 `BEN10_GS_GPU` as native. A settings file saved with `renderer = gpu`
 keeps paraLLEl-GS: the line has to be removed by hand.
+
+## 4. The GS front end on its own thread
+
+With the renderer switch (every renderer a player can choose), the GIF
+arbiter's process function now only copies each packet into a queue
+(`GsFrontEndThread` in `src/gs/pgs_mirror.cpp`); a thread of its own,
+`GSFrontEnd`, takes the queue a batch at a time and hands the packets to
+`GS::processGIFPacket` in the same order, under the switch's feed lock as
+before. The arbiter already orders the paths (the VIF1 worker's XGKICKs
+and DIRECT transfers, the game thread's GIF DMA), and each packet is
+appended under one lock, so the GS sees the same sequence.
+
+What needs the GS up to date waits for the queue (`sync`: every packet
+queued before the call processed):
+
+- the VBlank hook, after the game's own handler and before the frame is
+  cut for the renderer or a renderer switch hands GS state over, so a
+  frame holds the same packets as before;
+- the runtime's GIF DMA fast paths in `kickGifDmaChainFromMMIO`
+  (`tryProcessNativeGifImageUploadChain`, `tryProcessNativeGifPackedChain`),
+  which write the GS directly and only checked that the arbiter was
+  empty: PS2Recomp patch 0111 adds `PS2Memory::setGsSyncHook` and calls it
+  there.
+
+Not synchronised, and why that is enough for this game: CSR's SIGNAL and
+FINISH bits are set when the packet is processed, a little later than
+before; the game polls them, so it waits a little longer. Local-to-host
+transfers (the EE reading GS memory) go through the same front end; the
+native renderer's status line counted none in the whole run to the boss
+(`0 GS memory reads`). The runtime's own GS syscall stubs (`sceGs*` in
+`Kernel/Stubs/GS.cpp`) write the GS directly too, but none is bound in
+`ben10_poe.toml` (the game's libgraph is recompiled).
+
+`BEN10_GS_THREAD=0` processes the packets where they arrive, as before.
+
+Tested on Linux (lavapipe, 1x, 60 fps): boot, logos, movies, title,
+menus, New Game, the first level's opening and a few attacks; pictures
+as before. Thread CPU time over 22 s of the first level with attacks:
+VIF1 worker 1.7 s, `GSFrontEnd` 0.9 s, which the worker did itself
+before. ctest with patch 0111: all pass. The gain on Windows, where
+the worker was the limit, is to be measured (`cpu-monitor` and
+`[fps]` lines in the same fight).

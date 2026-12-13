@@ -82,6 +82,19 @@
 //   down (the section "The renderer switch"), which owns the hooks for all
 //   three; the comparison modes keep the set-up described above.
 //
+// THE GS FRONT END ON ITS OWN THREAD (findings/51 s.2)
+//   With the switch, the arbiter's process function only copies each
+//   packet into a queue; a thread of its own ("GSFrontEnd") hands them to
+//   GS::processGIFPacket (and from there to the renderer's recorder) in
+//   the same order. The VIF1 worker, which ran the GS front end after
+//   every XGKICK (13% of its time in effect-heavy fights, where it was
+//   the limit), then only runs VU1. Everything that needs the GS up to
+//   date waits for the queue first (sync): the VBlank hook, before the
+//   frame is cut and before a renderer switch, and the runtime's GIF DMA
+//   fast paths, which write the GS directly (PS2Recomp patch 0111,
+//   PS2Memory::setGsSyncHook). BEN10_GS_THREAD=0 processes packets where
+//   they arrive, as before.
+//
 // BUILT ONLY WITH BEN10_PARALLEL_GS=ON (CMakeLists.txt, on by default); at
 // run time BEN10_GS_GPU=native (default), gpu, cpu, mirror, show or record.
 
@@ -96,6 +109,7 @@
 #include "host/vk_presenter.h"
 #endif
 #include "gs/pgs_view.h"
+#include "ThreadNaming.h"
 #include "vu/vblank_slack.h"
 #include "runtime/ee_scheduler.h"
 
@@ -890,6 +904,127 @@ namespace ben10::pgs_mirror
     };
     Switch g_switch;
 
+    // The GS front end's thread (see "THE GS FRONT END ON ITS OWN THREAD").
+    // Producers: whoever drains the GIF arbiter (the VIF1 worker for VU1's
+    // XGKICKs and VIF1 DIRECT, the game thread for GIF DMA); the arbiter
+    // already orders them, and each packet is appended under one lock, so
+    // the queue keeps that order. Packets are copied (the arbiter's buffer
+    // is reused after the call) into one byte buffer per batch: a size
+    // word, then the bytes, padded to 16.
+    class GsFrontEndThread
+    {
+    public:
+        explicit GsFrontEndThread(GS &gs) : m_gs(gs)
+        {
+            m_thread = std::thread([this] {
+                ThreadNaming::SetCurrentThreadName("GSFrontEnd");
+                loop();
+            });
+            m_threadId = m_thread.get_id();
+        }
+
+        // Any producer thread: queue a copy.
+        void push(const uint8_t *data, uint32_t sizeBytes)
+        {
+            bool wake = false;
+            {
+                std::lock_guard<std::mutex> lock(m_lock);
+                const size_t at = m_pending.size();
+                const size_t padded = (size_t(sizeBytes) + 15u) & ~size_t(15u);
+                m_pending.resize(at + 16u + padded);
+                std::memcpy(m_pending.data() + at, &sizeBytes, sizeof(sizeBytes));
+                std::memcpy(m_pending.data() + at + 16u, data, sizeBytes);
+                ++m_queued;
+                wake = m_sleeping;
+            }
+            if (wake)
+                m_workReady.notify_one();
+        }
+
+        // Waits until every packet queued before this call is processed.
+        // From the front end's own thread (a backend calling back during a
+        // packet) it returns at once: that packet is being processed.
+        void sync()
+        {
+            if (std::this_thread::get_id() == m_threadId)
+                return;
+            std::unique_lock<std::mutex> lock(m_lock);
+            const uint64_t target = m_queued;
+            if (m_processed >= target)
+                return;
+            ++m_syncWaits;
+            m_doneCv.wait(lock, [&] { return m_processed >= target; });
+        }
+
+        static void syncHook(void *self) { static_cast<GsFrontEndThread *>(self)->sync(); }
+
+        uint64_t syncWaits() const { return m_syncWaits; }
+
+    private:
+        void loop()
+        {
+            std::vector<uint8_t> work;
+            for (;;)
+            {
+                uint64_t count = 0;
+                {
+                    std::unique_lock<std::mutex> lock(m_lock);
+                    while (m_pending.empty())
+                    {
+                        m_sleeping = true;
+                        m_workReady.wait(lock);
+                        m_sleeping = false;
+                    }
+                    work.swap(m_pending);
+                    m_pending.clear();
+                    count = m_queued - m_taken;
+                    m_taken = m_queued;
+                }
+                {
+                    // The feed lock: a renderer switch (activate) sees no
+                    // packet half processed.
+                    std::lock_guard<std::mutex> feed(g_switch.feed);
+                    size_t at = 0;
+                    while (at + 16u <= work.size())
+                    {
+                        uint32_t size = 0;
+                        std::memcpy(&size, work.data() + at, sizeof(size));
+                        const uint8_t *packet = work.data() + at + 16u;
+                        if (g_switch.gpuFed.load(std::memory_order_relaxed))
+                            g_mirror->pushGif(packet, size);
+                        m_gs.processGIFPacket(packet, size);
+                        at += 16u + ((size_t(size) + 15u) & ~size_t(15u));
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(m_lock);
+                    m_processed += count;
+                }
+                m_doneCv.notify_all();
+                // A batch's buffer goes back for the next one (no
+                // allocation once it has grown to a frame's size).
+                if (work.capacity() > (64u << 20))
+                    std::vector<uint8_t>().swap(work);
+            }
+        }
+
+        GS &m_gs;
+        std::thread m_thread;
+        std::thread::id m_threadId;
+        std::mutex m_lock;
+        std::condition_variable m_workReady;
+        std::condition_variable m_doneCv;
+        std::vector<uint8_t> m_pending;
+        uint64_t m_queued = 0;    // packets pushed
+        uint64_t m_taken = 0;     // packets taken into a batch
+        uint64_t m_processed = 0; // packets the GS has processed
+        bool m_sleeping = false;
+        std::atomic<uint64_t> m_syncWaits{0}; // syncs that had to wait
+    };
+    // Made once at start (never freed: its thread waits for work until the
+    // process ends).
+    GsFrontEndThread *g_gsThread = nullptr;
+
     // paraLLEl-GS for the gpu renderer: show mode, the CPU GS draws nothing.
     // Picture quality from BEN10_GS_SSAA, _HIRES, _SSAA_TEXTURES (see
     // setUpOnce); readback from BEN10_GS_GPU_READBACK.
@@ -1039,6 +1174,11 @@ namespace ben10::pgs_mirror
     void switchVBlank(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_switch.originalVBlank(rdram, ctx, runtime);
+        // The frame is cut (and a switch hands GS state over) with every
+        // packet sent so far processed, as when the front end ran where the
+        // packets arrived.
+        if (g_gsThread)
+            g_gsThread->sync();
         const int requested = g_switch.requested.exchange(-1, std::memory_order_acq_rel);
         if (requested >= 0 && static_cast<Renderer>(requested) != g_switch.active)
             activate(static_cast<Renderer>(requested), false);
@@ -1130,12 +1270,25 @@ namespace ben10::pgs_mirror
         }
         runtime.replaceFunction(kVBlankHandler, &switchVBlank);
         GS &gs = runtime.gs();
-        runtime.gifArbiter().setProcessPacketFn([&gs](const uint8_t *data, uint32_t sizeBytes) {
-            std::lock_guard<std::mutex> feed(g_switch.feed);
-            if (g_switch.gpuFed.load(std::memory_order_relaxed))
-                g_mirror->pushGif(data, sizeBytes);
-            gs.processGIFPacket(data, sizeBytes);
-        });
+        const char *gsThread = std::getenv("BEN10_GS_THREAD");
+        if (gsThread == nullptr || gsThread[0] != '0')
+        {
+            g_gsThread = new GsFrontEndThread(gs);
+            runtime.memory().setGsSyncHook(&GsFrontEndThread::syncHook, g_gsThread);
+            runtime.gifArbiter().setProcessPacketFn(
+                [](const uint8_t *data, uint32_t sizeBytes) { g_gsThread->push(data, sizeBytes); });
+            std::fprintf(stderr, "[gs] the GS front end runs on its own thread (BEN10_GS_THREAD=0: where packets "
+                                 "arrive)\n");
+        }
+        else
+        {
+            runtime.gifArbiter().setProcessPacketFn([&gs](const uint8_t *data, uint32_t sizeBytes) {
+                std::lock_guard<std::mutex> feed(g_switch.feed);
+                if (g_switch.gpuFed.load(std::memory_order_relaxed))
+                    g_mirror->pushGif(data, sizeBytes);
+                gs.processGIFPacket(data, sizeBytes);
+            });
+        }
         runtime.setHostFrameSource(&switchFrame, nullptr);
         activate(first, true);
         settings::registerApplier("BEN10_GS_GPU", &applyRenderer);

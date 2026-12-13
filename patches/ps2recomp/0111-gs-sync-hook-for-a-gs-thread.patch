@@ -1,0 +1,68 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] PS2Memory: a hook to wait for the GS front end before the GIF DMA fast paths
+
+Why:
+  The port moves the GS front end (GS::processGIFPacket, and the
+  renderer's recording of each primitive) off the VIF1 worker to a thread
+  of its own: the GIF arbiter's process function only queues each packet
+  (findings/51). The runtime still writes the GS directly in two places,
+  the GIF DMA fast paths of kickGifDmaChainFromMMIO
+  (tryProcessNativeGifImageUploadChain, tryProcessNativeGifPackedChain).
+  They run only when the arbiter is empty, which no longer means that
+  every earlier packet has reached the GS: an image upload could land
+  before draws that were sent earlier and still sample the old pixels.
+
+The fix:
+  PS2Memory::setGsSyncHook(fn, user) and syncGsFrontEnd(), which calls
+  the hook when one is set (nothing otherwise, as before). The host's
+  hook waits until its queue is empty. kickGifDmaChainFromMMIO calls it
+  before the fast paths.
+
+How it was tested: ctest; the game from boot to the first level on Linux
+with the GS front-end thread.
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -319,6 +319,22 @@
+     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
+     void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
+     void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
++    // Called before the GS front end is used outside the GIF arbiter (the
++    // GIF DMA fast paths of kickGifDmaChainFromMMIO write GS state
++    // directly): a host that processes the arbiter's packets on another
++    // thread waits there until they are all processed, so the GS sees
++    // everything in the order the game sent it.
++    using GsSyncHook = void (*)(void *user);
++    void setGsSyncHook(GsSyncHook hook, void *user)
++    {
++        m_gsSyncHookUser = user;
++        m_gsSyncHook = hook;
++    }
++    void syncGsFrontEnd()
++    {
++        if (m_gsSyncHook)
++            m_gsSyncHook(m_gsSyncHookUser);
++    }
+ 
+     using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
+     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
+@@ -487,6 +503,8 @@
+ 
+     GifPacketCallback m_gifPacketCallback;
+     GifArbiter *m_gifArbiter = nullptr;
++    GsSyncHook m_gsSyncHook = nullptr;
++    void *m_gsSyncHookUser = nullptr;
+     Vu1MscalCallback m_vu1MscalCallback;
+     Vu1MscntCallback m_vu1MscntCallback;
+ 
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2319,6 +2319,9 @@
+     ps2TraceGuestWrite(rdram, GIF_TADR, 4u, tadr, 0u, "WRITE32", ctx);
+     m_memory.writeIORegister(GIF_TADR, tadr);
+     ps2TraceGuestWrite(rdram, GIF_CHCR, 4u, chcr, 0u, "WRITE32", ctx);
++    // The fast paths below write the GS directly: packets already handed
++    // to the GS front end go first.
++    m_memory.syncGsFrontEnd();
+     if (m_memory.tryProcessNativeGifImageUploadChain(m_gs, tadr, chcr))
+     {
+         drainCompletedDmacHandlers(rdram);
