@@ -16,9 +16,9 @@ fights. The next run (findings/52): the VIF1 worker
 still saturated in effect-heavy stretches (33-44 fps for six minutes of
 one level); the GS queue push, UNPACK and the FMAC zero sums are now
 cheaper (patch 0112), to be measured. **Next (toward 144 fps):** the lean
-VU1 translation of findings/52 s.5 item 1: a per-program proof that no
-flag, Q/P or XGKICK timing is observable, then plain SIMD code for those
-programs, checked with `ben10_vu1_replay` against the exact code.
+VU1 translation, planned in findings/54 (the timing the hot loops depend
+on is modelled at build time, not dropped): step 1, the translator's
+lean-block analysis.
 
 **60 fps** ([findings/35](findings/35-frame-rate.md)): `BEN10_60FPS=1`.
 Works on Windows since patch 0097: 60 fps in menus and quiet parts, the
