@@ -35,6 +35,68 @@ namespace ps2_vu1_upper_detail
     // Bits 5:0 select the opcode; ops 0x3C-0x3F use the special selector.
     constexpr uint32_t upperOp(uint32_t word) { return word & 0x3Fu; }
     constexpr uint32_t upperSpecialOp(uint32_t word) { return (word & 0x3u) | ((word >> 4) & 0x7Cu); }
+    // OPMULA/OPMSUB: the product operands (left = FS.yzxw, right =
+    // FT.zxyw) and the result, left * right in x, y and z (subtracted from
+    // ACC with acc), 0 in w. Four lanes at a time: written lane by lane,
+    // the three-lane result was stored in pieces and read back whole by the
+    // flag code, a store-forwarding stall on x86 (findings/55).
+    inline void crossOperands(const float *vs, const float *vt, float *left, float *right, float *result,
+                              const float *acc)
+    {
+#if BEN10_VU_FMAC_SIMD
+        const __m128 a = _mm_loadu_ps(vs);
+        const __m128 b = _mm_loadu_ps(vt);
+        const __m128 l = _mm_shuffle_ps(a, a, _MM_SHUFFLE(3, 0, 2, 1));
+        const __m128 r = _mm_shuffle_ps(b, b, _MM_SHUFFLE(3, 1, 0, 2));
+        __m128 p = _mm_mul_ps(l, r);
+        if (acc)
+            p = _mm_sub_ps(_mm_loadu_ps(acc), p);
+        p = _mm_and_ps(p, _mm_castsi128_ps(_mm_set_epi32(0, -1, -1, -1)));
+        _mm_storeu_ps(left, l);
+        _mm_storeu_ps(right, r);
+        _mm_storeu_ps(result, p);
+#else
+        left[0] = vs[1];
+        left[1] = vs[2];
+        left[2] = vs[0];
+        left[3] = vs[3];
+        right[0] = vt[2];
+        right[1] = vt[0];
+        right[2] = vt[1];
+        right[3] = vt[3];
+        for (int c = 0; c < 3; c++)
+            result[c] = acc ? acc[c] - left[c] * right[c] : left[c] * right[c];
+        result[3] = 0.0f;
+#endif
+    }
+    // Whether each lane of the word's result is computed from the same lane
+    // of FS, FT and ACC only (FT's broadcast lane, Q and I are read on
+    // their own): the FMAC arithmetic words but OPMULA/OPMSUB, and FTOI.
+    // Not MAX/MINI, ITOF, ABS or CLIP (they read their operands raw).
+    constexpr bool upperLanewise(uint32_t word)
+    {
+        const uint32_t op = upperOp(word);
+        if (op < 0x3Cu)
+            return op <= 0x2Du && !(op >= 0x10u && op <= 0x17u) && op != 0x1Du && op != 0x1Fu && op != 0x2Bu;
+        const uint32_t special = upperSpecialOp(word);
+        return special <= 0x2Du && !(special >= 0x10u && special <= 0x13u) && special != 0x1Du && special != 0x1Fu &&
+               special != 0x2Bu;
+    }
+    // The lanes (x = bit 3) of the operand copies execUpperT keeps for a word
+    // known at build time: DEST for a lanewise word, all four otherwise.
+    // OPMULA/OPMSUB read x, y and z of both operands for any of x, y, z in
+    // DEST, and w for w.
+    constexpr uint8_t upperOperandLanes(bool known, uint32_t word)
+    {
+        const uint8_t dest = static_cast<uint8_t>((word >> 21) & 0xFu);
+        if (!known)
+            return 0xFu;
+        if (upperLanewise(word))
+            return dest;
+        if (upperOp(word) == 0x2Eu || (upperOp(word) >= 0x3Cu && upperSpecialOp(word) == 0x2Eu))
+            return static_cast<uint8_t>(((dest & 0xEu) != 0u ? 0xEu : 0u) | (dest & 0x1u));
+        return 0xFu;
+    }
     inline int32_t vuFloatToInt(float value, float scale)
     {
         const double scaled = static_cast<double>(value) * static_cast<double>(scale);
@@ -98,6 +160,33 @@ namespace ps2_vu1_upper_detail
     }
 }
 
+namespace ps2_vu1_upper_detail
+{
+    // vuRawMax/vuRawMin on four lanes (b: FT's lanes, or one value in all
+    // four), the result written with one 16-byte store: built lane by lane,
+    // applyDest's 16-byte read of it was a store-forwarding stall
+    // (findings/55).
+    template <bool kMax>
+    inline void vuRawMinMax4(const float *a, const float *b, float bc, bool broadcastB, float *out)
+    {
+#if BEN10_VU_FMAC_SIMD
+        const __m128i ia = _mm_castps_si128(_mm_loadu_ps(a));
+        const __m128i ib = _mm_castps_si128(broadcastB ? _mm_set1_ps(bc) : _mm_loadu_ps(b));
+        const __m128i gt = _mm_cmpgt_epi32(ia, ib);
+        const __m128i hi = _mm_or_si128(_mm_and_si128(gt, ia), _mm_andnot_si128(gt, ib)); // the larger
+        const __m128i lo = _mm_or_si128(_mm_and_si128(gt, ib), _mm_andnot_si128(gt, ia)); // the smaller
+        // Both negative: the order of the patterns is reversed.
+        const __m128i bothNegative = _mm_srai_epi32(_mm_and_si128(ia, ib), 31);
+        const __m128i want = kMax ? hi : lo;
+        const __m128i other = kMax ? lo : hi;
+        _mm_storeu_ps(out, _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(bothNegative, other), _mm_andnot_si128(bothNegative, want))));
+#else
+        for (int c = 0; c < 4; c++)
+            out[c] = kMax ? vuRawMax(a[c], broadcastB ? bc : b[c]) : vuRawMin(a[c], broadcastB ? bc : b[c]);
+#endif
+    }
+}
+
 // True when the case with these opcodes is to be compiled: always in the
 // interpreter (kConst false), only the known word's own case otherwise.
 #define BEN10_VU_UPPER_CASE(...) \
@@ -136,18 +225,26 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
     // operand known to be normalised already (kKnownNormal: in the lanes
     // the instruction writes, the only ones its result and flags use) is
     // copied as it is.
+    // A word known at build time whose lanes are independent
+    // (upperLanewise) keeps only its DEST lanes and clears the others: their
+    // results and flags are never used (applyDest, fmacFlagsFast and the
+    // per-lane code take DEST lanes only), but the host computes all four,
+    // and a lane left by FTOI or an integer move (a denormal as a float)
+    // costs a microcode assist in the multiply on many x86 CPUs, and failed
+    // the normalisation's fast check (findings/55).
+    constexpr uint8_t kLanes = upperOperandLanes(kConst, kInstr);
     if constexpr ((kKnownNormal & 0x1u) != 0u)
-        std::memcpy(normalizedVs, m_state.vf[fs], sizeof(normalizedVs));
+        ps2_vu1_fmac_detail::copyLanes4<kLanes>(m_state.vf[fs], normalizedVs);
     else
-        ps2_vu1_fmac_detail::normalizeOperands4(m_state.vf[fs], normalizedVs);
+        ps2_vu1_fmac_detail::normalizeOperandLanes4<kLanes>(m_state.vf[fs], normalizedVs);
     if constexpr ((kKnownNormal & 0x2u) != 0u)
-        std::memcpy(normalizedVt, m_state.vf[ft], sizeof(normalizedVt));
+        ps2_vu1_fmac_detail::copyLanes4<kLanes>(m_state.vf[ft], normalizedVt);
     else
-        ps2_vu1_fmac_detail::normalizeOperands4(m_state.vf[ft], normalizedVt);
+        ps2_vu1_fmac_detail::normalizeOperandLanes4<kLanes>(m_state.vf[ft], normalizedVt);
     if constexpr ((kKnownNormal & 0x4u) != 0u)
-        std::memcpy(normalizedAcc, m_state.acc, sizeof(normalizedAcc));
+        ps2_vu1_fmac_detail::copyLanes4<kLanes>(m_state.acc, normalizedAcc);
     else
-        ps2_vu1_fmac_detail::normalizeOperands4(m_state.acc, normalizedAcc);
+        ps2_vu1_fmac_detail::normalizeOperandLanes4<kLanes>(m_state.acc, normalizedAcc);
     const float *vs = normalizedVs;
     const float *vt = normalizedVt;
     const float *acc = normalizedAcc;
@@ -224,9 +321,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
         {
             // Raw operands, not the normalised copies (see vuRawMax).
             const float bc = m_state.vf[ft][op & 3];
-            BEN10_VU_UNROLL_LANES
-            for (int c = 0; c < 4; c++)
-                result[c] = vuRawMax(m_state.vf[fs][c], bc);
+            vuRawMinMax4<true>(m_state.vf[fs], nullptr, bc, true, result);
             applyDest(vd, result, dest);
             return;
         }
@@ -238,9 +333,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
         if constexpr (BEN10_VU_UPPER_CASE(0x14, 0x15, 0x16, 0x17))
         {
             const float bc = m_state.vf[ft][op & 3];
-            BEN10_VU_UNROLL_LANES
-            for (int c = 0; c < 4; c++)
-                result[c] = vuRawMin(m_state.vf[fs][c], bc);
+            vuRawMinMax4<false>(m_state.vf[fs], nullptr, bc, true, result);
             applyDest(vd, result, dest);
             return;
         }
@@ -274,9 +367,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
     case 0x1D: // MAXi
         if constexpr (BEN10_VU_UPPER_CASE(0x1D))
         {
-            BEN10_VU_UNROLL_LANES
-            for (int c = 0; c < 4; c++)
-                result[c] = vuRawMax(m_state.vf[fs][c], m_state.i);
+            vuRawMinMax4<true>(m_state.vf[fs], nullptr, m_state.i, true, result);
             applyDest(vd, result, dest);
             return;
         }
@@ -295,9 +386,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
     case 0x1F: // MINIi
         if constexpr (BEN10_VU_UPPER_CASE(0x1F))
         {
-            BEN10_VU_UNROLL_LANES
-            for (int c = 0; c < 4; c++)
-                result[c] = vuRawMin(m_state.vf[fs][c], m_state.i);
+            vuRawMinMax4<false>(m_state.vf[fs], nullptr, m_state.i, true, result);
             applyDest(vd, result, dest);
             return;
         }
@@ -419,9 +508,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
     case 0x2B: // MAX
         if constexpr (BEN10_VU_UPPER_CASE(0x2B))
         {
-            BEN10_VU_UNROLL_LANES
-            for (int c = 0; c < 4; c++)
-                result[c] = vuRawMax(m_state.vf[fs][c], m_state.vf[ft][c]);
+            vuRawMinMax4<true>(m_state.vf[fs], m_state.vf[ft], 0.0f, false, result);
             applyDest(vd, result, dest);
             return;
         }
@@ -449,12 +536,9 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
     case 0x2E: // OPMSUB
         if constexpr (BEN10_VU_UPPER_CASE(0x2E))
         {
-            result[0] = acc[0] - vs[1] * vt[2];
-            result[1] = acc[1] - vs[2] * vt[0];
-            result[2] = acc[2] - vs[0] * vt[1];
-            result[3] = 0.0f;
-            const float opLeft[4] = {vs[1], vs[2], vs[0], vs[3]}; // as fmacProductOperands4
-            const float opRight[4] = {vt[2], vt[0], vt[1], vt[3]};
+            float opLeft[4]; // as fmacProductOperands4
+            float opRight[4];
+            crossOperands(vs, vt, opLeft, opRight, result, acc);
             applyFmacDest(vd, result, dest, opLeft, opRight, kElideMode, instr);
             return;
         }
@@ -462,9 +546,7 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
     case 0x2F: // MINI
         if constexpr (BEN10_VU_UPPER_CASE(0x2F))
         {
-            BEN10_VU_UNROLL_LANES
-            for (int c = 0; c < 4; c++)
-                result[c] = vuRawMin(m_state.vf[fs][c], m_state.vf[ft][c]);
+            vuRawMinMax4<false>(m_state.vf[fs], m_state.vf[ft], 0.0f, false, result);
             applyDest(vd, result, dest);
             return;
 
@@ -849,12 +931,9 @@ BEN10_VU_FORCEINLINE void Core::execUpperT(uint32_t instrArg)
             case 0x2E: // OPMULA
                 if constexpr (BEN10_VU_UPPER_SPECIAL_CASE(0x2E))
                 {
-                    result[0] = vs[1] * vt[2];
-                    result[1] = vs[2] * vt[0];
-                    result[2] = vs[0] * vt[1];
-                    result[3] = 0.0f;
-                    const float opLeft[4] = {vs[1], vs[2], vs[0], vs[3]}; // as fmacProductOperands4
-                    const float opRight[4] = {vt[2], vt[0], vt[1], vt[3]};
+                    float opLeft[4]; // as fmacProductOperands4
+                    float opRight[4];
+                    crossOperands(vs, vt, opLeft, opRight, result, nullptr);
                     applyFmacDestAcc(result, dest, opLeft, opRight, kElideMode, instr);
                     return;
                 }

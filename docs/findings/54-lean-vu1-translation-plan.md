@@ -116,3 +116,12 @@ instruction is added.
 
 The estimate for the four loops is several times fewer host instructions
 per vertex; the replay measures each step.
+
+## 5. Progress
+
+Step 1 is done (findings/55 s.1): 312 of 447 blocks are in the supported
+set, the four hot loops among them, and none of the four stalls inside its
+body. Profiling them for step 2 also found two host stalls in the exact
+model's code (denormal assists, failed store forwarding), fixed in
+findings/55 s.2.
+

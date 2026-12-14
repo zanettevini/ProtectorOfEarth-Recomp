@@ -555,6 +555,169 @@ int main(int argc, char **argv)
         }
     }
 
+    // ---- Lean blocks, step 1: the analysis (findings/54 s.3-4) --------------
+    // Which blocks a lean translation could run: every body pair (all but
+    // the last pair, which ends the block through the ordinary step, and
+    // the delay slot) made of instructions the lean code will support.
+    // Upper: every FMAC-pipeline instruction (arithmetic, MAX/MINI, ABS,
+    // FTOI/ITOF, CLIP, OPMULA/OPMSUB, NOP). Lower: NOP, LQ/SQ/LQI/SQI,
+    // ILW/ISW, the integer ALU (IADD, ISUB, IADDI, IADDIU, ISUBIU, IAND,
+    // IOR), MOVE/MR32/MTIR/MFIR, DIV/SQRT/RSQRT/WAITQ, the MAC and clip
+    // flag reads (FMEQ/FMAND/FMOR, FCEQ/FCAND/FCOR/FCGET) and the I-bit
+    // immediate; not XGKICK, the EFU, FCSET or the status flag
+    // instructions, ILWR/ISWR, LQD/SQD, the random unit, MFP or XTOP/XITOP.
+    // For each eligible block the static schedule: the cycle offset of each
+    // body pair from the first, from the hazards between body pairs (a
+    // read waits until the latest write of the lane is due; the FDIV unit
+    // takes one DIV/SQRT/RSQRT at a time; WAITQ waits for it), assuming no
+    // stall at entry (the lean block checks that). The report
+    // (lean_report.txt next to the generated code) lists them; nothing
+    // runs them yet.
+    {
+        const auto lowerSupported = [](uint32_t lower, uint32_t upper) -> const char *
+        {
+            if ((upper & 0x80000000u) != 0u)
+                return nullptr; // I bit: an immediate, no lower instruction
+            if (lower == 0u || lower == 0x8000033Cu)
+                return nullptr; // NOP
+            const uint32_t op = (lower >> 25) & 0x7Fu;
+            switch (op)
+            {
+            case 0x00: case 0x01: case 0x04: case 0x05: case 0x08: case 0x09:
+            case 0x10: case 0x12: case 0x13: case 0x18: case 0x1A: case 0x1B: case 0x1C:
+                return nullptr;
+            case 0x40:
+            {
+                const uint32_t funct = lower & 0x3Fu;
+                if (funct == 0x30u || funct == 0x31u || funct == 0x32u || funct == 0x34u || funct == 0x35u)
+                    return nullptr;
+                if (funct >= 0x3Cu)
+                {
+                    const uint32_t funct2 = (lower & 3u) | ((lower >> 4) & 0x7Cu);
+                    switch (funct2)
+                    {
+                    case 0x30: case 0x31: case 0x34: case 0x35: case 0x38: case 0x39: case 0x3A: case 0x3B:
+                    case 0x3C: case 0x3D:
+                        return nullptr;
+                    case 0x6C: return "XGKICK";
+                    case 0x36: case 0x37: return "LQD/SQD";
+                    case 0x3E: case 0x3F: return "ILWR/ISWR";
+                    case 0x40: case 0x41: case 0x42: case 0x43: return "random unit";
+                    case 0x64: return "MFP";
+                    case 0x68: case 0x69: return "XTOP/XITOP";
+                    case 0x7B: return "WAITP";
+                    default: return funct2 >= 0x70u ? "EFU" : "other special";
+                    }
+                }
+                return "other";
+            }
+            case 0x11: return "FCSET";
+            case 0x14: case 0x15: case 0x16: case 0x17: return "status flags";
+            default: return op >= 0x20u && op <= 0x2Fu ? "branch" : "other";
+            }
+        };
+        std::ostringstream report;
+        size_t leanBlocks = 0, leanPairs = 0;
+        std::map<std::string, size_t> reasons;
+        for (const auto &[key, block] : blocks)
+        {
+            const size_t count = block.words.size() - (block.delay ? 1u : 0u);
+            const size_t body = count - 1u; // body pairs: 0 .. count - 2
+            const char *why = nullptr;
+            for (size_t i = 0; i < body && !why; ++i)
+                why = lowerSupported(block.words[i].first, block.words[i].second);
+            if (why)
+            {
+                ++reasons[why];
+                continue;
+            }
+            // Static schedule of the body pairs.
+            uint64_t vfReady[32][4]{}, viReady[16]{}, accReady[4]{};
+            uint64_t fdivReady = 0, cycle = 0;
+            size_t fmacOps = 0, flagReads = 0, stores = 0, loads = 0, divs = 0, stalls = 0;
+            std::ostringstream offsets;
+            for (size_t i = 0; i < body; ++i)
+            {
+                const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
+                const auto &[lower, upper] = block.words[i];
+                const auto &d = pairInfo.at({pc, lower, upper}).decoded;
+                uint64_t ready = i == 0 ? 0u : cycle + 1u;
+                const uint64_t earliest = ready;
+                const auto readVf = [&](const Core::VfAccess &a)
+                {
+                    for (uint32_t bit = 0; bit < 4u; ++bit)
+                        if (a.reg != 0u && (a.lanes & (1u << bit)) != 0u)
+                            ready = std::max(ready, vfReady[a.reg][3u - bit]);
+                };
+                for (uint32_t k = 0; k < d.upperUsage.vfReadCount; ++k)
+                    readVf(d.upperUsage.vfRead[k]);
+                for (uint32_t k = 0; k < d.lowerUsage.vfReadCount; ++k)
+                    readVf(d.lowerUsage.vfRead[k]);
+                for (uint32_t r = 1; r < 16u; ++r)
+                    if (((d.upperUsage.viRead | d.lowerUsage.viRead) & (1u << r)) != 0u)
+                        ready = std::max(ready, viReady[r]);
+                for (uint32_t bit = 0; bit < 4u; ++bit)
+                    if (((d.upperUsage.accRead | d.lowerUsage.accRead) & (1u << bit)) != 0u)
+                        ready = std::max(ready, accReady[3u - bit]);
+                const bool fdiv = d.lowerUsage.pipeline == Core::PipelineFdiv;
+                if (fdiv || d.lowerUsage.waitQ)
+                    ready = std::max(ready, fdivReady);
+                if (ready > earliest)
+                    ++stalls;
+                cycle = ready;
+                offsets << (i ? " " : "") << cycle;
+                const auto vfLatency = [](const Core::InstructionUsage &u)
+                { return u.vfLatency != 0u ? u.vfLatency : u.latency; };
+                const auto writeVf = [&](const Core::VfAccess &w, uint32_t latency)
+                {
+                    for (uint32_t bit = 0; bit < 4u; ++bit)
+                        if (w.reg != 0u && (w.lanes & (1u << bit)) != 0u)
+                            vfReady[w.reg][3u - bit] = cycle + latency;
+                };
+                writeVf(d.lowerUsage.vfWrite, vfLatency(d.lowerUsage));
+                writeVf(d.upperUsage.vfWrite, vfLatency(d.upperUsage));
+                const uint32_t viLatency = d.lowerUsage.viLatency != 0u ? d.lowerUsage.viLatency : d.lowerUsage.latency;
+                for (uint32_t r = 1; r < 16u; ++r)
+                    if ((d.lowerUsage.viWrite & (1u << r)) != 0u)
+                        viReady[r] = cycle + viLatency;
+                for (uint32_t bit = 0; bit < 4u; ++bit)
+                    if ((d.upperUsage.accWrite & (1u << bit)) != 0u)
+                        accReady[3u - bit] = cycle + 1u; // kAccForwardLatency
+                if (fdiv)
+                {
+                    fdivReady = cycle + d.lowerUsage.latency;
+                    ++divs;
+                }
+                if (fmacForm(upper).arith)
+                    ++fmacOps;
+                const uint32_t op = (lower >> 25) & 0x7Fu;
+                if ((upper & 0x80000000u) == 0u)
+                {
+                    if (op == 0x10u || op == 0x12u || op == 0x13u || op == 0x18u || op == 0x1Au || op == 0x1Bu || op == 0x1Cu)
+                        ++flagReads;
+                    if (op == 0x01u || op == 0x05u || (op == 0x40u && (lower & 0x3Fu) >= 0x3Cu &&
+                                                       ((lower & 3u) | ((lower >> 4) & 0x7Cu)) == 0x35u))
+                        ++stores;
+                    if (op == 0x00u || op == 0x04u || (op == 0x40u && (lower & 0x3Fu) >= 0x3Cu &&
+                                                       ((lower & 3u) | ((lower >> 4) & 0x7Cu)) == 0x34u))
+                        ++loads;
+                }
+            }
+            ++leanBlocks;
+            leanPairs += body;
+            report << "0x" << std::hex << block.pc << std::dec << ": " << body << " body pairs, " << cycle + 1u
+                   << " cycles (" << stalls << " stalls), FMAC " << fmacOps << ", loads " << loads << ", stores " << stores
+                   << ", flag reads " << flagReads << ", FDIV " << divs << "; issue " << offsets.str() << "\n";
+        }
+        std::ostringstream head;
+        head << "lean blocks (findings/54 step 1): " << leanBlocks << " of " << blocks.size() << " blocks, " << leanPairs
+             << " body pairs\n";
+        for (const auto &[why, n] : reasons)
+            head << "  not lean (" << why << " in a body pair): " << n << " blocks\n";
+        std::ofstream(outDir / "lean_report.txt") << head.str() << report.str();
+        std::fprintf(stderr, "%s", head.str().c_str());
+    }
+
     // Block files: the decoded pairs again as constants (each file is its
     // own translation unit), one function per block, and the block table.
     std::vector<std::ostringstream> blockFiles(kFileCount);

@@ -100,6 +100,64 @@ namespace ps2_vu1_fmac_detail
 #endif
     }
 
+    // normalizeOperands4 for the lanes in kLanes (x = bit 3), the other
+    // lanes cleared to +0; the fast check looks at those lanes only.
+    template <uint8_t kLanes>
+    inline void normalizeOperandLanes4(const float *in, float *out)
+    {
+        if constexpr (kLanes == 0xFu)
+            normalizeOperands4(in, out);
+        else
+        {
+#if BEN10_VU_FMAC_SIMD
+            const __m128i keep = _mm_set_epi32((kLanes & 0x1u) ? -1 : 0, (kLanes & 0x2u) ? -1 : 0,
+                                               (kLanes & 0x4u) ? -1 : 0, (kLanes & 0x8u) ? -1 : 0);
+            const __m128i bits = _mm_and_si128(_mm_castps_si128(_mm_loadu_ps(in)), keep);
+            const __m128i exponentMask = _mm_set1_epi32(0x7F800000);
+            const __m128i exponent = _mm_and_si128(bits, exponentMask);
+            // As normalizeOperands4; a cleared lane (exponent 0) is a zero
+            // already.
+            const __m128i normal = _mm_cmpgt_epi32(_mm_add_epi32(exponent, _mm_set1_epi32(0x00800000)), _mm_set1_epi32(0x00800000));
+            constexpr int kMovemask = ((kLanes & 0x8u) ? 1 : 0) | ((kLanes & 0x4u) ? 2 : 0) | ((kLanes & 0x2u) ? 4 : 0) |
+                                      ((kLanes & 0x1u) ? 8 : 0);
+            if ((_mm_movemask_ps(_mm_castsi128_ps(normal)) & kMovemask) == kMovemask) [[likely]]
+            {
+                _mm_storeu_ps(out, _mm_castsi128_ps(bits));
+                return;
+            }
+            const __m128i sign = _mm_and_si128(bits, _mm_set1_epi32(static_cast<int>(0x80000000u)));
+            const __m128i isZero = _mm_cmpeq_epi32(exponent, _mm_setzero_si128());
+            const __m128i isMax = _mm_cmpeq_epi32(exponent, exponentMask);
+            __m128i r = _mm_or_si128(_mm_and_si128(isZero, sign), _mm_andnot_si128(isZero, bits));
+            r = _mm_or_si128(_mm_and_si128(isMax, _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF))), _mm_andnot_si128(isMax, r));
+            _mm_storeu_ps(out, _mm_castsi128_ps(r));
+#else
+            normalizeOperands4(in, out);
+            for (uint32_t component = 0; component < 4u; ++component)
+                if ((kLanes & (0x8u >> component)) == 0u)
+                    out[component] = 0.0f;
+#endif
+        }
+    }
+    // The lanes in kLanes as they are, the others cleared to +0.
+    template <uint8_t kLanes>
+    inline void copyLanes4(const float *in, float *out)
+    {
+        if constexpr (kLanes == 0xFu)
+            std::memcpy(out, in, 16);
+        else
+        {
+#if BEN10_VU_FMAC_SIMD
+            const __m128i keep = _mm_set_epi32((kLanes & 0x1u) ? -1 : 0, (kLanes & 0x2u) ? -1 : 0,
+                                               (kLanes & 0x4u) ? -1 : 0, (kLanes & 0x8u) ? -1 : 0);
+            _mm_storeu_ps(out, _mm_castsi128_ps(_mm_and_si128(_mm_castps_si128(_mm_loadu_ps(in)), keep)));
+#else
+            for (uint32_t component = 0; component < 4u; ++component)
+                out[component] = (kLanes & (0x8u >> component)) != 0u ? in[component] : 0.0f;
+#endif
+        }
+    }
+
     constexpr uint8_t kReverse4[16] = {0x0u, 0x8u, 0x4u, 0xCu, 0x2u, 0xAu, 0x6u, 0xEu,
                                        0x1u, 0x9u, 0x5u, 0xDu, 0x3u, 0xBu, 0x7u, 0xFu};
 }
@@ -139,6 +197,20 @@ BEN10_VU_FORCEINLINE float Core::normalizeResult(float value, uint32_t &laneFlag
 
 BEN10_VU_FORCEINLINE void Core::applyDest(float *dst, const float *result, uint8_t dest)
 {
+#if BEN10_VU_FMAC_SIMD
+    // One 16-byte store, the other lanes kept: a register written lane by
+    // lane and then read whole by the next instruction (a load of 16 bytes
+    // after smaller stores) is a store-forwarding stall on x86
+    // (findings/55).
+    if (dest == 0u)
+        return;
+    const __m128i keep = _mm_set_epi32((dest & 0x1u) ? -1 : 0, (dest & 0x2u) ? -1 : 0, (dest & 0x4u) ? -1 : 0,
+                                       (dest & 0x8u) ? -1 : 0);
+    const __m128i r = _mm_castps_si128(_mm_loadu_ps(result));
+    const __m128i d = _mm_castps_si128(_mm_loadu_ps(dst));
+    _mm_storeu_ps(dst, _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(keep, r), _mm_andnot_si128(keep, d))));
+    return;
+#endif
     if (dest & 0x8u)
         dst[0] = result[0];
     if (dest & 0x4u)

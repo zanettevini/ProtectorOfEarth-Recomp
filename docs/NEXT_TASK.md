@@ -18,7 +18,10 @@ one level); the GS queue push, UNPACK and the FMAC zero sums are now
 cheaper (patch 0112), to be measured. **Next (toward 144 fps):** the lean
 VU1 translation, planned in findings/54 (the timing the hot loops depend
 on is modelled at build time, not dropped): step 1, the translator's
-lean-block analysis.
+lean-block analysis, is done (findings/55: the four hot loops qualify);
+two host stalls in the hot blocks fixed on the way (about 18% fewer
+samples there, to be measured on Windows). Next: step 2, lean code for
+the FMAC, integer and load instructions.
 
 **60 fps** ([findings/35](findings/35-frame-rate.md)): `BEN10_60FPS=1`.
 Works on Windows since patch 0097: 60 fps in menus and quiet parts, the
