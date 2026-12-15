@@ -267,6 +267,11 @@ int main(int argc, char **argv)
                 static_cast<unsigned long long>(coverage.interpretedNoTable.load() + coverage.interpretedNoPair.load()),
                 static_cast<unsigned long long>(coverage.interpretedNoTable.load()),
                 static_cast<unsigned long long>(coverage.interpretedNoPair.load()));
+        if constexpr (requires { coverage.leanBlocks; })
+            std::printf("translated lean bodies %llu (not entered %llu, given up %llu)\n",
+                        static_cast<unsigned long long>(coverage.leanBlocks.load()),
+                        static_cast<unsigned long long>(coverage.leanRejected.load()),
+                        static_cast<unsigned long long>(coverage.leanGuard.load()));
     };
 #if defined(BEN10_HAVE_VU1_NATIVE)
     if (const ben10::vu::Core *core = ben10::vu::coreOf(vu); core != nullptr)

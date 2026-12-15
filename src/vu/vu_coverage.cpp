@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -21,7 +22,7 @@ namespace ben10::vu_coverage
         // The counters as last read, per unit (index 0 = VU1, 1 = VU0).
         struct Seen
         {
-            uint64_t calls = 0, noTable = 0, noPair = 0;
+            uint64_t calls = 0, noTable = 0, noPair = 0, lean = 0, leanRejected = 0, leanGuard = 0;
             std::vector<uint32_t> at;
         };
         Seen g_seen[2];
@@ -44,6 +45,26 @@ namespace ben10::vu_coverage
             seen.calls = calls;
             seen.noTable = noTable;
             seen.noPair = noPair;
+            // Lean block bodies (findings/56): run, not entered, given up
+            // (the port's model only; PS2Recomp's interpreter has none).
+            uint64_t lean = 0, leanRejected = 0, leanGuard = 0;
+            if constexpr (requires { c.leanBlocks; })
+            {
+                lean = c.leanBlocks.load(std::memory_order_relaxed);
+                leanRejected = c.leanRejected.load(std::memory_order_relaxed);
+                leanGuard = c.leanGuard.load(std::memory_order_relaxed);
+            }
+            if (lean != seen.lean || leanRejected != seen.leanRejected || leanGuard != seen.leanGuard)
+            {
+                const size_t used = std::strlen(out);
+                std::snprintf(out + used, size > used ? size - used : 0u, ", lean bodies %llu (not entered %llu, given up %llu)",
+                              static_cast<unsigned long long>(lean - seen.lean),
+                              static_cast<unsigned long long>(leanRejected - seen.leanRejected),
+                              static_cast<unsigned long long>(leanGuard - seen.leanGuard));
+            }
+            seen.lean = lean;
+            seen.leanRejected = leanRejected;
+            seen.leanGuard = leanGuard;
 
             // The four PCs interpreted most often since the last report.
             busiest[0] = '\0';

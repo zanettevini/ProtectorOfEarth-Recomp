@@ -51,6 +51,7 @@
 //   is the game's code, translated: never versioned.
 
 #include "vu/core/vu_core.h"
+#include "vu/vu1_lean.h"
 #include "runtime/gs/gs_frontend.h"
 
 #include <algorithm>
@@ -760,6 +761,449 @@ int main(int argc, char **argv)
             it = queuesFmacMemo.emplace(upper, Native::upperQueuesFmacFlags(probe, upper)).first;
         return it->second;
     };
+    // ---- Lean block bodies (findings/56) ---------------------------------
+    // What the body loop below records of each body pair for the lean body.
+    struct LeanPair
+    {
+        uint32_t lower = 0, upper = 0;
+        uint8_t known = 0; // execUpperT's kKnownNormal bits 0-2
+        uint8_t u0 = 0, u1 = 0, l0 = 0, l1 = 0, acc = 0;
+        uint16_t vi = 0;
+        std::set<std::pair<size_t, uint32_t>> extra; // in-flight body writes read: (index, latency)
+    };
+    size_t leanBlocks = 0, leanBodyPairs = 0;
+    std::map<std::string, size_t> leanNot; // why blocks got no lean body
+    // The lean body of a block as C++ (inserted after the block's entry
+    // check), or "" when the block does not qualify. Every decision the
+    // exact body takes per pair at run time is taken here (src/vu/
+    // vu1_lean.h explains the scheme): the issue cycle of every body pair
+    // (entry + its index: no body pair waits for another, checked here; the
+    // wait for what came before is checked at entry), which flag result
+    // each flag read sees, which Q value each Q read sees, which flag
+    // results are left for after the body.
+    const auto emitLean = [&](const Block &block, size_t count, const char *bid, bool selfLoop,
+                              const std::vector<LeanPair> &lp) -> std::string
+    {
+        using NL = ben10::vu::NativeLean;
+        const size_t n = count - 1; // body pairs
+        const auto refuse = [&](const char *why)
+        {
+            ++leanNot[why];
+            return std::string();
+        };
+        // Loop bodies only for now: they are where the time goes
+        // (findings/54 s.1), and each lean body adds to the build.
+        if (!selfLoop)
+            return refuse("not a loop body");
+        if (n < 5u || lp.size() != n)
+            return refuse("fewer than 5 body pairs");
+        const auto fs = [](uint32_t w) { return (w >> 11) & 0x1Fu; };
+        const auto ft = [](uint32_t w) { return (w >> 16) & 0x1Fu; };
+        const auto fd = [](uint32_t w) { return (w >> 6) & 0x1Fu; };
+        const auto vis = [](uint32_t w) { return (w >> 11) & 0xFu; };
+        const auto vit = [](uint32_t w) { return (w >> 16) & 0xFu; };
+        const auto vid = [](uint32_t w) { return (w >> 6) & 0xFu; };
+        // What each pair is, and whether the lean code runs it.
+        std::vector<NL::UpperInfo> ui(n);
+        std::vector<NL::LowerKind> lk(n);
+        std::vector<bool> ibit(n), fmacQ(n), clipQ(n);
+        for (size_t i = 0; i < n; ++i)
+        {
+            const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
+            const auto &d = pairInfo.at({pc, lp[i].lower, lp[i].upper}).decoded;
+            ibit[i] = (lp[i].upper & 0x80000000u) != 0u;
+            if (!NL::upperSupported(lp[i].upper))
+                return refuse("upper word not supported");
+            ui[i] = NL::upperInfo(lp[i].upper);
+            lk[i] = ibit[i] ? NL::kLowerNop : NL::lowerKind(lp[i].lower);
+            if (lk[i] == NL::kLowerNone)
+                return refuse("lower word not supported");
+            if (d.suppressedLowerVf != 0u || (d.lowerUsage.vfWrite.reg != 0u && d.lowerUsage.vfWrite.reg == d.upperUsage.vfWrite.reg))
+                return refuse("both words write one VF register");
+            fmacQ[i] = ui[i].kind == NL::kUpperFmac;
+            clipQ[i] = ui[i].kind == NL::kUpperClip;
+            if (fmacQ[i] != queuesFmac(lp[i].upper))
+                return refuse("flag entry not as expected");
+            // No body pair waits for an earlier one.
+            for (const auto &[k, latency] : lp[i].extra)
+                if (k + latency > i)
+                    return refuse("a body pair waits for another");
+            if (NL::lowerIsFdiv(lk[i]) || lk[i] == NL::kLowerWaitq)
+                for (size_t k = 0; k < i; ++k)
+                    if (NL::lowerIsFdiv(lk[k]) && k + NL::fdivLatency(lk[k]) > i)
+                        return refuse("a body pair waits for the FDIV unit");
+        }
+        // Which flag result each flag read sees: the latest one of the body
+        // due by its cycle (issue + 4), or the one from before the block.
+        const auto latestDue = [&](const std::vector<bool> &q, size_t at) -> long
+        {
+            long k = -1;
+            for (size_t j = 0; j < n && j + 4u <= at; ++j)
+                if (q[j])
+                    k = static_cast<long>(j);
+            return k;
+        };
+        std::vector<bool> needMac(n, false);
+        for (size_t i = 0; i < n; ++i)
+            if (NL::lowerReadsMac(lk[i]))
+                if (const long k = latestDue(fmacQ, i); k >= 0)
+                    needMac[static_cast<size_t>(k)] = true;
+        const long lastDueFmac = latestDue(fmacQ, n);
+        const long lastDueClip = latestDue(clipQ, n);
+        if (lastDueFmac >= 0)
+            needMac[static_cast<size_t>(lastDueFmac)] = true;
+        for (size_t k = 0; k < n; ++k)
+            if (fmacQ[k] && k + 4u > n)
+                needMac[k] = true;
+        // Registers the body touches.
+        std::set<uint32_t> vfUsed, vfWritten, viUsed, viWritten;
+        bool accWritten = false, iWritten = false, anyClip = false;
+        std::vector<size_t> fdivPairs;
+        std::vector<size_t> storeAt(n, SIZE_MAX);
+        size_t stores = 0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
+            const auto &d = pairInfo.at({pc, lp[i].lower, lp[i].upper}).decoded;
+            for (uint32_t k = 0; k < d.upperUsage.vfReadCount; ++k)
+                vfUsed.insert(d.upperUsage.vfRead[k].reg);
+            for (uint32_t k = 0; k < d.lowerUsage.vfReadCount; ++k)
+                vfUsed.insert(d.lowerUsage.vfRead[k].reg);
+            // (every register field an executor reads, whatever the usage
+            // tables say: the locals must exist)
+            vfUsed.insert(fs(lp[i].upper));
+            vfUsed.insert(ft(lp[i].upper));
+            vfUsed.insert(fd(lp[i].upper));
+            if (!ibit[i])
+            {
+                vfUsed.insert(fs(lp[i].lower));
+                vfUsed.insert(ft(lp[i].lower));
+                viUsed.insert(vis(lp[i].lower));
+                viUsed.insert(vit(lp[i].lower));
+                viUsed.insert(vid(lp[i].lower));
+                viUsed.insert(1u);
+            }
+            if (d.upperUsage.vfWrite.reg != 0u)
+                vfWritten.insert(d.upperUsage.vfWrite.reg);
+            if (d.lowerUsage.vfWrite.reg != 0u)
+                vfWritten.insert(d.lowerUsage.vfWrite.reg);
+            for (uint32_t r = 1; r < 16u; ++r)
+                if ((d.lowerUsage.viWrite & (1u << r)) != 0u)
+                    viWritten.insert(r);
+            accWritten = accWritten || d.upperUsage.accWrite != 0u;
+            iWritten = iWritten || ibit[i];
+            anyClip = anyClip || clipQ[i];
+            if (NL::lowerIsFdiv(lk[i]))
+                fdivPairs.push_back(i);
+            if (NL::lowerIsStore(lk[i]))
+                storeAt[i] = stores++;
+        }
+        // The written registers as the executors write them (the usage
+        // tables and the fields agree: checked).
+        for (size_t i = 0; i < n; ++i)
+        {
+            const uint32_t u = lp[i].upper;
+            uint32_t w = 0;
+            switch (ui[i].kind)
+            {
+            case NL::kUpperFmac: w = ui[i].toAcc ? 0u : fd(u); break;
+            case NL::kUpperMinMax: w = fd(u); break;
+            case NL::kUpperFtoi: case NL::kUpperItof: case NL::kUpperAbs: w = ft(u); break;
+            default: break;
+            }
+            if (w != 0u && !vfWritten.count(w))
+                return refuse("register usage not as expected");
+        }
+        const auto V = [](uint32_t r) { return "v" + std::to_string(r); };
+        const auto I = [](uint32_t r) { return "i" + std::to_string(r); };
+        std::ostringstream c;
+        char hex[16];
+        const auto H = [&](uint32_t w)
+        {
+            std::snprintf(hex, sizeof(hex), "0x%08Xu", w);
+            return std::string(hex);
+        };
+        c << "#if BEN10_VU1_LEAN_ON\n"
+          << "        // Lean body (findings/56): the " << n << " body pairs from locals, issued one\n"
+          << "        // cycle apart; the exact body below if the state at entry or a result\n"
+          << "        // is outside what the lean code models.\n"
+          << "        if (NativeLean::enabled())\n        {\n"
+          << "            const uint64_t c0 = NativeLean::cycle(vu);\n"
+          << "            if (NativeLean::canEnter<" << n << "u>(vu)";
+        for (size_t i = 0; i < n; ++i)
+        {
+            const bool masks = (lp[i].u0 | lp[i].u1 | lp[i].l0 | lp[i].l1 | lp[i].acc | lp[i].vi) != 0u;
+            if (masks || NL::lowerIsFdiv(lk[i]) || lk[i] == NL::kLowerWaitq)
+            {
+                char m[160];
+                std::snprintf(m, sizeof(m), ", 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu", lp[i].u0, lp[i].u1, lp[i].l0, lp[i].l1,
+                              lp[i].vi, lp[i].acc);
+                c << " &&\n                NativeLean::readyMasked<k_" << bid << "_" << i << m << ">(vu) <= c0 + " << i << "u";
+            }
+        }
+        c << ")\n            {\n";
+        // Locals.
+        for (uint32_t r : vfUsed)
+            c << "                " << (r == 0u || !vfWritten.count(r) ? "const " : "") << "__m128 " << V(r)
+              << " = _mm_loadu_ps(NativeLean::vf(vu, " << r << "u));\n";
+        for (uint32_t r : viUsed)
+            c << "                " << (r == 0u || !viWritten.count(r) ? "[[maybe_unused]] const " : "") << "int32_t " << I(r)
+              << " = NativeLean::vi(vu)[" << r << "];\n";
+        c << "                __m128 vacc = _mm_loadu_ps(NativeLean::acc(vu));\n"
+          << "                float fi = NativeLean::iReg(vu);\n"
+          << "                [[maybe_unused]] const float qState = NativeLean::qReg(vu);\n"
+          << "                [[maybe_unused]] const NativeLean::FdivState fdv = NativeLean::fdivState(vu);\n"
+          << "                [[maybe_unused]] uint32_t wc = NativeLean::workingClip(vu);\n"
+          << "                uint32_t guard = 0u;\n";
+        for (size_t k = 0; k < stores; ++k)
+            c << "                NativeLean::Store st" << k << ";\n";
+        int32_t branchViReg = -1;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const uint32_t u = lp[i].upper, l = lp[i].lower;
+            const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
+            const auto &d = pairInfo.at({pc, l, u}).decoded;
+            const uint32_t dest = (u >> 21) & 0xFu;
+            c << "                // pair " << i << "\n";
+            // The VI branch backup: the last body pair's (execPairWith with
+            // recordBranchBackup).
+            if (i + 1u == n && !ibit[i])
+            {
+                const uint32_t viWrites = d.lowerUsage.viWrite & 0xFFFEu;
+                if (viWrites != 0u && d.lowerUsage.delaysNextBranchRead)
+                {
+                    branchViReg = std::countr_zero(viWrites);
+                    c << "                const int32_t viBackup = " << I(static_cast<uint32_t>(branchViReg)) << ";\n";
+                }
+            }
+            // Upper: computed first (both words read the registers as they
+            // were before the pair), written after the lower word.
+            std::string upperWrite;
+            switch (ui[i].kind)
+            {
+            case NL::kUpperFmac:
+            {
+                std::string q = "0.0f";
+                if (ui[i].src == NL::kSrcQ)
+                {
+                    long dq = -1;
+                    for (size_t k : fdivPairs)
+                        if (k < i && k + NL::fdivLatency(lk[k]) <= i)
+                            dq = static_cast<long>(k);
+                    q = dq >= 0 ? "fd" + std::to_string(dq) + ".value"
+                                : "((fdv.valid && fdv.readyCycle <= c0 + " + std::to_string(i) + "u) ? fdv.value : qState)";
+                }
+                if (needMac[i])
+                    c << "                uint32_t mac" << i << " = 0u, st" << i << "s = 0u;\n";
+                c << "                const __m128 ur" << i << " = NativeLean::fmac<" << H(u) << ", " << unsigned(lp[i].known) << "u, "
+                  << (needMac[i] ? "true" : "false") << ", 0x" << std::hex << (1u << (i % 32u)) << std::dec << "u>(guard, " << V(fs(u)) << ", " << V(ft(u)) << ", vacc, " << q
+                  << ", fi, " << (needMac[i] ? "&mac" + std::to_string(i) : std::string("nullptr")) << ", "
+                  << (needMac[i] ? "&st" + std::to_string(i) + "s" : std::string("nullptr")) << ");\n";
+                if (ui[i].toAcc)
+                    upperWrite = "NativeLean::write<" + std::to_string(dest) + "u>(vacc, ur" + std::to_string(i) + ");";
+                else if (fd(u) != 0u)
+                    upperWrite = "NativeLean::write<" + std::to_string(dest) + "u>(" + V(fd(u)) + ", ur" + std::to_string(i) + ");";
+                break;
+            }
+            case NL::kUpperMinMax:
+                c << "                const __m128 ur" << i << " = NativeLean::minMax<" << H(u) << ">(" << V(fs(u)) << ", " << V(ft(u))
+                  << ", fi);\n";
+                if (fd(u) != 0u)
+                    upperWrite = "NativeLean::write<" + std::to_string(dest) + "u>(" + V(fd(u)) + ", ur" + std::to_string(i) + ");";
+                break;
+            case NL::kUpperFtoi:
+            case NL::kUpperItof:
+            case NL::kUpperAbs:
+                if (ui[i].kind == NL::kUpperFtoi)
+                    c << "                const __m128 ur" << i << " = NativeLean::ftoi<" << H(u) << ", " << unsigned(lp[i].known) << "u>("
+                      << V(fs(u)) << ");\n";
+                else if (ui[i].kind == NL::kUpperItof)
+                    c << "                const __m128 ur" << i << " = NativeLean::itof<" << H(u) << ">(" << V(fs(u)) << ");\n";
+                else
+                    c << "                const __m128 ur" << i << " = NativeLean::abs<" << unsigned(lp[i].known) << "u>(" << V(fs(u))
+                      << ");\n";
+                if (ft(u) != 0u)
+                    upperWrite = "NativeLean::write<" + std::to_string(dest) + "u>(" + V(ft(u)) + ", ur" + std::to_string(i) + ");";
+                break;
+            case NL::kUpperClip:
+                // queueClip: the working clip flag shifts at issue.
+                c << "                wc = ((wc << 6) | (NativeLean::clipBits(" << V(fs(u)) << ", " << V(ft(u))
+                  << ") & 0x3Fu)) & 0xFFFFFFu;\n"
+                  << "                const uint32_t clip" << i << " = wc;\n";
+                break;
+            default:
+                break;
+            }
+            // Lower.
+            const auto viW = [&](uint32_t r, const std::string &e)
+            {
+                if (r != 0u)
+                    c << "                " << I(r) << " = NativeLean::vi16(" << e << ");\n";
+            };
+            const auto addrCheck = [&](const std::string &a)
+            {
+                for (size_t k = 0; k < i; ++k)
+                    if (storeAt[k] != SIZE_MAX)
+                        c << "                    NativeLean::checkStore(guard, st" << storeAt[k] << ", " << a << ", 0x" << std::hex
+                          << (1u << (i % 32u)) << std::dec << "u);\n";
+            };
+            const std::string macSrc = [&]
+            {
+                const long k = latestDue(fmacQ, i);
+                return k >= 0 ? "mac" + std::to_string(k) : "NativeLean::macAt(vu, c0 + " + std::to_string(i) + "u)";
+            }();
+            const std::string clipSrc = [&]
+            {
+                const long k = latestDue(clipQ, i);
+                return k >= 0 ? "clip" + std::to_string(k) : "NativeLean::clipAt(vu, c0 + " + std::to_string(i) + "u)";
+            }();
+            const std::string imm24 = H(l & 0xFFFFFFu);
+            switch (lk[i])
+            {
+            case NL::kLowerLq:
+            case NL::kLowerIlw:
+                c << "                {\n                    const uint32_t a = NativeLean::offsetAddress<" << H(l) << ">(" << I(vis(l))
+                  << ", frame.dataSize);\n";
+                addrCheck("a");
+                if (lk[i] == NL::kLowerLq && ft(l) != 0u)
+                    c << "                    NativeLean::lq<" << H(l) << ">(" << V(ft(l)) << ", a, frame);\n";
+                if (lk[i] == NL::kLowerIlw && vit(l) != 0u)
+                    c << "                    NativeLean::ilw<" << H(l) << ">(" << I(vit(l)) << ", a, frame);\n";
+                c << "                }\n";
+                break;
+            case NL::kLowerLqi:
+                c << "                {\n                    const uint32_t a = NativeLean::postAddress(" << I(vis(l)) << ", frame.dataSize);\n";
+                addrCheck("a");
+                if (ft(l) != 0u)
+                    c << "                    NativeLean::lq<" << H(l) << ">(" << V(ft(l)) << ", a, frame);\n";
+                c << "                }\n";
+                viW(vis(l), I(vis(l)) + " + 1");
+                break;
+            case NL::kLowerSq:
+                c << "                NativeLean::sq<" << H(l) << ">(st" << storeAt[i] << ", " << V(fs(l))
+                  << ", NativeLean::offsetAddress<" << H(l) << ">(" << I(vit(l)) << ", frame.dataSize), frame);\n";
+                break;
+            case NL::kLowerSqi:
+                c << "                NativeLean::sq<" << H(l) << ">(st" << storeAt[i] << ", " << V(fs(l)) << ", NativeLean::postAddress("
+                  << I(vit(l)) << ", frame.dataSize), frame);\n";
+                viW(vit(l), I(vit(l)) + " + 1");
+                break;
+            case NL::kLowerIsw:
+                c << "                NativeLean::isw<" << H(l) << ">(st" << storeAt[i] << ", " << I(vit(l))
+                  << ", NativeLean::offsetAddress<" << H(l) << ">(" << I(vis(l)) << ", frame.dataSize), frame);\n";
+                break;
+            case NL::kLowerIaddiu:
+                viW(vit(l), I(vis(l)) + " + NativeLean::imm15(" + H(l) + ")");
+                break;
+            case NL::kLowerIsubiu:
+                viW(vit(l), I(vis(l)) + " - NativeLean::imm15(" + H(l) + ")");
+                break;
+            case NL::kLowerIadd: viW(vid(l), I(vis(l)) + " + " + I(vit(l))); break;
+            case NL::kLowerIsub: viW(vid(l), I(vis(l)) + " - " + I(vit(l))); break;
+            case NL::kLowerIaddi: viW(vit(l), I(vis(l)) + " + NativeLean::imm5(" + H(l) + ")"); break;
+            case NL::kLowerIand: viW(vid(l), I(vis(l)) + " & " + I(vit(l))); break;
+            case NL::kLowerIor: viW(vid(l), I(vis(l)) + " | " + I(vit(l))); break;
+            case NL::kLowerMove:
+                if (ft(l) != 0u)
+                    c << "                NativeLean::write<" << ((l >> 21) & 0xFu) << "u>(" << V(ft(l)) << ", " << V(fs(l)) << ");\n";
+                break;
+            case NL::kLowerMr32:
+                if (ft(l) != 0u)
+                    c << "                NativeLean::write<" << ((l >> 21) & 0xFu) << "u>(" << V(ft(l)) << ", NativeLean::mr32(" << V(fs(l))
+                      << "));\n";
+                break;
+            case NL::kLowerMtir: viW(vit(l), "NativeLean::mtir(" + V(fs(l)) + ", " + std::to_string((l >> 21) & 0x3u) + "u)"); break;
+            case NL::kLowerMfir:
+                if (ft(l) != 0u)
+                    c << "                NativeLean::write<" << ((l >> 21) & 0xFu) << "u>(" << V(ft(l)) << ", NativeLean::mfir(" << I(vis(l))
+                      << "));\n";
+                break;
+            case NL::kLowerDiv:
+            case NL::kLowerSqrt:
+            case NL::kLowerRsqrt:
+                c << "                const NativeLean::FdivResult fd" << i << " = NativeLean::fdiv<" << H(l) << ">(vu, " << V(fs(l)) << ", "
+                  << V(ft(l)) << ");\n";
+                break;
+            case NL::kLowerFmeq:
+                viW(vit(l), "((" + macSrc + " & 0xFFFFu) == static_cast<uint32_t>(static_cast<uint16_t>(" + I(vis(l)) + "))) ? 1 : 0");
+                break;
+            case NL::kLowerFmand:
+                viW(vit(l), "static_cast<int32_t>(" + macSrc + " & static_cast<uint32_t>(static_cast<uint16_t>(" + I(vis(l)) + ")))");
+                break;
+            case NL::kLowerFmor:
+                viW(vit(l), "static_cast<int32_t>(" + macSrc + " | static_cast<uint32_t>(static_cast<uint16_t>(" + I(vis(l)) + ")))");
+                break;
+            case NL::kLowerFceq: viW(1u, "((" + clipSrc + " & 0xFFFFFFu) == " + imm24 + ") ? 1 : 0"); break;
+            case NL::kLowerFcand: viW(1u, "((" + clipSrc + " & " + imm24 + ") != 0u) ? 1 : 0"); break;
+            case NL::kLowerFcor: viW(1u, "((" + clipSrc + " | " + imm24 + ") == 0xFFFFFFu) ? 1 : 0"); break;
+            case NL::kLowerFcget: viW(vit(l), "static_cast<int32_t>(" + clipSrc + " & 0x0FFFu)"); break;
+            default:
+                break;
+            }
+            if (!upperWrite.empty())
+                c << "                " << upperWrite << "\n";
+            if (ibit[i])
+            {
+                // execPairWith: I = normalizeOperand(the lower word as a float).
+                c << "                {\n                    const uint32_t b = " << H(l) << ";\n                    float t;\n"
+                  << "                    std::memcpy(&t, &b, sizeof(t));\n                    fi = NativeLean::normScalar(t);\n"
+                  << "                }\n";
+            }
+        }
+        // Commit.
+        c << "                if (guard == 0u) [[likely]]\n                {\n                    NativeLean::countRun(vu);\n";
+        for (uint32_t r : vfWritten)
+            c << "                    _mm_storeu_ps(NativeLean::vf(vu, " << r << "u), " << V(r) << ");\n";
+        for (uint32_t r : viWritten)
+            c << "                    NativeLean::vi(vu)[" << r << "] = " << I(r) << ";\n";
+        if (accWritten)
+            c << "                    _mm_storeu_ps(NativeLean::acc(vu), vacc);\n";
+        if (iWritten)
+            c << "                    NativeLean::iReg(vu) = fi;\n";
+        c << "                    NativeLean::commitBegin(vu, c0 + " << n << "u);\n";
+        for (size_t k = 0; k < stores; ++k)
+            c << "                    NativeLean::commitStore(vu, st" << k << ");\n";
+        if (lastDueFmac >= 0)
+            c << "                    NativeLean::applyFmacFlags(vu, mac" << lastDueFmac << ", st" << lastDueFmac << "s);\n";
+        if (lastDueClip >= 0)
+            c << "                    NativeLean::applyClip(vu, clip" << lastDueClip << ");\n";
+        for (size_t k = 0; k < n; ++k)
+        {
+            if (k + 4u <= n)
+                continue;
+            if (fmacQ[k])
+                c << "                    NativeLean::queueFmacFlags(vu, c0 + " << (k + 4u) << "u, mac" << k << ", st" << k << "s);\n";
+            else if (clipQ[k])
+                c << "                    NativeLean::queueClip(vu, c0 + " << (k + 4u) << "u, clip" << k << ");\n";
+        }
+        if (anyClip)
+            c << "                    NativeLean::setWorkingClip(vu, wc);\n";
+        if (fdivPairs.empty())
+            c << "                    if (fdv.valid && fdv.readyCycle <= c0 + " << n << "u)\n"
+              << "                        NativeLean::commitQ(vu, fdv.value, fdv.statusDi);\n";
+        else
+        {
+            // (a body FDIV waited for the earlier result: the entry check)
+            c << "                    if (fdv.valid)\n                        NativeLean::commitQ(vu, fdv.value, fdv.statusDi);\n";
+            for (size_t k : fdivPairs)
+            {
+                if (k + NL::fdivLatency(lk[k]) <= n)
+                    c << "                    NativeLean::commitQ(vu, fd" << k << ".value, fd" << k << ".statusDi);\n";
+                else
+                    c << "                    NativeLean::pendQ(vu, c0 + " << (k + NL::fdivLatency(lk[k])) << "u, fd" << k << ".value, fd" << k
+                      << ".statusDi);\n";
+            }
+        }
+        c << "                    NativeLean::commitEnd(vu, " << H(lp[n - 1].upper) << ");\n";
+        if (branchViReg >= 0)
+            c << "                    NativeLean::recordBranchVi(vu, " << branchViReg << "u, viBackup);\n";
+        for (size_t i = 0; i < n; ++i)
+            c << "                    issue[" << i << "] = c0 + " << i << "u;\n";
+        c << "                    goto lean_done;\n                }\n                NativeLean::countGuard(vu, 0x" << std::hex << block.pc
+          << std::dec << "u, guard);\n"
+          << "            }\n            else\n                NativeLean::countRejected(vu);\n        }\n#endif\n";
+        return c.str();
+    };
     size_t b = 0;
     for (const auto &[key, block] : blocks)
     {
@@ -1003,6 +1447,10 @@ int main(int argc, char **argv)
         for (uint32_t c = 0; c < 4u; ++c)
             knownVf[0][c] = true;
         fb << "        [[maybe_unused]] uint64_t issue[" << (count - 1) << "];\n";
+        // The lean body (findings/56) goes here, once the loop below has
+        // worked out what it needs of each pair.
+        const std::string leanAt = fb.str();
+        std::vector<LeanPair> leanPairs;
         for (size_t i = 0; i + 1 < count; ++i)
         {
             const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
@@ -1185,6 +1633,7 @@ int main(int argc, char **argv)
                     knownAcc[c] = form.arith;
             for (uint32_t c = 0; c < 4u; ++c)
                 knownVf[0][c] = true; // VF0 is reset to (0, 0, 0, 1) after a write
+            leanPairs.push_back({lower, upper, static_cast<uint8_t>(knownNormal & 0x7u), u0, u1, l0, l1, acc, vi, extra});
             char masks[192];
             std::snprintf(masks, sizeof(masks), ", 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, BEN10_VU1_ELIDE(%s), %s, %s, %s", u0, u1, l0,
                           l1, vi, acc, elide[i] ? "true" : "false", zeroWrite ? "true" : "false", resetBranch ? "true" : "false",
@@ -1210,6 +1659,14 @@ int main(int argc, char **argv)
                 fb << "            return Result::Break;\n";
             if (writes)
                 fb << "        issue[" << i << "] = Native::lastIssueCycle(vu);\n";
+        }
+        // The lean body, if the block qualifies (findings/56).
+        const std::string leanCode = emitLean(block, count, bid, selfLoop, leanPairs);
+        if (!leanCode.empty())
+        {
+            ++leanBlocks;
+            leanBodyPairs += count - 1;
+            fb << "#if BEN10_VU1_LEAN_ON\n    lean_done:;\n#endif\n";
         }
         // What the body leaves in m_*Ready: each lane's latest write; and the
         // pending mark: the in-flight writes (a ready cycle or pending mark
@@ -1255,7 +1712,12 @@ int main(int argc, char **argv)
                   << r.latency << "u, " << (r.pending ? 1 : 0) << "u}, ";
             o << "};\n";
         }
-        o << fb.str();
+        {
+            std::string body = fb.str();
+            if (!leanCode.empty())
+                body.insert(leanAt.size(), leanCode);
+            o << body;
+        }
         // The last pair: the run loop's checks, then the ordinary step.
         {
             const size_t i = count - 1;
@@ -1323,8 +1785,13 @@ int main(int argc, char **argv)
         head << "// Generated by tools/vu1_translate from the game's ELF: do not edit, do not version.\n"
                 "// Translated blocks (findings/21 s.24).\n"
                 "#include \"vu/vu1_native.h\"\n"
+                "#include \"vu/vu1_lean.h\"\n"
                 "#include \"vu/core/vu_core_lower_inl.h\"\n\n"
                 "using ben10::vu::Core;\nusing ben10::vu::Native;\nusing ben10::vu::NativeLower;\n\n"
+                "// Lean block bodies (findings/56): x86-64, with the inline executors.\n"
+                "#if BEN10_VU1_LEAN && !(defined(_MSC_VER) && !defined(__clang__))\n"
+                "#define BEN10_VU1_LEAN_ON 1\nusing ben10::vu::NativeLean;\n"
+                "#else\n#define BEN10_VU1_LEAN_ON 0\n#endif\n\n"
                 "// The block bodies run each pair's upper and lower instruction inline\n"
                 "// (findings/21 s.30); MSVC calls the shared per-word functions instead,\n"
                 "// which keeps its memory per file within bounds (findings/19 s.11).\n"
@@ -1403,6 +1870,9 @@ int main(int argc, char **argv)
     std::printf("vu1_translate: %zu block body pairs with operands known to be normalised\n", knownNormalPairs);
     std::printf("vu1_translate: %zu blocks run their delay slot pair, %zu of them loop back to their start\n", delayBlocks,
                 selfLoopBlocks);
+    std::printf("vu1_translate: %zu blocks with a lean body (findings/56), %zu body pairs\n", leanBlocks, leanBodyPairs);
+    for (const auto &[why, blocksNot] : leanNot)
+        std::printf("vu1_translate:   no lean body (%s): %zu blocks\n", why.c_str(), blocksNot);
     std::printf("vu1_translate: %zu overlay entries, %zu distinct pairs (%zu also valid on VU0), %zu upper and %zu lower words, "
                 "%zu blocks of %zu pairs (%zu with flag results left out, %zu body pairs without the VF0/VI0 reset) -> %s\n",
                 entries.size(), n, vu0Pairs, upperFile.size(), lowerFile.size(), blocks.size(), blockPairs, elidedPairs,

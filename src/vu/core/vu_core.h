@@ -199,6 +199,13 @@ public:
         std::atomic<uint64_t> interpretedNoTable{0};
         std::atomic<uint64_t> interpretedNoPair{0};
         std::atomic<uint64_t> nativeCalls{0};
+        // Lean block bodies (findings/56): run, not entered (the state at
+        // entry is one they do not model), and run but given up (a lane
+        // outside the FMAC fast path, a load from a stored qword) so that
+        // the exact body ran instead.
+        std::atomic<uint64_t> leanBlocks{0};
+        std::atomic<uint64_t> leanRejected{0};
+        std::atomic<uint64_t> leanGuard{0};
         std::array<std::atomic<uint32_t>, 0x4000u / 8u> interpretedAt{};
     };
     const NativeCoverage &nativeCoverage() const { return m_coverage; }
@@ -206,6 +213,7 @@ public:
 private:
     friend struct Native;
     friend struct NativeLower;
+    friend struct NativeLean;
 
     // One queued flag result. Compact (findings/20 s.28): the issue cycle is
     // readyCycle - kFmacLatency (every entry has that latency), the status
@@ -492,6 +500,10 @@ private:
     // Calls into translated code in the current run, added to
     // m_coverage.nativeCalls when the run ends (one atomic store per run).
     uint64_t m_runNativeCalls = 0;
+    // The same for the lean block counters (NativeCoverage::lean*).
+    uint64_t m_runLeanBlocks = 0;
+    uint64_t m_runLeanRejected = 0;
+    uint64_t m_runLeanGuard = 0;
     void noteInterpretedPair(bool noPair) noexcept;
 
     InstructionUsage decodeUpperUsage(uint32_t upper) const;

@@ -1344,6 +1344,17 @@ void Core::run(uint8_t *vuCode, uint32_t codeSize,
                                      std::memory_order_relaxed);
         m_runNativeCalls = 0u;
     }
+    if ((m_runLeanBlocks | m_runLeanRejected | m_runLeanGuard) != 0u)
+    {
+        const auto add = [](std::atomic<uint64_t> &counter, uint64_t &run)
+        {
+            counter.store(counter.load(std::memory_order_relaxed) + run, std::memory_order_relaxed);
+            run = 0u;
+        };
+        add(m_coverage.leanBlocks, m_runLeanBlocks);
+        add(m_coverage.leanRejected, m_runLeanRejected);
+        add(m_coverage.leanGuard, m_runLeanGuard);
+    }
     if (useVuRounding && previousRoundingMode != -1)
         std::fesetround(previousRoundingMode);
 }

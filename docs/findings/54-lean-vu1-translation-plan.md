@@ -124,4 +124,7 @@ set, the four hot loops among them, and none of the four stalls inside its
 body. Profiling them for step 2 also found two host stalls in the exact
 model's code (denormal assists, failed store forwarding), fixed in
 findings/55 s.2.
-
+Step 2 is done (findings/56), for the loop blocks, with stores, flags and
+FDIV included (steps 3-4 except PATH1 in flight): exact, but measured no
+faster, because the exact FMAC checks, not the per-pair machinery, take
+the time. The estimate in s.3 does not hold for an exact translation.

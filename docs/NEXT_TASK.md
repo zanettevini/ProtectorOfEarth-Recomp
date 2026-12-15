@@ -20,8 +20,11 @@ VU1 translation, planned in findings/54 (the timing the hot loops depend
 on is modelled at build time, not dropped): step 1, the translator's
 lean-block analysis, is done (findings/55: the four hot loops qualify);
 two host stalls in the hot blocks fixed on the way (about 18% fewer
-samples there, to be measured on Windows). Next: step 2, lean code for
-the FMAC, integer and load instructions.
+samples there, to be measured on Windows). Step 2 (findings/56) built
+lean bodies for the loop blocks: exact, but no faster (the FMAC checks are
+the cost), so they are off. Open decision: an optional non-exact VU math
+mode (1.6x in those blocks), or cheaper exact checks, or other
+bottlenecks first (a Windows profile of the latest build).
 
 **60 fps** ([findings/35](findings/35-frame-rate.md)): `BEN10_60FPS=1`.
 Works on Windows since patch 0097: 60 fps in menus and quiet parts, the
