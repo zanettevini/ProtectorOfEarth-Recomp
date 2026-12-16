@@ -6,7 +6,7 @@ machine from their own disc and starts it.
 
 | File | What |
 |---|---|
-| `src/main.cpp` | the window (SDL3's 2D renderer, Dear ImGui) and `--setup`/`--check` without a window |
+| `src/main.cpp` | the window (SDL3's 2D renderer, Dear ImGui) and `--setup`/`--check`/`--play` without a window |
 | `src/setup.h`, `setup.cpp` | the work, on a worker thread: the disc, the build tools, the source, the build, the game; the install folder's layout is in `setup.h` |
 | `src/iso9660.h`, `iso9660.cpp` | reads the disc image's files without mounting it |
 | `src/process.h`, `process.cpp` | runs git, winget, CMake and the game (Windows and POSIX) |
@@ -54,4 +54,6 @@ draft release for a `v*` tag.
 For tests, `BEN10_LAUNCHER_ROOT` chooses another install folder,
 `BEN10_LAUNCHER_BUILD_TYPE` and `BEN10_LAUNCHER_CMAKE_ARGS` change the
 build (Linux), and `ben10_launcher --setup <disc.iso> [--channel
-development]` runs the whole setup without a window.
+development]` runs the whole setup without a window; `--check` only
+detects what is there and `--play` starts the installed game (a shortcut
+can point at it).

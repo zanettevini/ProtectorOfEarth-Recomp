@@ -137,7 +137,8 @@ void loadFont(float size)
 
 // Without the window: ben10_launcher --setup <disc.iso> [--channel development]
 // does what the Install button does, printing the log, and exits with 0 when
-// the game is built; --check only detects. For scripts and tests.
+// the game is built; --check only detects; --play starts the game (for a
+// shortcut). For scripts and tests.
 int runWithoutWindow(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -149,7 +150,7 @@ int runWithoutWindow(int argc, char **argv)
     }
 #endif
     std::string iso, channel;
-    bool check = false;
+    bool check = false, play = false;
     for (int i = 1; i < argc; ++i)
     {
         const std::string a = argv[i];
@@ -159,6 +160,8 @@ int runWithoutWindow(int argc, char **argv)
             channel = argv[++i];
         else if (a == "--check")
             check = true;
+        else if (a == "--play")
+            play = true;
     }
     Setup setup;
     size_t index = 0;
@@ -183,7 +186,19 @@ int runWithoutWindow(int argc, char **argv)
         setup.setChannel(channel);
         wait();
     }
-    if (!check)
+    if (play)
+    {
+        const Setup::Snapshot s = setup.snapshot();
+        if (!(s.discReady && s.toolsReady && s.sourceReady && s.built))
+        {
+            std::printf("error: the game is not installed yet: start the launcher and press Install\n");
+            return 1;
+        }
+        const bool started = setup.play();
+        drain();
+        return started ? 0 : 1;
+    }
+    if (!check && !play)
     {
         if (!iso.empty() && !setup.snapshot().discReady)
         {
@@ -204,7 +219,7 @@ int runWithoutWindow(int argc, char **argv)
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; ++i)
-        if (std::string(argv[i]) == "--setup" || std::string(argv[i]) == "--check")
+        if (std::string(argv[i]) == "--setup" || std::string(argv[i]) == "--check" || std::string(argv[i]) == "--play")
             return runWithoutWindow(argc, argv);
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
