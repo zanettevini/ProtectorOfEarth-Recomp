@@ -436,7 +436,7 @@ int main(int argc, char **argv)
         {
             int channel = s.channel == "release" ? 0 : 1;
             ImGui::BeginDisabled(s.busy);
-            ImGui::SetNextItemWidth(260.0f);
+            ImGui::SetNextItemWidth(ImGui::CalcTextSize("Development (newest changes)").x + ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2.0f);
             if (ImGui::Combo("Channel", &channel, "Release (tested)\0Development (newest changes)\0"))
                 setup.setChannel(channel == 0 ? "release" : "development");
             ImGui::EndDisabled();
