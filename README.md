@@ -95,9 +95,13 @@ The game's code is already translated to C++. What is still emulated is the **PS
 Not counted: 42 EE kernel syscalls (threads, semaphores, interrupts), already translated 1:1 by the runtime; not used by the game (measured): IPU / MPEG.
 <!-- native-progress:end -->
 
+## 📥 Installing
+
+On Windows, the **launcher** does everything: download it from the [Releases](https://github.com/zanettevini/ProtectorOfEarth-Recomp/releases) page, unzip it in a folder of its own, start `ben10_launcher.exe`, choose your `.iso` and press **Install**. It checks your disc, copies the game's files, installs the build tools (Git, Python, Visual Studio 2022 Build Tools, through winget), downloads this source and builds the game on your computer, then **Play** starts it. The first setup takes 20 to 60 minutes and about 20 GB of disk; your saves stay in the launcher's `game/saves` folder. The game's options are inside the game (**PC Settings** in the pause and options menus). More in [launcher/README.txt](launcher/README.txt).
+
 ## 🛠️ Building
 
-The full walkthrough, Windows and Linux, is in **[Building](docs/01-building.md)**. You need CMake 3.21+, Ninja, Python 3, Git, a C++20 compiler (Visual Studio 2022 or GCC 13+/Clang) and, to analyse the executable, Ghidra 12.1 with JDK 21. CMake downloads the rest (SDL3, paraLLEl-GS, Granite...) at pinned versions. To run the game: a GPU with a Vulkan driver (without one, the CPU draws, more slowly).
+The full walkthrough, Windows and Linux, is in **[Building](docs/01-building.md)**. You need CMake 3.21+, Ninja, Python 3, Git and a C++20 compiler (Visual Studio 2022 or GCC 13+/Clang); the game's function list is in the repository ([data/](data/README.md)), so Ghidra is only needed to make it again. CMake downloads the rest (SDL3, paraLLEl-GS, Granite...) at pinned versions. To run the game: a GPU with a Vulkan driver (without one, the CPU draws, more slowly).
 
 <details>
 <summary><b>Build commands</b></summary>
@@ -107,9 +111,9 @@ The full walkthrough, Windows and Linux, is in **[Building](docs/01-building.md)
 git clone --recursive https://github.com/zanettevini/ProtectorOfEarth-Recomp.git
 cd ProtectorOfEarth-Recomp
 
-# 1. the executable from YOUR disc in game/ (Windows: tools/collect_disc.ps1)
-# 2. the function list, from Ghidra (headless)
-tools/ghidra_analyze.sh             # Windows: tools/ghidra_analyze.ps1
+# 1. the files from YOUR disc in game/ (Windows: tools/collect_disc.ps1)
+# 2. the function list is in data/functions.csv (Ghidra only to make it again:
+#    tools/ghidra_analyze.sh, Windows: tools/ghidra_analyze.ps1)
 
 # 3. configure (applies patches/ps2recomp by itself), translate, build
 cmake --preset linux-debug
@@ -134,13 +138,15 @@ CMakeLists.txt           builds the port (generated code + PS2Recomp runtime + s
 src/                     the port's own native code
 tests/                   automated tests (GoogleTest): EE instructions end to end
 tools/                   disc collection, executable analysis, Ghidra, progress board
+launcher/                the launcher a release ships: builds the port from your disc and starts it
+data/                    the game's function list (names and addresses, from Ghidra)
 patches/ps2recomp/       our fixes to PS2Recomp (applied to the submodule by CMake)
 docs/                    guides, project status and the findings about the game
 thirdparty/PS2Recomp     the recompiler + runtime (git submodule, pinned)
 
 # made on your machine, never committed:
 *.iso, game/             your disc and the files taken from it
-generated/               the generated C++ and the Ghidra analysis (it is the game's code)
+generated/               the generated C++ and the Ghidra project (it is the game's code)
 out/, logs/, user/       builds, logs, your local test files
 (your saves are in game/saves/)
 ```

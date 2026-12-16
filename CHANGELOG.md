@@ -1,0 +1,39 @@
+# Changelog
+
+## 0.1.0 (unreleased): the first preview
+
+The first release, as a setup kit (decision D20): the launcher builds the
+port on the player's computer from their own disc. No game code or data is
+in the download.
+
+### What works
+
+- The game from its boot movies and menus into the levels: the first
+  levels played to the end on Windows; it has not been played through to
+  the end yet (please report how far you get).
+- **The port's own Vulkan renderer** (D19): the game's triangles drawn at
+  up to several times the PS2's 640x448, with anti-aliasing, sharper
+  textures, full colour and no anti-flicker blur as options; borderless
+  fullscreen with F11, any window size.
+- **Widescreen** (the game's own 16:9 mode) and **60 fps** in the levels
+  (falls back to 30 where the PC cannot keep up), as options.
+- **PC Settings** inside the game's pause and options menus; most options
+  change while playing.
+- **Controllers**: keyboard and any gamepad (SDL3), vibration, two-player
+  co-op with a second gamepad.
+- **Sound** from the port's own SPU2 model and native audio modules, with
+  reverb; the Bink movies with picture and sound.
+- **Saves** as memory-card folders in `game/saves`.
+- **The launcher**: checks the disc image, installs the build tools,
+  downloads and builds the source, starts the game, updates it; one log
+  per session in `logs/`.
+
+### Known issues
+
+See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md). The main ones:
+
+- Fights with many effects (powers, explosions) can drop below 60 fps
+  with the 60 fps option (B28): the VU1 work is the limit.
+- Windows only for the launcher; Linux players build by hand
+  ([docs/01-building.md](docs/01-building.md)).
+- Only the USA disc (SLUS-21661, version 1.01) is supported.

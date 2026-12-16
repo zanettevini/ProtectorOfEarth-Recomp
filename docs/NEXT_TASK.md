@@ -2,6 +2,16 @@
 
 ## For the agent
 
+**Release 0.1.0 by 2026-12-20 (the maintainer's plan, 2026-12-16).** A
+setup kit (decision D20): the launcher (`launcher/`) builds the port from
+the player's disc. Done: the function list versioned (`data/`), the
+launcher (disc, tools through winget, source, build, play, updates), the
+release workflow (`.github/workflows/launcher.yml`), README and
+CHANGELOG. To do: the launcher run end to end on Windows by the
+maintainer (a MinGW build was sent for it); the Windows confirmations of
+B27/B29 and the playthrough logs; then VERSION.txt to 0.1.0, the tag
+v0.1.0, the draft release checked and published.
+
 **Playable from start to end (the maintainer's goal, 2026-12-13).** The
 first run to the Area 51 boss had no crash or freeze until the boss,
 which froze the PC: the native renderer's render targets filled the

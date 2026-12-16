@@ -13,7 +13,11 @@
 # Full step by step: docs/01-building.md.
 
 cmake_minimum_required(VERSION 3.21)
-project(ProtectorOfEarthRecomp VERSION 0.0.1 LANGUAGES C CXX)
+# The version is VERSION.txt's, shared with the launcher (launcher/,
+# decision D20), which builds the tag v<version>.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION.txt" BEN10_VERSION)
+string(STRIP "${BEN10_VERSION}" BEN10_VERSION)
+project(ProtectorOfEarthRecomp VERSION ${BEN10_VERSION} LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
