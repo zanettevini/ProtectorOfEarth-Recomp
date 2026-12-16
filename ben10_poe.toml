@@ -10,16 +10,16 @@
 # Where the files come from:
 #   game/SLUS_216.61                 the ELF from YOUR disc
 #                                    (tools/collect_disc.ps1). Never versioned.
-#   generated/ghidra/functions.csv   function list exported from Ghidra
+#   data/functions.csv               function list exported from Ghidra
 #                                    (tools/ghidra_analyze.sh / .ps1,
-#                                    docs/findings/12). Derived from the game
-#                                    binary: never versioned.
+#                                    docs/findings/12): names and addresses
+#                                    only, versioned since decision D21.
 #   generated/default/               the generated C++. It is the game's code,
 #                                    translated: never versioned.
 
 [general]
 input = "game/SLUS_216.61"
-ghidra_output = "generated/ghidra/functions.csv"
+ghidra_output = "data/functions.csv"
 output = "generated/default"
 
 # One .cpp file per function. With a single file, the compiler would need

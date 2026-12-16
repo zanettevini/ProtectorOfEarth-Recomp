@@ -20,9 +20,13 @@ and compile.
 | Ninja | any recent | the build generator |
 | Python | 3.10+ | tools and test generation |
 | C++20 compiler | Windows: Visual Studio 2022 (or just its "Build Tools"), with "Desktop development with C++"; Linux: GCC 13+ or Clang 17+ | |
-| JDK | 21 (Eclipse Temurin, for example) | Ghidra |
-| Ghidra | 12.1.x | the function list |
-| ghidra-emotionengine-reloaded | the same version as Ghidra | PS2 CPU support in Ghidra |
+| JDK | 21 (Eclipse Temurin, for example) | Ghidra (only to make the function list again, s.4) |
+| Ghidra | 12.1.x | the function list (only to make it again) |
+| ghidra-emotionengine-reloaded | the same version as Ghidra | PS2 CPU support in Ghidra (only to make the function list again) |
+
+Players do not need any of this by hand: the launcher (`launcher/`,
+decision D20) installs Git, Python and the Visual Studio Build Tools and
+builds the game for them.
 
 Linux (Ubuntu/Debian): the libraries SDL3 needs for the window, the
 gamepads and the sound (SDL3 is downloaded and built by CMake; findings/38):
@@ -89,6 +93,11 @@ bsdtar -xf /path/to/game.iso -C game
 The recompiler needs to know where each function starts and ends; the
 executable has no symbols. Ghidra finds them, and a script of ours names the
 1,586 functions of the game's script API (docs/findings/12).
+
+**The list is in the repository** (`data/functions.csv`, decision D20): a
+normal build skips this step. Run the analysis again only after changing
+`tools/ghidra_scripts/`, then copy `generated/ghidra/functions.csv` to
+`data/functions.csv` in the same commit.
 
 Put the zip of the ghidra-emotionengine-reloaded extension in
 `<Ghidra>/Extensions/Ghidra/` (the script installs it from there).

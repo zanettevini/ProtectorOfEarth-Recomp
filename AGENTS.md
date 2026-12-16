@@ -50,6 +50,10 @@ only the project's own code, notes and art.
   the Ghidra analysis), `out/`, `user/`, `logs/`, raw captures (`*.gs`,
   `*.p2s`, `*.ppm`). They are gitignored: never force-add them, never weaken
   `.gitignore`.
+- The one exception: `data/functions.csv`, the function list (names and
+  addresses only, no code), versioned so a build needs no Ghidra (decision
+  D20). Refresh it from `generated/ghidra/functions.csv` after a new
+  analysis.
 - Never copy game content into tracked files: textures, models, audio, text,
   the contents of `GAME.DIR`/`GAME.WAD`, VU microprograms, disassembly
   listings longer than a few illustrative lines. **Describe it, don't paste

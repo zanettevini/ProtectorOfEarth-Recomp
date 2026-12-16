@@ -376,3 +376,25 @@ Each decision: what, why, alternatives, and status
   half-pixel shifts when scaled (PCSX2 has many per-game fixes for this);
   the copies of s.4 are full-screen sprites aligned to pixels, which may
   need a special case (copy the render target directly).
+
+## D20. Releases are a setup kit: a launcher builds the port from the player's disc
+
+- **Date**: 2026-12-16. **Decided by**: the maintainer.
+- **What**: a release is the source at a tag plus a launcher
+  (`launcher/`, C++ with SDL3, Windows first). The launcher reads the
+  player's own disc image, checks it and takes the files the port needs,
+  installs the build tools (Git, Python, Visual Studio Build Tools with
+  clang-cl, through winget), downloads the source of the release, builds
+  it and starts the game; it also updates and rebuilds. No release
+  contains the game's code or data: the recompiled code is made on the
+  player's machine, as the README has always said.
+- **The function list is versioned** (`data/functions.csv`): the names
+  and addresses Ghidra found (findings/12), no code and no bytes of the
+  game. Without it every player would need Java, Ghidra and its PS2
+  extension and several minutes of analysis before the build. AGENTS.md
+  s.2 lists it as the one exception to "nothing derived from the game".
+- **Instead of**: a prebuilt executable (it would contain the game's
+  translated code); a plain build script (needs the tools installed by
+  hand); an existing third-party launcher framework (depends on another
+  project in beta).
+
