@@ -1,0 +1,52 @@
+Protector of Earth Recomp - launcher
+=====================================
+
+An unofficial native PC port of Ben 10: Protector of Earth (PlayStation 2).
+This download has no part of the game in it. The launcher builds the port
+on your computer from YOUR OWN copy of the game.
+
+You need
+--------
+- Windows 10 or 11, 64-bit, with an internet connection for the setup.
+- Your disc of Ben 10: Protector of Earth, USA version (SLUS-21661), as a
+  .iso image (a dump of your own disc). Other regions are not supported.
+- About 20 GB of free disk space (the build tools included), and 20 to 60
+  minutes for the first setup.
+- A graphics card with Vulkan 1.3 drivers.
+
+How to install
+--------------
+1. Unzip this folder where you want the game to live (for example
+   C:\Games\ProtectorOfEarthRecomp). Everything stays in this folder.
+2. Start ben10_launcher.exe.
+3. Press "Choose .iso..." and pick your disc image. The launcher checks it
+   and copies the game's files into the "game" folder.
+4. Press "Install". The launcher installs what it needs to build the game
+   (Git, Python and Visual Studio 2022 Build Tools, through winget;
+   Windows asks for permission for Visual Studio), downloads the port's
+   source code and builds it. "Show details" shows what it is doing.
+5. Press "Play".
+
+The game's options (resolution, widescreen, 60 fps, controls) are inside
+the game: "PC Settings" in the pause and options menus.
+
+Folders
+-------
+game\saves   your saves (memory cards); keep a copy before updating
+logs         one log per game session, and setup.log
+source       the port's source code and its build
+
+Updates
+-------
+The launcher tells you when a new version is out. Download the new
+launcher, unzip it over this folder, start it and press "Install": your
+saves and the game's files are kept.
+
+Problems
+--------
+Send the newest file in "logs" (and logs\setup.log if the setup failed)
+with a description of what happened:
+https://github.com/zanettevini/ProtectorOfEarth-Recomp/issues
+
+Ben 10 and Protector of Earth belong to their owners. This project is not
+affiliated with them; it contains none of their code or data.

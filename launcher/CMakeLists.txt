@@ -1,0 +1,69 @@
+# launcher/CMakeLists.txt: the launcher (decision D20), a project of its own.
+#
+# The launcher is what a release ships: a small program with no game code in
+# it. It builds the port on the player's machine from their disc and starts
+# it (src/setup.h). It is built on its own, not as part of the game's build:
+#   cmake -S launcher -B out/build/launcher-app -G Ninja -DCMAKE_BUILD_TYPE=Release
+#   cmake --build out/build/launcher-app
+# SDL3 (zlib licence) and Dear ImGui (MIT) are downloaded at configure time,
+# at the same SDL3 release the game uses.
+
+cmake_minimum_required(VERSION 3.21)
+
+# The version is the project's (VERSION.txt): the launcher builds the source
+# at the tag v<version> on the release channel.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION.txt" LAUNCHER_VERSION)
+string(STRIP "${LAUNCHER_VERSION}" LAUNCHER_VERSION)
+project(ProtectorOfEarthLauncher VERSION ${LAUNCHER_VERSION} LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# The static C runtime with MSVC: the launcher runs before any Visual C++
+# runtime is installed (set before SDL so that it uses the same).
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+include(FetchContent)
+# One self-contained executable: SDL3 linked in.
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+# (as the game's build: X11 extensions many Linux systems lack)
+set(SDL_X11_XSCRNSAVER OFF CACHE BOOL "" FORCE)
+set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(launcher_sdl3
+    GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+    GIT_TAG        4efb4a0d95e8187a77f2574d197e6843e483c5bf # release-3.4.22, as the game
+    GIT_SHALLOW    FALSE)
+FetchContent_MakeAvailable(launcher_sdl3)
+FetchContent_Declare(launcher_imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG        01380c579715e62fb9a8d6ec0502c4ea83bfde6e # 1.92.9
+    GIT_SHALLOW    FALSE)
+FetchContent_MakeAvailable(launcher_imgui)
+
+set(IMGUI_DIR "${launcher_imgui_SOURCE_DIR}")
+add_executable(ben10_launcher WIN32
+    src/main.cpp
+    src/setup.cpp
+    src/process.cpp
+    src/iso9660.cpp
+    "${IMGUI_DIR}/imgui.cpp"
+    "${IMGUI_DIR}/imgui_draw.cpp"
+    "${IMGUI_DIR}/imgui_tables.cpp"
+    "${IMGUI_DIR}/imgui_widgets.cpp"
+    "${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp"
+    "${IMGUI_DIR}/backends/imgui_impl_sdlrenderer3.cpp")
+target_include_directories(ben10_launcher PRIVATE "${IMGUI_DIR}" "${IMGUI_DIR}/backends")
+target_compile_definitions(ben10_launcher PRIVATE LAUNCHER_VERSION="${LAUNCHER_VERSION}")
+target_link_libraries(ben10_launcher PRIVATE SDL3::SDL3-static)
+if(WIN32)
+    target_link_libraries(ben10_launcher PRIVATE shell32)
+    if(MINGW)
+        # No MinGW runtime DLLs next to the launcher.
+        target_link_options(ben10_launcher PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
+endif()

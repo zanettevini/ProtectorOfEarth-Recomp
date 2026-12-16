@@ -1,0 +1,1053 @@
+// setup.cpp: see setup.h.
+
+#include "setup.h"
+
+#include "iso9660.h"
+#include "sha1.h"
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <map>
+#include <regex>
+#include <sstream>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+#ifndef LAUNCHER_VERSION
+#define LAUNCHER_VERSION "0.0.0"
+#endif
+
+namespace fs = std::filesystem;
+
+namespace launcher
+{
+
+namespace
+{
+std::condition_variable g_wake;
+
+std::string trim(std::string s)
+{
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+        s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t'))
+        ++i;
+    return s.substr(i);
+}
+
+// "1.2.3" -> comparable triple; false if it is not a version.
+bool parseVersion(const std::string &s, int out[3])
+{
+    std::smatch m;
+    static const std::regex re(R"(v?(\d+)\.(\d+)\.(\d+))");
+    if (!std::regex_match(s, m, re))
+        return false;
+    for (int i = 0; i < 3; ++i)
+        out[i] = std::stoi(m[i + 1].str());
+    return true;
+}
+
+bool newer(const int a[3], const int b[3])
+{
+    for (int i = 0; i < 3; ++i)
+        if (a[i] != b[i])
+            return a[i] > b[i];
+    return false;
+}
+
+// Physical memory in GB, to choose how many compilers run at once (one
+// translated VU1 file once needed several GB, findings/19).
+double memoryGb()
+{
+#ifdef _WIN32
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    if (GlobalMemoryStatusEx(&m))
+        return double(m.ullTotalPhys) / (1024.0 * 1024.0 * 1024.0);
+    return 8.0;
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGE_SIZE);
+    return pages > 0 && size > 0 ? double(pages) * double(size) / (1024.0 * 1024.0 * 1024.0) : 8.0;
+#endif
+}
+
+std::string envOr(const char *name, const std::string &fallback)
+{
+    const char *v = std::getenv(name);
+    return v && *v ? std::string(v) : fallback;
+}
+
+// The SHA-1 of a file on disk ("" if it cannot be read).
+std::string fileSha1(const fs::path &p)
+{
+    std::ifstream f(p, std::ios::binary);
+    if (!f)
+        return {};
+    Sha1 h;
+    std::vector<char> buf(1 << 20);
+    while (f)
+    {
+        f.read(buf.data(), std::streamsize(buf.size()));
+        h.update(buf.data(), size_t(f.gcount()));
+    }
+    return h.hex();
+}
+
+// A Ninja progress line ("[12/345] Building CXX ...") as a fraction.
+bool ninjaProgress(const std::string &line, float &out)
+{
+    if (line.size() < 5 || line[0] != '[')
+        return false;
+    const size_t slash = line.find('/');
+    const size_t close = line.find(']');
+    if (slash == std::string::npos || close == std::string::npos || slash > close)
+        return false;
+    try
+    {
+        const double a = std::stod(line.substr(1, slash - 1));
+        const double b = std::stod(line.substr(slash + 1, close - slash - 1));
+        if (b <= 0)
+            return false;
+        out = float(a / b);
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+} // namespace
+
+// ---- Worker ------------------------------------------------------------------
+
+Setup::Setup() : m_root(executableFolder())
+{
+    // BEN10_LAUNCHER_ROOT: another install folder (tests).
+    m_root = envOr("BEN10_LAUNCHER_ROOT", m_root);
+    std::error_code ec;
+    fs::create_directories(pathFromUtf8(m_root) / "logs", ec);
+    loadState();
+    m_worker = std::thread([this]
+                           {
+                               for (;;)
+                               {
+                                   std::function<void()> job;
+                                   {
+                                       std::unique_lock<std::mutex> lock(m_mutex);
+                                       g_wake.wait(lock, [this] { return m_quit || !m_jobs.empty(); });
+                                       if (m_quit)
+                                           return;
+                                       job = std::move(m_jobs.front());
+                                       m_jobs.pop_front();
+                                       m_snap.busy = true;
+                                       m_snap.error.clear();
+                                   }
+                                   m_cancel = false;
+                                   job();
+                                   std::lock_guard<std::mutex> lock(m_mutex);
+                                   m_snap.busy = !m_jobs.empty();
+                                   m_snap.task.clear();
+                                   m_snap.progress = -1.0f;
+                               } });
+    refresh();
+}
+
+Setup::~Setup()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_quit = true;
+    }
+    m_cancel = true;
+    g_wake.notify_all();
+    m_worker.join();
+}
+
+void Setup::post(std::function<void()> job)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_jobs.push_back(std::move(job));
+        m_snap.busy = true;
+    }
+    g_wake.notify_all();
+}
+
+void Setup::log(const std::string &line)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_log.push_back(line);
+    if (m_log.size() > 20000)
+        m_log.erase(m_log.begin(), m_log.begin() + 5000);
+}
+
+void Setup::setTask(const std::string &task, float progress)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_snap.task = task;
+        m_snap.progress = progress;
+    }
+    if (!task.empty())
+        log("== " + task);
+}
+
+void Setup::fail(const std::string &why)
+{
+    log("FAILED: " + why);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_snap.error = why;
+}
+
+int Setup::run(const Command &cmd, const std::function<void(const std::string &)> &onLine)
+{
+    std::string shown;
+    for (const std::string &a : cmd.args)
+        shown += (shown.empty() ? "" : " ") + a;
+    log("> " + shown);
+    return runCommand(cmd, [&](const std::string &line)
+                      {
+                          log(line);
+                          if (onLine)
+                              onLine(line);
+                      },
+                      &m_cancel);
+}
+
+Setup::Snapshot Setup::snapshot()
+{
+    const bool running = m_game.alive();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_snap.running = running;
+    return m_snap;
+}
+
+Setup::Snapshot Setup::current()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_snap;
+}
+
+std::vector<std::string> Setup::logFrom(size_t &from)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (from > m_log.size())
+        from = 0;
+    std::vector<std::string> out(m_log.begin() + std::ptrdiff_t(from), m_log.end());
+    from = m_log.size();
+    return out;
+}
+
+// ---- State file ----------------------------------------------------------------
+
+void Setup::loadState()
+{
+    std::ifstream f(pathFromUtf8(m_root) / "launcher.ini");
+    std::string line;
+    m_snap.channel = "release";
+    while (std::getline(f, line))
+    {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
+        if (k == "disc")
+            m_snap.discPath = v;
+        else if (k == "channel" && (v == "release" || v == "development"))
+        {
+            m_snap.channel = v;
+            m_channelChosen = true;
+        }
+        else if (k == "built")
+            m_builtCommit = v;
+    }
+    m_snap.wantedRef = m_snap.channel == "release" ? std::string("v") + LAUNCHER_VERSION : "main";
+}
+
+void Setup::saveState()
+{
+    std::string disc, channel;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        disc = m_snap.discPath;
+        channel = m_snap.channel;
+    }
+    std::ofstream f(pathFromUtf8(m_root) / "launcher.ini");
+    f << "# Protector of Earth Recomp launcher: what it remembers.\n"
+      << "disc = " << disc << "\n"
+      << (m_channelChosen ? "channel = " + channel + "\n" : std::string()) << "built = " << m_builtCommit << "\n";
+}
+
+std::string Setup::savesFolder() const { return utf8(pathFromUtf8(m_root) / "game" / "saves"); }
+std::string Setup::logsFolder() const { return utf8(pathFromUtf8(m_root) / "logs"); }
+std::string Setup::buildFolder() const { return utf8(pathFromUtf8(m_root) / "source" / "out" / "build" / "launcher"); }
+std::string Setup::executablePath() const
+{
+#ifdef _WIN32
+    return utf8(pathFromUtf8(buildFolder()) / "ben10_poe.exe");
+#else
+    return utf8(pathFromUtf8(buildFolder()) / "ben10_poe");
+#endif
+}
+
+// ---- Detection -------------------------------------------------------------------
+
+std::string Setup::gitPath() const
+{
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex &>(m_mutex));
+    for (const Tool &t : m_snap.tools)
+        if (t.name == "Git")
+            return t.path;
+    return {};
+}
+
+std::string Setup::headCommit()
+{
+    std::string out;
+    const std::string git = gitPath();
+    if (git.empty() || !fs::exists(pathFromUtf8(m_root) / "source" / ".git"))
+        return {};
+    runCommand({{git, "-C", utf8(pathFromUtf8(m_root) / "source"), "rev-parse", "HEAD"}, {}, {}},
+               [&](const std::string &l)
+               {
+                   if (out.empty())
+                       out = trim(l);
+               });
+    return out.size() == 40 ? out : std::string();
+}
+
+void Setup::refresh()
+{
+    post([this] { detect(); });
+}
+
+void Setup::detect()
+{
+    setTask("Checking what is installed");
+    std::vector<Tool> tools;
+    bool canInstall = false;
+    // The output's first line of a command, if it ran well.
+    const auto firstLine = [](const Command &c) -> std::string
+    {
+        std::string first;
+        const int code = runCommand(c, [&](const std::string &l)
+                                    {
+                                        if (first.empty())
+                                            first = trim(l);
+                                    });
+        return code == 0 ? first : std::string();
+    };
+#ifdef _WIN32
+    const std::string programFiles = envOr("ProgramFiles", "C:\\Program Files");
+    const std::string programFilesX86 = envOr("ProgramFiles(x86)", "C:\\Program Files (x86)");
+    const std::string localAppData = envOr("LOCALAPPDATA", "");
+    // Git: in PATH, or where its installer puts it (PATH is not refreshed
+    // for a running program after winget installs it).
+    {
+        Tool t{"Git", "", ""};
+        for (const std::string &c : {findInPath("git"), programFiles + "\\Git\\cmd\\git.exe"})
+            if (!c.empty() && fs::exists(pathFromUtf8(c)))
+            {
+                const std::string v = firstLine({{c, "--version"}, {}, {}});
+                if (!v.empty())
+                {
+                    t.path = c;
+                    t.detail = v;
+                    break;
+                }
+            }
+        if (t.path.empty())
+            t.detail = "not found";
+        tools.push_back(t);
+    }
+    // Python 3 (CMake needs it for the shader compiler, glslang): the py
+    // launcher, or the usual install folders. The Microsoft Store's
+    // "python.exe" stub is not Python, so each candidate is asked for its
+    // own path.
+    {
+        Tool t{"Python 3", "", ""};
+        std::vector<std::string> candidates;
+        const std::string py = findInPath("py");
+        if (!py.empty())
+        {
+            const std::string exe = firstLine({{py, "-3", "-c", "import sys; print(sys.executable)"}, {}, {}});
+            if (!exe.empty())
+                candidates.push_back(exe);
+        }
+        for (const std::string &base : {localAppData + "\\Programs\\Python", programFiles})
+        {
+            std::error_code ec;
+            if (!base.empty() && fs::is_directory(pathFromUtf8(base), ec))
+                for (const auto &e : fs::directory_iterator(pathFromUtf8(base), ec))
+                    if (e.is_directory() && e.path().filename().string().rfind("Python3", 0) == 0)
+                        candidates.push_back(utf8(e.path() / "python.exe"));
+        }
+        candidates.push_back(findInPath("python"));
+        for (const std::string &c : candidates)
+            if (!c.empty() && fs::exists(pathFromUtf8(c)))
+            {
+                const std::string v = firstLine({{c, "--version"}, {}, {}});
+                if (v.rfind("Python 3", 0) == 0)
+                {
+                    t.path = c;
+                    t.detail = v;
+                    break;
+                }
+            }
+        if (t.path.empty())
+            t.detail = "not found";
+        m_pythonPath = t.path;
+        tools.push_back(t);
+    }
+    // Visual Studio 2022 (or its Build Tools) with the C++ tools, clang-cl
+    // and CMake/Ninja (decision D16), found by vswhere.
+    {
+        Tool t{"Visual Studio Build Tools (C++, clang-cl, CMake)", "", ""};
+        const std::string vswhere = programFilesX86 + "\\Microsoft Visual Studio\\Installer\\vswhere.exe";
+        if (fs::exists(pathFromUtf8(vswhere)))
+        {
+            const std::string path = firstLine({{vswhere, "-latest", "-products", "*", "-requires",
+                                                 "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                                                 "Microsoft.VisualStudio.Component.VC.Llvm.Clang",
+                                                 "Microsoft.VisualStudio.Component.VC.CMake.Project", "-property",
+                                                 "installationPath"},
+                                                {},
+                                                {}});
+            if (!path.empty())
+            {
+                t.path = path;
+                t.detail = path;
+            }
+            else
+            {
+                const std::string any = firstLine({{vswhere, "-latest", "-products", "*", "-property", "installationPath"}, {}, {}});
+                t.detail = any.empty() ? "not found"
+                                       : "found at " + any +
+                                             ", but without the C++ tools, \"C++ Clang Compiler for Windows\" or \"C++ CMake tools\"";
+            }
+        }
+        else
+            t.detail = "not found";
+        m_vsPath = t.path;
+        tools.push_back(t);
+    }
+    canInstall = !findInPath("winget").empty();
+#else
+    for (const auto &[name, program] : std::vector<std::pair<std::string, std::string>>{
+             {"Git", "git"}, {"Python 3", "python3"}, {"CMake", "cmake"}, {"Ninja", "ninja"}, {"C++ compiler", "c++"}})
+    {
+        Tool t{name, findInPath(program), ""};
+        if (!t.path.empty())
+            t.detail = firstLine({{t.path, "--version"}, {}, {}});
+        else
+            t.detail = "not found (install " + program + " with your package manager)";
+        if (program == "python3")
+            m_pythonPath = t.path;
+        tools.push_back(t);
+    }
+#endif
+    bool toolsReady = true;
+    for (const Tool &t : tools)
+        toolsReady = toolsReady && !t.path.empty();
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_snap.tools = tools;
+        m_snap.toolsReady = toolsReady;
+        m_snap.canInstallTools = canInstall;
+    }
+    for (const Tool &t : tools)
+        log("   " + t.name + ": " + (t.path.empty() ? t.detail : t.detail));
+
+    // The disc's files: the executable with the supported hash.
+    const fs::path elf = pathFromUtf8(m_root) / "game" / "SLUS_216.61";
+    const bool discReady = fs::exists(elf) && fs::exists(pathFromUtf8(m_root) / "game" / "GAME.WAD") && fileSha1(elf) == kElfSha1;
+    // The source at the wanted version, and a build of it.
+    const std::string head = toolsReady ? headCommit() : std::string();
+    std::string wantedCommit;
+    std::string ref;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ref = m_snap.wantedRef;
+    }
+    if (!head.empty())
+    {
+        runCommand({{gitPath(), "-C", utf8(pathFromUtf8(m_root) / "source"), "rev-parse", ref + "^{commit}"}, {}, {}},
+                   [&](const std::string &l)
+                   {
+                       if (wantedCommit.empty())
+                           wantedCommit = trim(l);
+                   });
+        if (ref == "main") // development: whatever main was when last updated
+            wantedCommit = head;
+    }
+    const bool sourceReady = !head.empty() && head == wantedCommit;
+    const bool built = sourceReady && m_builtCommit == head && fs::exists(pathFromUtf8(executablePath()));
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_snap.discReady = discReady;
+        m_snap.sourceReady = sourceReady;
+        m_snap.built = built;
+    }
+    log(std::string("   disc files: ") + (discReady ? "ready" : "missing") + "; source " + ref + ": " +
+        (sourceReady ? "ready" : "missing") + "; game: " + (built ? "built" : "not built"));
+    if (toolsReady)
+        checkUpdates();
+}
+
+// A newer release (a newer launcher) or, on the development channel, newer
+// commits on main.
+void Setup::checkUpdates()
+{
+    const std::string git = gitPath();
+    std::string channel;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        channel = m_snap.channel;
+    }
+    std::string note;
+    bool isLauncher = false;
+    if (channel == "release")
+    {
+        int own[3] = {0, 0, 0}, best[3] = {0, 0, 0};
+        parseVersion(LAUNCHER_VERSION, own);
+        std::string bestTag;
+        bool ownTag = false, listed = false;
+        listed = runCommand({{git, "ls-remote", "--tags", "--refs", kRepositoryUrl}, {}, {}},
+                   [&](const std::string &l)
+                   {
+                       const size_t at = l.find("refs/tags/");
+                       if (at != std::string::npos && l.substr(at + 10) == std::string("v") + LAUNCHER_VERSION)
+                           ownTag = true;
+                       int v[3];
+                       if (at != std::string::npos && parseVersion(l.substr(at + 10), v) && newer(v, best))
+                       {
+                           std::copy(v, v + 3, best);
+                           bestTag = l.substr(at + 10);
+                       }
+                   }) == 0;
+        if (!bestTag.empty() && newer(best, own))
+        {
+            note = "Version " + bestTag + " is out: download its launcher from the releases page.";
+            isLauncher = true;
+        }
+        // A launcher built before its version was tagged (a test build):
+        // the development channel, unless the player chose a channel.
+        if (listed && !ownTag && !m_channelChosen)
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_snap.channel = "development";
+                m_snap.wantedRef = "main";
+            }
+            log(std::string("   no release v") + LAUNCHER_VERSION + " yet: using the development channel");
+            post([this] { detect(); });
+            return;
+        }
+    }
+    else if (fs::exists(pathFromUtf8(m_root) / "source" / ".git"))
+    {
+        const std::string src = utf8(pathFromUtf8(m_root) / "source");
+        runCommand({{git, "-C", src, "fetch", "--quiet", "origin", "main"}, {}, {}}, [](const std::string &) {});
+        std::string count;
+        runCommand({{git, "-C", src, "rev-list", "--count", "HEAD..origin/main"}, {}, {}},
+                   [&](const std::string &l)
+                   {
+                       if (count.empty())
+                           count = trim(l);
+                   });
+        if (!count.empty() && count != "0")
+            note = count + " new change" + (count == "1" ? "" : "s") + " on the development channel.";
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_snap.updateNote = note;
+    m_snap.updateIsLauncher = isLauncher;
+}
+
+// ---- Steps -------------------------------------------------------------------------
+
+void Setup::useDisc(const std::string &iso)
+{
+    post([this, iso]
+         {
+             if (stepDisc(iso))
+                 detect();
+         });
+}
+
+bool Setup::stepDisc(const std::string &iso)
+{
+    setTask("Checking the disc image", 0.0f);
+    IsoImage image;
+    if (!image.open(iso))
+    {
+        fail(image.error());
+        return false;
+    }
+    const std::vector<IsoEntry> entries = image.list();
+    const auto elf = std::find_if(entries.begin(), entries.end(), [](const IsoEntry &e) { return e.path == "SLUS_216.61"; });
+    if (elf == entries.end())
+    {
+        fail("This disc image has no SLUS_216.61: it is not Ben 10: Protector of Earth (USA). Other regions are not supported.");
+        return false;
+    }
+    Sha1 h;
+    image.read(*elf, [&](const uint8_t *p, size_t n)
+               {
+                   h.update(p, n);
+                   return true;
+               });
+    const std::string hash = h.hex();
+    log("   SLUS_216.61 SHA-1 " + hash);
+    if (hash != kElfSha1)
+    {
+        fail("SLUS_216.61 on this disc is not the supported version (USA 1.01). Its SHA-1 is " + hash + ".");
+        return false;
+    }
+    // Copy every file (GAME.WAD, the largest, is about 2.3 GB). A file
+    // already there at its full size is kept (an interrupted copy resumes).
+    uint64_t total = 0, done = 0;
+    for (const IsoEntry &e : entries)
+        if (!e.directory)
+            total += e.size;
+    const fs::path game = pathFromUtf8(m_root) / "game";
+    std::error_code ec;
+    fs::create_directories(game, ec);
+    setTask("Copying the game's files from the disc", 0.0f);
+    for (const IsoEntry &e : entries)
+    {
+        const fs::path out = game / pathFromUtf8(e.path);
+        if (e.directory)
+        {
+            fs::create_directories(out, ec);
+            continue;
+        }
+        if (fs::exists(out, ec) && fs::file_size(out, ec) == e.size)
+        {
+            done += e.size;
+            continue;
+        }
+        {
+            // The task line shows the file; the log only says it once.
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_snap.task = "Copying the game's files from the disc: " + e.path;
+        }
+        fs::path part = out;
+        part += ".part";
+        std::ofstream f(part, std::ios::binary | std::ios::trunc);
+        if (!f)
+        {
+            fail("Could not write " + utf8(part));
+            return false;
+        }
+        const bool ok = image.read(e, [&](const uint8_t *p, size_t n)
+                                   {
+                                       f.write(reinterpret_cast<const char *>(p), std::streamsize(n));
+                                       done += n;
+                                       std::lock_guard<std::mutex> lock(m_mutex);
+                                       m_snap.progress = total ? float(double(done) / double(total)) : 0.0f;
+                                       return bool(f) && !m_cancel;
+                                   });
+        f.close();
+        if (!ok || !f)
+        {
+            fs::remove(part, ec);
+            fail(m_cancel ? "Cancelled." : "Could not copy " + e.path + " (is the disk full?).");
+            return false;
+        }
+        fs::rename(part, out, ec);
+        if (ec)
+        {
+            fail("Could not rename " + utf8(part) + ": " + ec.message());
+            return false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_snap.discPath = iso;
+    }
+    saveState();
+    log("   the game's files are in " + utf8(game));
+    return true;
+}
+
+void Setup::installTools()
+{
+    post([this]
+         {
+             if (stepTools())
+                 detect();
+         });
+}
+
+bool Setup::stepTools()
+{
+#ifdef _WIN32
+    std::vector<Tool> tools;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        tools = m_snap.tools;
+    }
+    const std::string winget = findInPath("winget");
+    if (winget.empty())
+    {
+        fail("winget (App Installer) was not found. Install \"App Installer\" from the Microsoft Store, or install Git, "
+             "Python 3 and Visual Studio 2022 Build Tools by hand (docs/01-building.md).");
+        return false;
+    }
+    const std::vector<std::string> common = {"--exact", "--silent", "--accept-package-agreements", "--accept-source-agreements",
+                                             "--disable-interactivity", "--source", "winget"};
+    for (const Tool &t : tools)
+    {
+        if (!t.path.empty())
+            continue;
+        std::vector<std::string> args = {winget, "install", "--id"};
+        std::string what;
+        if (t.name == "Git")
+        {
+            args.push_back("Git.Git");
+            what = "Installing Git";
+        }
+        else if (t.name == "Python 3")
+        {
+            args.push_back("Python.Python.3.12");
+            what = "Installing Python 3";
+        }
+        else
+        {
+            if (t.detail.rfind("found at ", 0) == 0)
+            {
+                fail("Visual Studio is installed but lacks parts the build needs. Open \"Visual Studio Installer\", Modify, "
+                     "and add \"Desktop development with C++\" with \"C++ Clang Compiler for Windows\" and \"C++ CMake tools for "
+                     "Windows\"; then press Check again.");
+                return false;
+            }
+            args.push_back("Microsoft.VisualStudio.2022.BuildTools");
+            args.push_back("--override");
+            args.push_back("--wait --quiet --norestart --nocache"
+                           " --add Microsoft.VisualStudio.Workload.VCTools"
+                           " --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+                           " --add Microsoft.VisualStudio.Component.Windows11SDK.22621"
+                           " --add Microsoft.VisualStudio.Component.VC.CMake.Project"
+                           " --add Microsoft.VisualStudio.Component.VC.Llvm.Clang"
+                           " --add Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset");
+            what = "Installing Visual Studio 2022 Build Tools (several GB; Windows will ask for permission)";
+        }
+        args.insert(args.end(), common.begin(), common.end());
+        setTask(what);
+        const int code = run({args, {}, {}});
+        // winget: 0 = done; -1978335189 (0x8A15002B) = already installed.
+        if (code != 0 && code != -1978335189)
+        {
+            fail(what + " failed (winget exit code " + std::to_string(code) + "). See the log.");
+            return false;
+        }
+    }
+    return true;
+#else
+    fail("Install the missing tools with your package manager (for example: sudo apt install git python3 cmake ninja-build "
+         "g++), then press Check again.");
+    return false;
+#endif
+}
+
+bool Setup::stepSource()
+{
+    const std::string git = gitPath();
+    const fs::path root = pathFromUtf8(m_root);
+    const fs::path src = root / "source";
+    const std::string s = utf8(src);
+    std::string ref;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ref = m_snap.wantedRef;
+    }
+    // Git never asks for a password (the repository is public).
+    const std::vector<std::pair<std::string, std::string>> env = {{"GIT_TERMINAL_PROMPT", "0"}};
+    if (!fs::exists(src / ".git"))
+    {
+        setTask("Downloading the source (" + ref + ")");
+        std::error_code ec;
+        if (fs::exists(src) && !fs::is_empty(src, ec))
+        {
+            // A clone needs an empty folder: keep what is there aside.
+            fs::path aside = root / "source.old";
+            fs::remove_all(aside, ec);
+            fs::rename(src, aside, ec);
+        }
+        if (run({{git, "-c", "core.longpaths=true", "clone", "--recursive", "--branch", ref, kRepositoryUrl, s}, utf8(root), env}) != 0)
+        {
+            fail("Downloading the source failed. Check the internet connection; see the log.");
+            return false;
+        }
+        run({{git, "-C", s, "config", "core.longpaths", "true"}, {}, env});
+    }
+    else
+    {
+        setTask("Updating the source (" + ref + ")");
+        // The recompiler's submodule carries the project's patches, applied
+        // by CMake (AGENTS.md s.5): reset it, CMake applies them again.
+        const std::string sub = utf8(src / "thirdparty" / "PS2Recomp");
+        run({{git, "-C", sub, "checkout", "--", "."}, {}, env});
+        run({{git, "-C", sub, "clean", "-fdq"}, {}, env});
+        if (run({{git, "-C", s, "fetch", "--tags", "--force", "origin"}, {}, env}) != 0)
+        {
+            fail("Downloading the update failed. Check the internet connection; see the log.");
+            return false;
+        }
+        const bool ok = ref == "main" ? run({{git, "-C", s, "checkout", "--force", "-B", "main", "origin/main"}, {}, env}) == 0
+                                      : run({{git, "-C", s, "checkout", "--force", ref}, {}, env}) == 0;
+        if (!ok || run({{git, "-C", s, "submodule", "update", "--init", "--recursive", "--force"}, {}, env}) != 0)
+        {
+            fail("Switching the source to " + ref + " failed; see the log.");
+            return false;
+        }
+    }
+    // source/game -> ../game: the recompiler reads game/SLUS_216.61 from the
+    // source folder, the saves stay in the install folder's game/.
+    const fs::path link = src / "game";
+    std::error_code ec;
+    if (!fs::exists(link, ec))
+    {
+#ifdef _WIN32
+        // A directory junction: no administrator rights needed (a symbolic
+        // link would need them).
+        const std::string comspec = envOr("ComSpec", "C:\\Windows\\System32\\cmd.exe");
+        run({{comspec, "/d", "/c", "mklink", "/J", utf8(link), utf8(root / "game")}, {}, {}});
+#else
+        fs::create_directory_symlink(root / "game", link, ec);
+#endif
+        if (!fs::exists(link / "SLUS_216.61", ec))
+        {
+            fail("Could not link " + utf8(link) + " to the game's files.");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Setup::stepBuild(bool clean)
+{
+    const fs::path src = pathFromUtf8(m_root) / "source";
+    const std::string b = buildFolder();
+    std::error_code ec;
+    if (clean)
+    {
+        setTask("Removing the old build");
+        fs::remove_all(pathFromUtf8(b), ec);
+    }
+    // How many compilers at once: the cores, but about 3 GB of memory each.
+    const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned jobs = std::max(1u, std::min(cores, unsigned(memoryGb() / 3.0)));
+    const std::string jobsArg = std::to_string(jobs);
+    log("   " + std::to_string(cores) + " cores, " + std::to_string(int(memoryGb() + 0.5)) + " GB: " + jobsArg + " compilers at once");
+    const std::string git = gitPath();
+
+    // Weights of the phases in the progress bar.
+    struct Phase
+    {
+        const char *name;
+        std::vector<std::string> args;
+        float from, to;
+    };
+    std::vector<std::string> configure = {"cmake", "-S", utf8(src), "-B", b, "-G", "Ninja", "-DBEN10_BUILD_GAME=ON",
+                                          "-DBEN10_BUILD_TESTS=OFF", "-DGIT_EXECUTABLE=" + git};
+    if (!m_pythonPath.empty())
+        configure.push_back("-DPython3_EXECUTABLE=" + m_pythonPath);
+#ifdef _WIN32
+    const std::string clang = utf8(pathFromUtf8(m_vsPath) / "VC" / "Tools" / "Llvm" / "x64" / "bin" / "clang-cl.exe");
+    configure.push_back("-DCMAKE_BUILD_TYPE=Release");
+    configure.push_back("-DCMAKE_C_COMPILER=" + clang);
+    configure.push_back("-DCMAKE_CXX_COMPILER=" + clang);
+#else
+    configure.push_back("-DCMAKE_BUILD_TYPE=" + envOr("BEN10_LAUNCHER_BUILD_TYPE", "Release"));
+#endif
+    // BEN10_LAUNCHER_CMAKE_ARGS: more configure arguments, space-separated
+    // (tests: a quicker unoptimised build).
+    {
+        std::istringstream extra(envOr("BEN10_LAUNCHER_CMAKE_ARGS", ""));
+        std::string a;
+        while (extra >> a)
+            configure.push_back(a);
+    }
+    const std::vector<Phase> phases = {
+        {"Preparing the build", configure, 0.00f, 0.03f},
+        {"Recompiling the game's code", {"cmake", "--build", b, "--target", "ben10_codegen", "--", "-j", jobsArg}, 0.03f, 0.10f},
+        {"Preparing the build", {"cmake", "-S", utf8(src), "-B", b}, 0.10f, 0.12f},
+        {"Compiling the game (this takes a while)", {"cmake", "--build", b, "--target", "ben10_poe", "--", "-j", jobsArg}, 0.12f, 1.0f},
+    };
+    for (const Phase &p : phases)
+    {
+        setTask(p.name, p.from);
+        Command cmd;
+#ifdef _WIN32
+        // The compiler's environment: run the phase inside vcvars64.bat
+        // through a small batch file.
+        const fs::path bat = pathFromUtf8(m_root) / "logs" / "build-step.bat";
+        {
+            std::ofstream f(bat);
+            f << "@echo off\r\ncall \"" << utf8(pathFromUtf8(m_vsPath) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat")
+              << "\" >nul\r\nif errorlevel 1 exit /b 1\r\n";
+            for (const std::string &a : p.args)
+                f << "\"" << a << "\" ";
+            f << "\r\nexit /b %ERRORLEVEL%\r\n";
+        }
+        cmd.args = {utf8(bat)};
+#else
+        cmd.args = p.args;
+#endif
+        const float from = p.from, to = p.to;
+        const int code = run(cmd, [&](const std::string &line)
+                             {
+                                 float f;
+                                 if (ninjaProgress(line, f))
+                                 {
+                                     std::lock_guard<std::mutex> lock(m_mutex);
+                                     m_snap.progress = from + (to - from) * f;
+                                 }
+                             });
+        if (code != 0)
+        {
+            fail(m_cancel ? "Cancelled." : std::string(p.name) + " failed. The log says why; it is also in logs/setup.log.");
+            return false;
+        }
+    }
+    m_builtCommit = headCommit();
+    saveState();
+    return true;
+}
+
+void Setup::installAll()
+{
+    post([this]
+         {
+             Snapshot s = current();
+             const auto saveLog = [this]
+             {
+                 std::vector<std::string> lines;
+                 {
+                     std::lock_guard<std::mutex> lock(m_mutex);
+                     lines = m_log;
+                 }
+                 std::ofstream f(pathFromUtf8(m_root) / "logs" / "setup.log");
+                 for (const std::string &l : lines)
+                     f << l << "\n";
+             };
+             if (!s.discReady)
+             {
+                 if (s.discPath.empty() || !stepDisc(s.discPath))
+                 {
+                     if (s.discPath.empty())
+                         fail("Choose your disc image (.iso) first.");
+                     saveLog();
+                     return;
+                 }
+             }
+             if (!s.toolsReady)
+             {
+                 if (!stepTools())
+                 {
+                     saveLog();
+                     return;
+                 }
+                 detect();
+                 if (!current().toolsReady)
+                 {
+                     fail("The tools are still missing after the installation. Restart the computer and open the launcher again.");
+                     saveLog();
+                     return;
+                 }
+             }
+             if (!current().sourceReady && !stepSource())
+             {
+                 saveLog();
+                 return;
+             }
+             detect();
+             if (!current().built && !stepBuild(false))
+             {
+                 saveLog();
+                 return;
+             }
+             detect();
+             saveLog();
+         });
+}
+
+void Setup::update()
+{
+    post([this]
+         {
+             if (stepSource() && stepBuild(false))
+                 log("   updated");
+             detect();
+         });
+}
+
+void Setup::rebuild()
+{
+    post([this]
+         {
+             if (stepSource())
+                 stepBuild(true);
+             detect();
+         });
+}
+
+void Setup::setChannel(const std::string &channel)
+{
+    m_channelChosen = true;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_snap.channel = channel;
+        m_snap.wantedRef = channel == "release" ? std::string("v") + LAUNCHER_VERSION : "main";
+    }
+    saveState();
+    refresh();
+}
+
+bool Setup::play()
+{
+    if (m_game.alive())
+        return true;
+    const fs::path root = pathFromUtf8(m_root);
+    // One log per session, the newest 10 kept.
+    std::error_code ec;
+    std::vector<fs::path> old;
+    for (const auto &e : fs::directory_iterator(root / "logs", ec))
+        if (e.path().filename().string().rfind("game-", 0) == 0)
+            old.push_back(e.path());
+    std::sort(old.begin(), old.end());
+    while (old.size() >= 10)
+    {
+        fs::remove(old.front(), ec);
+        old.erase(old.begin());
+    }
+    char stamp[32];
+    const std::time_t now = std::time(nullptr);
+    std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", std::localtime(&now));
+    const std::string logFile = utf8(root / "logs" / (std::string("game-") + stamp + ".log"));
+    Command cmd{{executablePath(), utf8(root / "game" / "SLUS_216.61")},
+                m_root,
+                {{"BEN10_SETTINGS", utf8(root / "ben10_poe.ini")}}};
+    if (!m_game.start(cmd, logFile))
+    {
+        fail(m_game.error());
+        return false;
+    }
+    log("== The game started; its log: " + logFile);
+    return true;
+}
+
+} // namespace launcher

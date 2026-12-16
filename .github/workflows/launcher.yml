@@ -1,0 +1,63 @@
+# launcher.yml: builds the launcher (decision D20) and, for a version tag,
+# puts it in a draft release.
+#
+# The launcher is the only program a release ships: it has no game code in
+# it (it builds the port on the player's machine from their disc). On every
+# push that changes launcher/ it is built for Windows and Linux as a check;
+# on a tag vX.Y.Z the Windows build is zipped and attached to a draft
+# release, which the maintainer reviews and publishes by hand.
+
+name: launcher
+
+on:
+  push:
+    paths:
+      - "launcher/**"
+      - "VERSION.txt"
+      - ".github/workflows/launcher.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure
+        run: cmake -S launcher -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION.txt -Raw).Trim()
+          New-Item -ItemType Directory -Force pkg | Out-Null
+          Copy-Item build/ben10_launcher.exe pkg/
+          Copy-Item launcher/README.txt pkg/
+          Compress-Archive -Path pkg/* -DestinationPath "ProtectorOfEarthRecomp-$version-windows.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-windows
+          path: ProtectorOfEarthRecomp-*-windows.zip
+      - name: Draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: ProtectorOfEarthRecomp-*-windows.zip
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+      - name: Configure
+        run: cmake -S launcher -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build

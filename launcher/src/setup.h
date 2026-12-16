@@ -1,0 +1,131 @@
+// setup.h: the launcher's work: the disc, the build tools, the source, the
+// build, starting the game (decision D20).
+//
+// Everything lives in the launcher's own folder (the install folder):
+//   game/            the files copied from the player's disc, and the saves
+//                    (game/saves, findings/18), kept across updates
+//   source/          the project's source at the release's tag (git), its
+//                    build in source/out/build/launcher/; source/game is a
+//                    link to ../game (the recompiler reads game/SLUS_216.61)
+//   logs/            one log per game session
+//   ben10_poe.ini    the game's settings (BEN10_SETTINGS)
+//   launcher.ini     what the launcher remembers (disc image, channel, build)
+//
+// The long steps run on a worker thread; the window (main.cpp) shows their
+// log and progress and never waits for them.
+
+#pragma once
+
+#include "process.h"
+
+#include <atomic>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace launcher
+{
+
+// The project's repository and the supported disc.
+constexpr const char *kRepositoryUrl = "https://github.com/zanettevini/ProtectorOfEarth-Recomp.git";
+constexpr const char *kReleasesUrl = "https://github.com/zanettevini/ProtectorOfEarth-Recomp/releases";
+// SLUS_216.61, Ben 10: Protector of Earth, USA, version 1.01: the only
+// executable the recompiled code matches (AGENTS.md s.1).
+constexpr const char *kElfSha1 = "ac2ef382635c908680d7d5d6fc7144256d6e7a8d";
+
+struct Tool
+{
+    std::string name;   // "Git"
+    std::string path;   // found program (empty: missing)
+    std::string detail; // version or what is missing
+};
+
+class Setup
+{
+public:
+    Setup();
+    ~Setup();
+
+    // ---- What is there (filled by refresh(), read by the window) ----------
+    struct Snapshot
+    {
+        bool busy = false;
+        std::string task;        // the running step
+        float progress = -1.0f;  // 0..1, or < 0 when unknown
+        std::string error;       // the last step's failure, if any
+        bool discReady = false;  // game/ holds the supported disc's files
+        std::string discPath;    // the image last used
+        std::vector<Tool> tools; // the build tools
+        bool toolsReady = false;
+        bool canInstallTools = false; // winget found (Windows)
+        bool sourceReady = false;     // source/ at the wanted version
+        bool built = false;           // the game is built from that source
+        bool running = false;         // the game runs
+        std::string channel;          // "release" or "development"
+        std::string wantedRef;        // tag or branch the source should be at
+        std::string updateNote;       // a newer version, if one was found
+        bool updateIsLauncher = false; // the newer version needs a new launcher
+    };
+    Snapshot snapshot();
+    // Log lines from index `from` on (the window keeps its index).
+    std::vector<std::string> logFrom(size_t &from);
+
+    // ---- Actions (each returns at once; the work runs on the worker) ------
+    void refresh();                        // detect everything again
+    void useDisc(const std::string &iso);  // check the image, copy its files
+    void installTools();                   // winget (Windows)
+    void installAll();                     // every missing step in order
+    void update();                         // newest source of the channel, rebuild
+    void rebuild();                        // build again from scratch of the build folder
+    void setChannel(const std::string &channel);
+    void cancel() { m_cancel = true; }
+    // Starts the game. False with the reason as the error.
+    bool play();
+
+    std::string rootFolder() const { return m_root; }
+    std::string savesFolder() const;
+    std::string logsFolder() const;
+
+private:
+    void post(std::function<void()> job);
+    Snapshot current(); // the snapshot without asking about the game (worker thread)
+    void log(const std::string &line);
+    void setTask(const std::string &task, float progress = -1.0f);
+    void fail(const std::string &why);
+    int run(const Command &cmd, const std::function<void(const std::string &)> &onLine = {});
+
+    // Steps (worker thread). Each returns false on failure (fail() called).
+    void detect();
+    bool stepDisc(const std::string &iso);
+    bool stepTools();
+    bool stepSource();
+    bool stepBuild(bool clean);
+    void checkUpdates();
+
+    std::string gitPath() const;
+    std::string headCommit();
+    std::string buildFolder() const;
+    std::string executablePath() const;
+    void loadState();
+    void saveState();
+
+    std::string m_root;
+    std::thread m_worker;
+    std::mutex m_mutex;
+    std::deque<std::function<void()>> m_jobs;
+    bool m_quit = false;
+    std::atomic<bool> m_cancel{false};
+
+    Snapshot m_snap;              // guarded by m_mutex
+    std::vector<std::string> m_log; // guarded by m_mutex
+    std::string m_builtCommit;    // from launcher.ini
+    bool m_channelChosen = false; // the channel was set in launcher.ini or by the player
+    std::string m_vsPath;         // Visual Studio (Build Tools) folder
+    std::string m_pythonPath;
+    Running m_game;
+};
+
+} // namespace launcher
