@@ -45,7 +45,11 @@ Windows' limit is 260); every program the launcher starts gets Git's
    Windows, into `source/out/build/launcher`. One compiler per 3 GB of
    memory, at most one per core.
 5. **Play**: `ben10_poe <game>/SLUS_216.61` with the install folder as the
-   working folder, `BEN10_SETTINGS` set to `ben10_poe.ini` there, the
+   working folder, `BEN10_SETTINGS` set to `ben10_poe.ini` there (at the
+   first start, when it does not exist, the launcher writes it with the
+   recommended settings: widescreen, 60 fps, 3x resolution with 2x2
+   anti-aliasing, sharp textures, no anti-flicker blur, full colour,
+   borderless fullscreen; the game alone starts as on a PS2), the
    output in `logs/game-<date>.log` (the newest 10 kept).
 6. **Updates** (at start and with "Check for updates"): on the release
    channel the launcher fetches the tags and offers "Update now" for a

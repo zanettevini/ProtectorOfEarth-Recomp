@@ -1186,11 +1186,65 @@ void Setup::setChannel(const std::string &channel)
     refresh();
 }
 
+// The settings of a first start: the game's 16:9 widescreen mode at 60 fps,
+// 3x resolution (1920x1344) with 2x2 anti-aliasing, sharp textures, no
+// anti-flicker blur, full colour, borderless fullscreen. The game itself
+// (settings_file.cpp) starts with every option off, as on a PS2; the
+// launcher writes this file once, when there is none, and never again:
+// the in-game PC Settings screen and the player edit it from then on.
+const char *const kFirstSettings =
+    "# Protector of Earth Recomp: settings.\n"
+    "# Written by the launcher at the first start. One option per line,\n"
+    "# name = value; '#' starts a comment. In the game, \"PC Settings\" in the\n"
+    "# pause and options menus changes most of these and saves them here.\n"
+    "# Delete this file to get these settings back; comment a line out (#) for\n"
+    "# the PS2's own behaviour. Other options: docs/01-building.md.\n"
+    "\n"
+    "# The game's own 16:9 widescreen mode.\n"
+    "widescreen = 1\n"
+    "\n"
+    "# 60 frames per second in the levels (30 when the PC cannot keep up).\n"
+    "fps60 = 1\n"
+    "\n"
+    "# Resolution as a multiple of the PS2's 640x448 (3 is 1920x1344), or screen.\n"
+    "scale = 3\n"
+    "\n"
+    "# Anti-aliasing: 2 draws at twice the resolution and averages (1: off).\n"
+    "antialiasing = 2\n"
+    "\n"
+    "# Sharper textures at a higher resolution.\n"
+    "mip_bias = auto\n"
+    "\n"
+    "# No anti-flicker blur, full colour.\n"
+    "no_flicker_blur = 1\n"
+    "full_colour = 1\n"
+    "\n"
+    "# Borderless fullscreen (F11 switches to a window).\n"
+    "fullscreen = 1\n"
+    "# window = 1920x1080\n"
+    "\n"
+    "# A second gamepad as player 2's controller (co-op).\n"
+    "# player2 = 1\n"
+    "\n"
+    "# Controller vibration (on by default; 0 turns it off).\n"
+    "# vibration = 0\n"
+    "\n"
+    "# Wait for the display's refresh (on by default; 0: lower latency, may tear).\n"
+    "# vsync = 0\n";
+
 bool Setup::play()
 {
     if (m_game.alive())
         return true;
     const fs::path root = pathFromUtf8(m_root);
+    const fs::path settings = root / "ben10_poe.ini";
+    if (!fs::exists(settings))
+    {
+        std::ofstream f(settings, std::ios::binary);
+        f << kFirstSettings;
+        log(f ? "== First start: wrote " + utf8(settings) + " (widescreen, 60 fps, 3x resolution, fullscreen)"
+              : "note: could not write " + utf8(settings) + "; the game starts with its own defaults");
+    }
     // One log per session, the newest 10 kept.
     std::error_code ec;
     std::vector<fs::path> old;
@@ -1209,7 +1263,7 @@ bool Setup::play()
     const std::string logFile = utf8(root / "logs" / (std::string("game-") + stamp + ".log"));
     Command cmd{{executablePath(), utf8(root / "game" / "SLUS_216.61")},
                 m_root,
-                {{"BEN10_SETTINGS", utf8(root / "ben10_poe.ini")}}};
+                {{"BEN10_SETTINGS", utf8(settings)}}};
     if (!m_game.start(cmd, logFile))
     {
         fail(m_game.error());

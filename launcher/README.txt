@@ -29,8 +29,11 @@ How to install
    source code and builds it. "Show details" shows what it is doing.
 5. Press "Play".
 
-The game's options (resolution, widescreen, 60 fps, controls) are inside
-the game: "PC Settings" in the pause and options menus.
+The first start uses widescreen, 60 fps, 3x resolution (1920x1344) with
+anti-aliasing and borderless fullscreen (F11 for a window). Change them
+inside the game: "PC Settings" in the pause and options menus (saved in
+ben10_poe.ini in the install folder; delete that file to get the first
+settings back).
 
 Folders (inside the install folder)
 -----------------------------------
