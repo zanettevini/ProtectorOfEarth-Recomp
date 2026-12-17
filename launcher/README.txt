@@ -16,9 +16,11 @@ You need
 
 How to install
 --------------
-1. Unzip this folder where you want the game to live (for example
-   C:\Games\ProtectorOfEarthRecomp). Everything stays in this folder.
-2. Start ben10_launcher.exe.
+1. Unzip this folder anywhere and start ben10_launcher.exe.
+2. The game installs into the launcher's folder unless you press
+   "Change..." next to "Install folder" and choose another one. Pick a
+   short path on a drive with about 20 GB free (for example
+   C:\Games\Ben10): very long paths can break the build on Windows.
 3. Press "Choose .iso..." and pick your disc image. The launcher checks it
    and copies the game's files into the "game" folder.
 4. Press "Install". The launcher installs what it needs to build the game
@@ -30,8 +32,8 @@ How to install
 The game's options (resolution, widescreen, 60 fps, controls) are inside
 the game: "PC Settings" in the pause and options menus.
 
-Folders
--------
+Folders (inside the install folder)
+-----------------------------------
 game\saves   your saves (memory cards); keep a copy before updating
 logs         one log per game session, and setup.log
 source       the port's source code and its build
@@ -40,7 +42,9 @@ Updates
 -------
 The launcher tells you when a new version is out. Download the new
 launcher, unzip it over this folder, start it and press "Install": your
-saves and the game's files are kept.
+saves and the game's files are kept. Choosing another install folder in
+"Options" moves nothing: to move an install, move its folder, then
+choose it there.
 
 Problems
 --------

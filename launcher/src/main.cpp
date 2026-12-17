@@ -42,6 +42,7 @@ using launcher::Setup;
 // The file dialog answers on its own thread: the chosen path waits here.
 std::mutex g_pickedMutex;
 std::string g_picked;
+std::string g_pickedFolder;
 
 void SDLCALL onIsoPicked(void *, const char *const *files, int)
 {
@@ -49,6 +50,15 @@ void SDLCALL onIsoPicked(void *, const char *const *files, int)
     {
         std::lock_guard<std::mutex> lock(g_pickedMutex);
         g_picked = files[0];
+    }
+}
+
+void SDLCALL onFolderPicked(void *, const char *const *files, int)
+{
+    if (files && files[0])
+    {
+        std::lock_guard<std::mutex> lock(g_pickedMutex);
+        g_pickedFolder = files[0];
     }
 }
 
@@ -149,7 +159,7 @@ int runWithoutWindow(int argc, char **argv)
         std::freopen("CONOUT$", "w", stderr);
     }
 #endif
-    std::string iso, channel;
+    std::string iso, channel, folder;
     bool check = false, play = false;
     for (int i = 1; i < argc; ++i)
     {
@@ -158,6 +168,8 @@ int runWithoutWindow(int argc, char **argv)
             iso = argv[++i];
         else if (a == "--channel" && i + 1 < argc)
             channel = argv[++i];
+        else if (a == "--install-folder" && i + 1 < argc)
+            folder = argv[++i];
         else if (a == "--check")
             check = true;
         else if (a == "--play")
@@ -181,6 +193,16 @@ int runWithoutWindow(int argc, char **argv)
         drain();
     };
     wait(); // the first detection
+    if (!folder.empty())
+    {
+        setup.setRootFolder(folder);
+        wait();
+        if (!setup.snapshot().error.empty())
+        {
+            std::printf("error: %s\n", setup.snapshot().error.c_str());
+            return 1;
+        }
+    }
     if (!channel.empty() && channel != setup.snapshot().channel)
     {
         setup.setChannel(channel);
@@ -219,7 +241,8 @@ int runWithoutWindow(int argc, char **argv)
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; ++i)
-        if (std::string(argv[i]) == "--setup" || std::string(argv[i]) == "--check" || std::string(argv[i]) == "--play")
+        if (std::string(argv[i]) == "--setup" || std::string(argv[i]) == "--check" || std::string(argv[i]) == "--play" ||
+            std::string(argv[i]) == "--install-folder")
             return runWithoutWindow(argc, argv);
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
@@ -292,6 +315,11 @@ int main(int argc, char **argv)
             {
                 setup.useDisc(g_picked);
                 g_picked.clear();
+            }
+            if (!g_pickedFolder.empty())
+            {
+                setup.setRootFolder(g_pickedFolder);
+                g_pickedFolder.clear();
                 showLog = true;
             }
         }
@@ -344,6 +372,39 @@ int main(int argc, char **argv)
         const float footer = ImGui::GetFrameHeightWithSpacing() * (s.busy || !s.error.empty() ? 3.2f : 1.4f) + logHeight;
         ImGui::BeginChild("##body", ImVec2(0, -footer), ImGuiChildFlags_None);
 
+        // The install folder, its free space, and a button to choose another.
+        const auto folderRow = [&](bool beforeInstall)
+        {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Install folder:");
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
+            ImGui::TextUnformatted(s.root.c_str());
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(s.busy || s.running);
+            if (ImGui::Button("Change..."))
+                SDL_ShowOpenFolderDialog(onFolderPicked, nullptr, window, s.root.c_str(), false);
+            ImGui::EndDisabled();
+            if (s.freeGb >= 0.0)
+            {
+                const bool low = beforeInstall && s.freeGb < 20.0;
+                ImGui::TextColored(low ? kRed : kGrey, "%.0f GB free there%s", s.freeGb,
+                                   low ? ": the first install needs about 20 GB" : "");
+            }
+#ifdef _WIN32
+            if (s.root.size() > Setup::kLongRootWarning)
+                ImGui::TextColored(kRed, "This folder's path is long: the build can fail on Windows' path length "
+                                         "limit. A short folder such as C:\\Games\\Ben10 is safer.");
+#endif
+            ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
+            ImGui::TextWrapped(beforeInstall
+                                   ? "The game, its source and its build go here; the launcher can stay anywhere."
+                                   : "Choosing another folder moves nothing: the launcher uses what is there (another "
+                                     "install, or a new one). To move this install, move its folder and choose it here.");
+            ImGui::PopStyleColor();
+        };
+
         if (!ready)
         {
             // ---- Setup -------------------------------------------------------
@@ -352,6 +413,8 @@ int main(int argc, char **argv)
             ImGui::TextWrapped("The game is built on this computer from your own copy of it: the first time takes about "
                                "20 to 60 minutes and 20 GB of disk space (the build tools included).");
             ImGui::PopStyleColor();
+            ImGui::Spacing();
+            folderRow(true);
             ImGui::Spacing();
 
             ImGui::BeginChild("##steps", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders);
@@ -440,9 +503,11 @@ int main(int argc, char **argv)
             if (ImGui::Combo("Channel", &channel, "Release (tested)\0Development (newest changes)\0"))
                 setup.setChannel(channel == 0 ? "release" : "development");
             ImGui::EndDisabled();
-            ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
-            ImGui::TextWrapped("Install folder: %s", setup.rootFolder().c_str());
-            ImGui::PopStyleColor();
+            if (ready)
+            {
+                ImGui::Spacing();
+                folderRow(false);
+            }
         }
         ImGui::EndChild();
 

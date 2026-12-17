@@ -132,13 +132,48 @@ bool ninjaProgress(const std::string &line, float &out)
 
 // ---- Worker ------------------------------------------------------------------
 
-Setup::Setup() : m_root(executableFolder())
+// The install folder the player chose, if any: one line in
+// install-folder.txt next to the launcher.
+static fs::path locationFile() { return pathFromUtf8(executableFolder()) / "install-folder.txt"; }
+
+static std::string chosenRoot()
+{
+    std::ifstream f(locationFile());
+    std::string line;
+    std::getline(f, line);
+    line = trim(line);
+    return line.empty() ? executableFolder() : line;
+}
+
+static double freeGbAt(const std::string &folder)
+{
+    std::error_code ec;
+    fs::path p = pathFromUtf8(folder);
+    while (!p.empty() && !fs::exists(p, ec) && p.has_parent_path() && p.parent_path() != p)
+        p = p.parent_path();
+    const fs::space_info info = fs::space(p, ec);
+    return ec ? -1.0 : double(info.available) / (1024.0 * 1024.0 * 1024.0);
+}
+
+Setup::Setup() : m_root(chosenRoot())
 {
     // BEN10_LAUNCHER_ROOT: another install folder (tests).
     m_root = envOr("BEN10_LAUNCHER_ROOT", m_root);
+#ifdef _WIN32
+    // Git for Windows: allow paths over 260 characters in every clone, the
+    // build's own (FetchContent) included; the programs we start inherit it.
+    if (envOr("GIT_CONFIG_COUNT", "").empty())
+    {
+        SetEnvironmentVariableA("GIT_CONFIG_COUNT", "1");
+        SetEnvironmentVariableA("GIT_CONFIG_KEY_0", "core.longpaths");
+        SetEnvironmentVariableA("GIT_CONFIG_VALUE_0", "true");
+    }
+#endif
     std::error_code ec;
     fs::create_directories(pathFromUtf8(m_root) / "logs", ec);
     loadState();
+    m_snap.root = m_root;
+    m_snap.freeGb = freeGbAt(m_root);
     m_worker = std::thread([this]
                            {
                                for (;;)
@@ -288,6 +323,54 @@ void Setup::saveState()
     f << "# Protector of Earth Recomp launcher: what it remembers.\n"
       << "disc = " << disc << "\n"
       << (m_channelChosen ? "channel = " + channel + "\n" : std::string()) << "built = " << m_builtCommit << "\n";
+}
+
+std::string Setup::rootFolder()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_snap.root;
+}
+
+void Setup::setRootFolder(const std::string &folder)
+{
+    post([this, folder]
+         {
+             const fs::path wanted = fs::absolute(pathFromUtf8(folder));
+             std::error_code ec;
+             fs::create_directories(wanted / "logs", ec);
+             if (ec || !fs::is_directory(wanted / "logs"))
+             {
+                 fail("cannot use " + utf8(wanted) + " as the install folder: " + ec.message());
+                 return;
+             }
+             m_root = utf8(wanted);
+             m_builtCommit.clear();
+             m_channelChosen = false;
+             {
+                 std::lock_guard<std::mutex> lock(m_mutex);
+                 m_snap.discPath.clear();
+                 m_snap.error.clear();
+                 m_snap.discReady = m_snap.sourceReady = m_snap.built = false;
+                 m_snap.updateNote.clear();
+                 m_snap.updateIsLauncher = false;
+                 loadState();
+                 m_snap.root = m_root;
+                 m_snap.freeGb = freeGbAt(m_root);
+             }
+             // Remember it (no file when it is the launcher's own folder).
+             if (wanted == fs::absolute(pathFromUtf8(executableFolder())))
+                 fs::remove(locationFile(), ec);
+             else
+             {
+                 std::ofstream f(locationFile());
+                 f << m_root << "\n";
+                 if (!f)
+                     log("note: could not write " + utf8(locationFile()) +
+                         "; the launcher will forget this folder when it closes");
+             }
+             log("== Install folder: " + m_root);
+             detect();
+         });
 }
 
 std::string Setup::savesFolder() const { return utf8(pathFromUtf8(m_root) / "game" / "saves"); }
@@ -499,6 +582,7 @@ void Setup::detect()
         m_snap.discReady = discReady;
         m_snap.sourceReady = sourceReady;
         m_snap.built = built;
+        m_snap.freeGb = freeGbAt(m_root);
     }
     log(std::string("   disc files: ") + (discReady ? "ready" : "missing") + "; source " + ref + ": " +
         (sourceReady ? "ready" : "missing") + "; game: " + (built ? "built" : "not built"));

@@ -1,7 +1,9 @@
 // setup.h: the launcher's work: the disc, the build tools, the source, the
 // build, starting the game (decision D20).
 //
-// Everything lives in the launcher's own folder (the install folder):
+// Everything lives in the install folder: the launcher's own folder unless
+// the player chose another one (remembered in install-folder.txt next to
+// the launcher):
 //   game/            the files copied from the player's disc, and the saves
 //                    (game/saves, findings/18), kept across updates
 //   source/          the project's source at the release's tag (git), its
@@ -58,6 +60,8 @@ public:
         std::string error;       // the last step's failure, if any
         bool discReady = false;  // game/ holds the supported disc's files
         std::string discPath;    // the image last used
+        std::string root;        // the install folder
+        double freeGb = -1.0;    // free space there (< 0: unknown)
         std::vector<Tool> tools; // the build tools
         bool toolsReady = false;
         bool canInstallTools = false; // winget found (Windows)
@@ -81,11 +85,18 @@ public:
     void update();                         // newest source of the channel, rebuild
     void rebuild();                        // build again from scratch of the build folder
     void setChannel(const std::string &channel);
+    // Another install folder: nothing is moved; the launcher uses what is
+    // there (an install, or nothing yet) and remembers the choice.
+    void setRootFolder(const std::string &folder);
     void cancel() { m_cancel = true; }
     // Starts the game. False with the reason as the error.
     bool play();
 
-    std::string rootFolder() const { return m_root; }
+    // The install folder as the window shows it (thread safe).
+    std::string rootFolder();
+    // Windows' 260-character path limit: deeper install folders can break
+    // the build (dependencies hold paths of about 200 characters).
+    static constexpr size_t kLongRootWarning = 50;
     std::string savesFolder() const;
     std::string logsFolder() const;
 
@@ -112,6 +123,8 @@ private:
     void loadState();
     void saveState();
 
+    // Written only by the worker (setRootFolder), while busy; the window's
+    // actions that read it are disabled while busy.
     std::string m_root;
     std::thread m_worker;
     std::mutex m_mutex;

@@ -16,6 +16,15 @@ machine from their own disc and starts it.
 
 ## What it does
 
+Everything goes into the install folder: the launcher's own folder, or the
+one the player chose with "Change..." (remembered in `install-folder.txt`
+next to the launcher; `BEN10_LAUNCHER_ROOT` overrides both). Changing it
+moves nothing; the launcher looks at what the new folder holds. The window
+shows the free space there, and on Windows warns when the folder's path is
+longer than 50 characters (dependencies hold paths of about 200, and
+Windows' limit is 260); every program the launcher starts gets Git's
+`core.longpaths` through `GIT_CONFIG_*`.
+
 1. **Disc**: reads the `.iso` (ISO 9660), checks that `SLUS_216.61` has
    the supported SHA-1 (`ac2ef382...`, USA 1.01) and copies every file of
    the disc into `game/`. An interrupted copy resumes.
@@ -54,6 +63,7 @@ draft release for a `v*` tag.
 For tests, `BEN10_LAUNCHER_ROOT` chooses another install folder,
 `BEN10_LAUNCHER_BUILD_TYPE` and `BEN10_LAUNCHER_CMAKE_ARGS` change the
 build (Linux), and `ben10_launcher --setup <disc.iso> [--channel
-development]` runs the whole setup without a window; `--check` only
+development] [--install-folder <folder>]` runs the whole setup without a
+window (`--install-folder` also remembers the folder); `--check` only
 detects what is there and `--play` starts the installed game (a shortcut
 can point at it).
