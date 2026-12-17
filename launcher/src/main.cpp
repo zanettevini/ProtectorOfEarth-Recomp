@@ -346,8 +346,9 @@ int main(int argc, char **argv)
         if (titleFont)
             ImGui::PopFont();
         ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
-        ImGui::Text("Ben 10: Protector of Earth (PS2), rebuilt as a native PC game from your own disc.  Launcher %s, %s channel",
-                    LAUNCHER_VERSION, s.channel.c_str());
+        const std::string game = s.channel == "release" && !s.wantedRef.empty() ? ", game " + s.wantedRef : std::string();
+        ImGui::TextUnformatted("Ben 10: Protector of Earth (PS2), rebuilt as a native PC game from your own disc.");
+        ImGui::Text("Launcher %s, %s channel%s", LAUNCHER_VERSION, s.channel.c_str(), game.c_str());
         ImGui::PopStyleColor();
         if (!s.updateNote.empty())
         {
@@ -448,7 +449,8 @@ int main(int argc, char **argv)
                 ImGui::PopStyleColor();
             }
             ImGui::Unindent(30.0f);
-            statusLine(s.sourceReady, "3. The source", s.sourceReady ? s.wantedRef : "to download: " + s.wantedRef);
+            statusLine(s.sourceReady, "3. The source",
+                       (s.sourceReady ? "" : "to download: ") + (s.wantedRef.empty() ? std::string("the newest release") : s.wantedRef));
             statusLine(s.built, "4. The game", s.built ? "built" : "to build");
             ImGui::EndChild();
             ImGui::Spacing();

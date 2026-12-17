@@ -393,6 +393,13 @@ Each decision: what, why, alternatives, and status
   game. Without it every player would need Java, Ghidra and its PS2
   extension and several minutes of analysis before the build. AGENTS.md
   s.2 lists it as the one exception to "nothing derived from the game".
+- **Updates without a new launcher** (2026-12-17): on the release channel
+  the launcher builds the newest `v*` tag whose
+  `launcher/REQUIRED_LAUNCHER.txt` (the oldest launcher version that can
+  build it) it meets, and offers "Update now" for a newer one. A release
+  raises that file only when the launcher's own work changes (new build
+  steps, new tools, a new layout); then players download the new
+  launcher.
 - **Instead of**: a prebuilt executable (it would contain the game's
   translated code); a plain build script (needs the tools installed by
   hand); an existing third-party launcher framework (depends on another

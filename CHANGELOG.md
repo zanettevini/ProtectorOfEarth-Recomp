@@ -25,8 +25,9 @@ in the download.
   reverb; the Bink movies with picture and sound.
 - **Saves** as memory-card folders in `game/saves`.
 - **The launcher**: checks the disc image, installs the build tools,
-  downloads and builds the source, starts the game, updates it; one log
-  per session in `logs/`.
+  downloads and builds the source, starts the game, updates it to newer
+  releases with "Update now" (a new launcher only when a release needs
+  one); the install folder can be chosen; one log per session in `logs/`.
 
 ### Known issues
 

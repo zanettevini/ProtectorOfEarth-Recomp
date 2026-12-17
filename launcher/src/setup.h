@@ -6,7 +6,8 @@
 // the launcher):
 //   game/            the files copied from the player's disc, and the saves
 //                    (game/saves, findings/18), kept across updates
-//   source/          the project's source at the release's tag (git), its
+//   source/          the project's source (git) at the newest release this
+//                    launcher can build (release channel) or main, its
 //                    build in source/out/build/launcher/; source/game is a
 //                    link to ../game (the recompiler reads game/SLUS_216.61)
 //   logs/            one log per game session
@@ -70,6 +71,7 @@ public:
         bool running = false;         // the game runs
         std::string channel;          // "release" or "development"
         std::string wantedRef;        // tag or branch the source should be at
+                                      // (empty: the newest release, not chosen yet)
         std::string updateNote;       // a newer version, if one was found
         bool updateIsLauncher = false; // the newer version needs a new launcher
     };
@@ -115,6 +117,11 @@ private:
     bool stepSource();
     bool stepBuild(bool clean);
     void checkUpdates();
+    // The newest release tag in source/ whose launcher/REQUIRED_LAUNCHER.txt
+    // this launcher meets; `tooNew` gets a newer tag that needs a newer
+    // launcher, if any. Empty when there is none.
+    std::string pickRelease(std::string &tooNew);
+    void setReleaseTag(const std::string &tag);
 
     std::string gitPath() const;
     std::string headCommit();
@@ -135,6 +142,8 @@ private:
     Snapshot m_snap;              // guarded by m_mutex
     std::vector<std::string> m_log; // guarded by m_mutex
     std::string m_builtCommit;    // from launcher.ini
+    std::string m_releaseTag;     // the release the source is at (launcher.ini)
+    std::string m_repository;     // kRepositoryUrl, or BEN10_LAUNCHER_REPO (tests)
     bool m_channelChosen = false; // the channel was set in launcher.ini or by the player
     std::string m_vsPath;         // Visual Studio (Build Tools) folder
     std::string m_pythonPath;

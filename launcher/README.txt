@@ -40,9 +40,11 @@ source       the port's source code and its build
 
 Updates
 -------
-The launcher tells you when a new version is out. Download the new
-launcher, unzip it over this folder, start it and press "Install": your
-saves and the game's files are kept. Choosing another install folder in
+The launcher tells you when a new version is out: press "Update now" and
+it downloads and builds it (much faster than the first time). Only when a
+version needs a newer launcher does it say so: then download the new
+launcher from the releases page, unzip it over this folder, start it and
+press "Install". Your saves and the game's files are always kept. Choosing another install folder in
 "Options" moves nothing: to move an install, move its folder, then
 choose it there.
 

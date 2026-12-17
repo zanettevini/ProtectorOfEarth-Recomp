@@ -32,11 +32,14 @@ Windows' limit is 260); every program the launcher starts gets Git's
    with clang-cl and CMake (decision D16), found with `vswhere` and the
    usual install folders, installed with `winget` when missing. On Linux
    it only checks for git, python3, cmake, ninja and a C++ compiler.
-3. **Source**: `git clone --recursive` at the tag `v<VERSION.txt>` (the
-   release channel) or `main` (the development channel) into `source/`;
-   an update resets the PS2Recomp submodule (CMake applies the project's
-   patches again) and checks out the new reference. `source/game` is a
-   link (a junction on Windows) to `game/`.
+3. **Source**: `git clone` into `source/`, or `git fetch --tags` there,
+   then a checkout of `main` (the development channel) or, on the release
+   channel, of the newest `v*` tag whose `launcher/REQUIRED_LAUNCHER.txt`
+   is not newer than the launcher's own version (a tag without the file
+   needs none); the tag is remembered in `launcher.ini` (`release = `).
+   The PS2Recomp submodule is reset first (CMake applies the project's
+   patches again) and updated after. `source/game` is a link (a junction
+   on Windows) to `game/`.
 4. **Build**: configure, `ben10_codegen`, configure again, `ben10_poe`
    (docs/01-building.md s.5), with clang-cl inside `vcvars64.bat` on
    Windows, into `source/out/build/launcher`. One compiler per 3 GB of
@@ -44,9 +47,18 @@ Windows' limit is 260); every program the launcher starts gets Git's
 5. **Play**: `ben10_poe <game>/SLUS_216.61` with the install folder as the
    working folder, `BEN10_SETTINGS` set to `ben10_poe.ini` there, the
    output in `logs/game-<date>.log` (the newest 10 kept).
-6. **Updates**: on the release channel, a newer `v*` tag means a new
-   launcher (it builds its own version); on the development channel, new
-   commits on `main` are built with "Update now".
+6. **Updates** (at start and with "Check for updates"): on the release
+   channel the launcher fetches the tags and offers "Update now" for a
+   newer release it can build, or, when the newest needs a newer launcher,
+   points to the releases page; on the development channel, new commits
+   on `main` are built with "Update now". Before the first release (no
+   `v*` tag at all) a launcher whose channel was not chosen uses the
+   development channel.
+
+`launcher/REQUIRED_LAUNCHER.txt` holds the oldest launcher version that
+can build this source. Raise it in a release only when the launcher's own
+work changes (new build steps or tools, a new layout); `BEN10_LAUNCHER_REPO`
+points the launcher at another repository for tests.
 
 ## Build it
 

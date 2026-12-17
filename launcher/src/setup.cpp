@@ -159,6 +159,8 @@ Setup::Setup() : m_root(chosenRoot())
 {
     // BEN10_LAUNCHER_ROOT: another install folder (tests).
     m_root = envOr("BEN10_LAUNCHER_ROOT", m_root);
+    // BEN10_LAUNCHER_REPO: another repository (tests).
+    m_repository = envOr("BEN10_LAUNCHER_REPO", kRepositoryUrl);
 #ifdef _WIN32
     // Git for Windows: allow paths over 260 characters in every clone, the
     // build's own (FetchContent) included; the programs we start inherit it.
@@ -292,6 +294,7 @@ void Setup::loadState()
     std::ifstream f(pathFromUtf8(m_root) / "launcher.ini");
     std::string line;
     m_snap.channel = "release";
+    m_releaseTag.clear();
     while (std::getline(f, line))
     {
         const size_t eq = line.find('=');
@@ -307,8 +310,10 @@ void Setup::loadState()
         }
         else if (k == "built")
             m_builtCommit = v;
+        else if (k == "release")
+            m_releaseTag = v;
     }
-    m_snap.wantedRef = m_snap.channel == "release" ? std::string("v") + LAUNCHER_VERSION : "main";
+    m_snap.wantedRef = m_snap.channel == "release" ? m_releaseTag : "main";
 }
 
 void Setup::saveState()
@@ -322,7 +327,9 @@ void Setup::saveState()
     std::ofstream f(pathFromUtf8(m_root) / "launcher.ini");
     f << "# Protector of Earth Recomp launcher: what it remembers.\n"
       << "disc = " << disc << "\n"
-      << (m_channelChosen ? "channel = " + channel + "\n" : std::string()) << "built = " << m_builtCommit << "\n";
+      << (m_channelChosen ? "channel = " + channel + "\n" : std::string())
+      << (m_releaseTag.empty() ? std::string() : "release = " + m_releaseTag + "\n")
+      << "built = " << m_builtCommit << "\n";
 }
 
 std::string Setup::rootFolder()
@@ -564,7 +571,7 @@ void Setup::detect()
         std::lock_guard<std::mutex> lock(m_mutex);
         ref = m_snap.wantedRef;
     }
-    if (!head.empty())
+    if (!head.empty() && !ref.empty())
     {
         runCommand({{gitPath(), "-C", utf8(pathFromUtf8(m_root) / "source"), "rev-parse", ref + "^{commit}"}, {}, {}},
                    [&](const std::string &l)
@@ -584,14 +591,68 @@ void Setup::detect()
         m_snap.built = built;
         m_snap.freeGb = freeGbAt(m_root);
     }
-    log(std::string("   disc files: ") + (discReady ? "ready" : "missing") + "; source " + ref + ": " +
+    log(std::string("   disc files: ") + (discReady ? "ready" : "missing") + "; source " +
+        (ref.empty() ? std::string("(newest release)") : ref) + ": " +
         (sourceReady ? "ready" : "missing") + "; game: " + (built ? "built" : "not built"));
     if (toolsReady)
         checkUpdates();
 }
 
-// A newer release (a newer launcher) or, on the development channel, newer
-// commits on main.
+std::string Setup::pickRelease(std::string &tooNew)
+{
+    const std::string git = gitPath();
+    const std::string src = utf8(pathFromUtf8(m_root) / "source");
+    struct Tag
+    {
+        int v[3];
+        std::string name;
+    };
+    std::vector<Tag> tags;
+    runCommand({{git, "-C", src, "tag", "--list", "v*"}, {}, {}},
+               [&](const std::string &l)
+               {
+                   Tag t;
+                   t.name = trim(l);
+                   if (parseVersion(t.name, t.v))
+                       tags.push_back(t);
+               });
+    std::sort(tags.begin(), tags.end(), [](const Tag &a, const Tag &b) { return newer(a.v, b.v); });
+    int own[3] = {0, 0, 0};
+    parseVersion(LAUNCHER_VERSION, own);
+    tooNew.clear();
+    for (const Tag &t : tags)
+    {
+        // The oldest launcher that can build this release (none: any).
+        std::string required;
+        runCommand({{git, "-C", src, "show", t.name + ":launcher/REQUIRED_LAUNCHER.txt"}, {}, {}},
+                   [&](const std::string &l)
+                   {
+                       if (required.empty())
+                           required = trim(l);
+                   });
+        int need[3] = {0, 0, 0};
+        parseVersion(required, need);
+        if (!newer(need, own))
+            return t.name;
+        if (tooNew.empty())
+            tooNew = t.name;
+    }
+    return {};
+}
+
+void Setup::setReleaseTag(const std::string &tag)
+{
+    m_releaseTag = tag;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_snap.channel == "release")
+            m_snap.wantedRef = tag;
+    }
+    saveState();
+}
+
+// A newer release, or one that needs a newer launcher; on the development
+// channel, newer commits on main.
 void Setup::checkUpdates()
 {
     const std::string git = gitPath();
@@ -604,40 +665,44 @@ void Setup::checkUpdates()
     bool isLauncher = false;
     if (channel == "release")
     {
-        int own[3] = {0, 0, 0}, best[3] = {0, 0, 0};
-        parseVersion(LAUNCHER_VERSION, own);
-        std::string bestTag;
-        bool ownTag = false, listed = false;
-        listed = runCommand({{git, "ls-remote", "--tags", "--refs", kRepositoryUrl}, {}, {}},
-                   [&](const std::string &l)
-                   {
-                       const size_t at = l.find("refs/tags/");
-                       if (at != std::string::npos && l.substr(at + 10) == std::string("v") + LAUNCHER_VERSION)
-                           ownTag = true;
-                       int v[3];
-                       if (at != std::string::npos && parseVersion(l.substr(at + 10), v) && newer(v, best))
-                       {
-                           std::copy(v, v + 3, best);
-                           bestTag = l.substr(at + 10);
-                       }
-                   }) == 0;
-        if (!bestTag.empty() && newer(best, own))
-        {
-            note = "Version " + bestTag + " is out: download its launcher from the releases page.";
-            isLauncher = true;
-        }
-        // A launcher built before its version was tagged (a test build):
-        // the development channel, unless the player chose a channel.
-        if (listed && !ownTag && !m_channelChosen)
+        // Any release at all? Before the first one (test launchers), the
+        // development channel, unless the player chose a channel.
+        bool anyTag = false;
+        const bool listed = runCommand({{git, "ls-remote", "--tags", "--refs", m_repository}, {}, {}},
+                                       [&](const std::string &l)
+                                       {
+                                           const size_t at = l.find("refs/tags/");
+                                           int v[3];
+                                           if (at != std::string::npos && parseVersion(l.substr(at + 10), v))
+                                               anyTag = true;
+                                       }) == 0;
+        if (listed && !anyTag && !m_channelChosen)
         {
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_snap.channel = "development";
                 m_snap.wantedRef = "main";
             }
-            log(std::string("   no release v") + LAUNCHER_VERSION + " yet: using the development channel");
+            log("   no release yet: using the development channel");
             post([this] { detect(); });
             return;
+        }
+        // Installed: fetch the tags and see what this launcher can build.
+        if (!m_releaseTag.empty() && fs::exists(pathFromUtf8(m_root) / "source" / ".git"))
+        {
+            const std::string src = utf8(pathFromUtf8(m_root) / "source");
+            runCommand({{git, "-C", src, "fetch", "--quiet", "--tags", "--force", "origin"}, {}, {{"GIT_TERMINAL_PROMPT", "0"}}},
+                       [](const std::string &) {});
+            std::string tooNew;
+            const std::string best = pickRelease(tooNew);
+            int a[3], b[3];
+            if (!best.empty() && parseVersion(best, a) && parseVersion(m_releaseTag, b) && newer(a, b))
+                note = "Version " + best + " is out.";
+            else if (!tooNew.empty())
+            {
+                note = "Version " + tooNew + " is out and needs a newer launcher: download it from the releases page.";
+                isLauncher = true;
+            }
         }
     }
     else if (fs::exists(pathFromUtf8(m_root) / "source" / ".git"))
@@ -859,9 +924,12 @@ bool Setup::stepSource()
     }
     // Git never asks for a password (the repository is public).
     const std::vector<std::pair<std::string, std::string>> env = {{"GIT_TERMINAL_PROMPT", "0"}};
+    const bool release = ref != "main";
+    const std::string shown = release ? (ref.empty() ? std::string("the newest release") : ref) : ref;
+    const std::string sub = utf8(src / "thirdparty" / "PS2Recomp");
     if (!fs::exists(src / ".git"))
     {
-        setTask("Downloading the source (" + ref + ")");
+        setTask("Downloading the source (" + shown + ")");
         std::error_code ec;
         if (fs::exists(src) && !fs::is_empty(src, ec))
         {
@@ -870,7 +938,8 @@ bool Setup::stepSource()
             fs::remove_all(aside, ec);
             fs::rename(src, aside, ec);
         }
-        if (run({{git, "-c", "core.longpaths=true", "clone", "--recursive", "--branch", ref, kRepositoryUrl, s}, utf8(root), env}) != 0)
+        // The submodules come below, once the reference is chosen.
+        if (run({{git, "-c", "core.longpaths=true", "clone", m_repository, s}, utf8(root), env}) != 0)
         {
             fail("Downloading the source failed. Check the internet connection; see the log.");
             return false;
@@ -879,10 +948,9 @@ bool Setup::stepSource()
     }
     else
     {
-        setTask("Updating the source (" + ref + ")");
+        setTask("Updating the source (" + shown + ")");
         // The recompiler's submodule carries the project's patches, applied
         // by CMake (AGENTS.md s.5): reset it, CMake applies them again.
-        const std::string sub = utf8(src / "thirdparty" / "PS2Recomp");
         run({{git, "-C", sub, "checkout", "--", "."}, {}, env});
         run({{git, "-C", sub, "clean", "-fdq"}, {}, env});
         if (run({{git, "-C", s, "fetch", "--tags", "--force", "origin"}, {}, env}) != 0)
@@ -890,14 +958,31 @@ bool Setup::stepSource()
             fail("Downloading the update failed. Check the internet connection; see the log.");
             return false;
         }
-        const bool ok = ref == "main" ? run({{git, "-C", s, "checkout", "--force", "-B", "main", "origin/main"}, {}, env}) == 0
-                                      : run({{git, "-C", s, "checkout", "--force", ref}, {}, env}) == 0;
-        if (!ok || run({{git, "-C", s, "submodule", "update", "--init", "--recursive", "--force"}, {}, env}) != 0)
+    }
+    // The release channel: the newest release this launcher can build.
+    if (release)
+    {
+        std::string tooNew;
+        const std::string tag = pickRelease(tooNew);
+        if (tag.empty())
         {
-            fail("Switching the source to " + ref + " failed; see the log.");
+            fail(tooNew.empty() ? "No release of the port was found; choose the development channel in Options."
+                                : "Release " + tooNew + " needs a newer launcher: download it from the releases page.");
             return false;
         }
+        if (!tooNew.empty())
+            log("   " + tooNew + " needs a newer launcher; using " + tag);
+        ref = tag;
     }
+    const bool ok = !release ? run({{git, "-C", s, "checkout", "--force", "-B", "main", "origin/main"}, {}, env}) == 0
+                             : run({{git, "-C", s, "checkout", "--force", ref}, {}, env}) == 0;
+    if (!ok || run({{git, "-C", s, "submodule", "update", "--init", "--recursive", "--force"}, {}, env}) != 0)
+    {
+        fail("Switching the source to " + ref + " failed; see the log.");
+        return false;
+    }
+    if (release)
+        setReleaseTag(ref);
     // source/game -> ../game: the recompiler reads game/SLUS_216.61 from the
     // source folder, the saves stay in the install folder's game/.
     const fs::path link = src / "game";
@@ -1095,7 +1180,7 @@ void Setup::setChannel(const std::string &channel)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_snap.channel = channel;
-        m_snap.wantedRef = channel == "release" ? std::string("v") + LAUNCHER_VERSION : "main";
+        m_snap.wantedRef = channel == "release" ? m_releaseTag : "main";
     }
     saveState();
     refresh();

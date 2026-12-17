@@ -10,7 +10,10 @@ release workflow (`.github/workflows/launcher.yml`), README and
 CHANGELOG. To do: the launcher run end to end on Windows by the
 maintainer (a MinGW build was sent for it); the Windows confirmations of
 B27/B29 and the playthrough logs; then VERSION.txt to 0.1.0, the tag
-v0.1.0, the draft release checked and published.
+v0.1.0, the draft release checked and published. Each later release:
+raise `launcher/REQUIRED_LAUNCHER.txt` to the new version only if the
+launcher's own work changed (D20); otherwise launchers already out update
+to it with "Update now".
 
 **Playable from start to end (the maintainer's goal, 2026-12-13).** The
 first run to the Area 51 boss had no crash or freeze until the boss,
