@@ -72,6 +72,8 @@ namespace ben10::settings
                 {"no_flicker_blur", "BEN10_NATIVE_SHARP", "Graphics", "Anti-Flicker", "The PS2's blend of two lines", "0",
                  {{"0", "On"}, {"1", "Off"}}},
                 {"full_colour", "BEN10_NATIVE_FULL_COLOUR", "Graphics", "Full Colour", "No 16-bit dithering", "0", kOnOff},
+                {"fast_vu_math", "BEN10_VU_FAST_MATH", "Graphics", "Fast VU Math",
+                 "Faster effects; may differ slightly from the PS2 (next start)", "0", kOnOff},
                 {"presenter", "BEN10_PRESENTER", "Graphics", nullptr, nullptr, "", {}},
                 {"gpu_presentation", "BEN10_NATIVE_PRESENT", "Graphics", nullptr, nullptr, "", {}},
                 // Controls

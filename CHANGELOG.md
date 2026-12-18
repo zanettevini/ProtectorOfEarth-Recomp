@@ -18,7 +18,8 @@ in the download.
 - **Widescreen** (the game's own 16:9 mode) and **60 fps** in the levels
   (falls back to 30 where the PC cannot keep up), as options.
 - **PC Settings** inside the game's pause and options menus; most options
-  change while playing.
+  change while playing. **Fast VU Math** (off by default) trades the
+  PS2's exact float edge cases for less work in effect-heavy scenes.
 - **Controllers**: keyboard and any gamepad (SDL3), vibration, two-player
   co-op with a second gamepad.
 - **Sound** from the port's own SPU2 model and native audio modules, with
@@ -27,7 +28,9 @@ in the download.
 - **The launcher**: checks the disc image, installs the build tools,
   downloads and builds the source, starts the game, updates it to newer
   releases with "Update now" (a new launcher only when a release needs
-  one); the install folder can be chosen; one log per session in `logs/`.
+  one); the install folder can be chosen; the first start uses
+  widescreen, 60 fps and 3x resolution; one log per session in `logs/`.
+- The version and commit in the window's title and the log's first line.
 
 ### Known issues
 

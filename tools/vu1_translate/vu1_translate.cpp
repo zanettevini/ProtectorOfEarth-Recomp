@@ -928,6 +928,7 @@ int main(int argc, char **argv)
           << "        // cycle apart; the exact body below if the state at entry or a result\n"
           << "        // is outside what the lean code models.\n"
           << "        if (NativeLean::enabled())\n        {\n"
+          << "@BODY@"
           << "            const uint64_t c0 = NativeLean::cycle(vu);\n"
           << "            if (NativeLean::canEnter<" << n << "u>(vu)";
         for (size_t i = 0; i < n; ++i)
@@ -996,7 +997,7 @@ int main(int argc, char **argv)
                 if (needMac[i])
                     c << "                uint32_t mac" << i << " = 0u, st" << i << "s = 0u;\n";
                 c << "                const __m128 ur" << i << " = NativeLean::fmac<" << H(u) << ", " << unsigned(lp[i].known) << "u, "
-                  << (needMac[i] ? "true" : "false") << ", 0x" << std::hex << (1u << (i % 32u)) << std::dec << "u>(guard, " << V(fs(u)) << ", " << V(ft(u)) << ", vacc, " << q
+                  << (needMac[i] ? "true" : "false") << ", 0x" << std::hex << (1u << (i % 32u)) << std::dec << "u, @FAST@>(guard, " << V(fs(u)) << ", " << V(ft(u)) << ", vacc, " << q
                   << ", fi, " << (needMac[i] ? "&mac" + std::to_string(i) : std::string("nullptr")) << ", "
                   << (needMac[i] ? "&st" + std::to_string(i) + "s" : std::string("nullptr")) << ");\n";
                 if (ui[i].toAcc)
@@ -1201,8 +1202,21 @@ int main(int argc, char **argv)
             c << "                    issue[" << i << "] = c0 + " << i << "u;\n";
         c << "                    goto lean_done;\n                }\n                NativeLean::countGuard(vu, 0x" << std::hex << block.pc
           << std::dec << "u, guard);\n"
-          << "            }\n            else\n                NativeLean::countRejected(vu);\n        }\n#endif\n";
-        return c.str();
+          << "            }\n            else\n                NativeLean::countRejected(vu);\n@END@        }\n#endif\n";
+        // Two copies of the body: with the fast VU math option (no FMAC
+        // checks, findings/57) and without; chosen once per entry.
+        const std::string all = c.str();
+        const size_t b0 = all.find("@BODY@"), e0 = all.find("@END@");
+        const std::string head = all.substr(0, b0), body = all.substr(b0 + 6, e0 - b0 - 6), tail = all.substr(e0 + 5);
+        const auto with = [&](const char *fast)
+        {
+            std::string t = body;
+            for (size_t at = t.find("@FAST@"); at != std::string::npos; at = t.find("@FAST@", at))
+                t.replace(at, 6, fast);
+            return t;
+        };
+        return head + "        if (NativeLean::fastMath())\n        {\n" + with("true") + "        }\n        else\n        {\n" +
+               with("false") + "        }\n" + tail;
     };
     size_t b = 0;
     for (const auto &[key, block] : blocks)

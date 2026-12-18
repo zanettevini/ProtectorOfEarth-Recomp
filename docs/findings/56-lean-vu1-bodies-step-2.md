@@ -91,4 +91,4 @@ is what a mode that gives up exactness would gain.
 - An optional non-exact VU math mode would use the
   lean bodies without the tests. It changes results in edge cases
   (overflow, denormals, double rounding of products), so it would be a
-  setting, off by default.
+  setting, off by default. Done: findings/57.

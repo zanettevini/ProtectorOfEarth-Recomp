@@ -320,6 +320,24 @@ struct NativeLean
         static const bool on = []
         {
             const char *v = std::getenv("BEN10_VU1_LEAN");
+            return (v != nullptr && v[0] == '1') || fastMath();
+        }();
+        return on;
+    }
+    // The fast VU math option (BEN10_VU_FAST_MATH=1, "Fast VU Math" in PC
+    // Settings; off by default, read once): the lean bodies run, and their
+    // FMAC words skip the PS2's edge cases (findings/57): the operands are
+    // used as they are, and a result is the host's IEEE result with the
+    // PS2's range applied (largest finite value for an overflow, signed
+    // zero for a denormal). The exact model can differ in the last bits of
+    // some products and sums, with an infinity, NaN or denormal operand
+    // loaded from memory, and in the overflow and underflow flags. Off:
+    // exact results.
+    static BEN10_VU_FORCEINLINE bool fastMath()
+    {
+        static const bool on = []
+        {
+            const char *v = std::getenv("BEN10_VU_FAST_MATH");
             return v != nullptr && v[0] == '1';
         }();
         return on;
@@ -447,7 +465,10 @@ struct NativeLean
     // caller writes the DEST lanes); sets guard when a DEST lane does not
     // qualify for the fast path. With kFlags, also the flag entry the exact
     // model would queue: mac, and status as appendFmacFlagEntry stores it.
-    template <uint32_t W, uint8_t kKnown, bool kFlags, uint32_t kGuardBit = 1u>
+    // kFast (the fast VU math option): the operands as they are, no
+    // fast-path tests and no guard; the result is put in the PS2's range and
+    // the flags come from it.
+    template <uint32_t W, uint8_t kKnown, bool kFlags, uint32_t kGuardBit = 1u, bool kFast = false>
     static BEN10_VU_FORCEINLINE __m128 fmac(uint32_t &guard, __m128 fsRaw, __m128 ftRaw, __m128 accRaw, float q, float i,
                                             uint32_t *macOut, uint32_t *statusOut)
     {
@@ -459,24 +480,27 @@ struct NativeLean
         // (upperOperandLanes).
         constexpr uint32_t kLanes = kCross ? (((kDest & 0xEu) != 0u ? 0xEu : 0u) | (kDest & 0x1u)) : kDest;
         const __m128 keep = destMask<kLanes>();
-        const __m128 vs = _mm_and_ps(keep, (kKnown & 0x1u) ? fsRaw : norm(fsRaw));
+        // kFast: the operands as they are (not put in the PS2's range first;
+        // the fast mode's own FMAC results always are, findings/57 s.2).
+        constexpr uint8_t kSkip = kFast ? 0x7u : 0x0u;
+        const __m128 vs = _mm_and_ps(keep, ((kKnown | kSkip) & 0x1u) ? fsRaw : norm(fsRaw));
         __m128 vt = _mm_setzero_ps();
         if constexpr (u.src == kSrcFt)
-            vt = _mm_and_ps(keep, (kKnown & 0x2u) ? ftRaw : norm(ftRaw));
+            vt = _mm_and_ps(keep, ((kKnown | kSkip) & 0x2u) ? ftRaw : norm(ftRaw));
         __m128 va = _mm_setzero_ps();
         if constexpr (u.op == kOpMadd || u.op == kOpMsub || u.op == kOpOpmsub)
-            va = _mm_and_ps(keep, (kKnown & 0x4u) ? accRaw : norm(accRaw));
+            va = _mm_and_ps(keep, ((kKnown | kSkip) & 0x4u) ? accRaw : norm(accRaw));
         // The second operand, four lanes.
         __m128 b = vt;
         if constexpr (u.src == kSrcBroadcast)
         {
             const float raw = lane(ftRaw, upperOp(W) & 3u);
-            b = _mm_set1_ps((kKnown & 0x2u) ? raw : normScalar(raw)); // BEN10_VU_BROADCAST_FT
+            b = _mm_set1_ps(((kKnown | kSkip) & 0x2u) ? raw : normScalar(raw)); // BEN10_VU_BROADCAST_FT
         }
         else if constexpr (u.src == kSrcQ)
-            b = _mm_set1_ps(normScalar(q));
+            b = _mm_set1_ps(kSkip ? q : normScalar(q));
         else if constexpr (u.src == kSrcI)
-            b = _mm_set1_ps(normScalar(i));
+            b = _mm_set1_ps(kSkip ? i : normScalar(i));
         // The product operands (applyFmacDest's opLeft/opRight) and the
         // result, as the executor computes them.
         __m128 left = vs;
@@ -503,6 +527,28 @@ struct NativeLean
         else
             r = _mm_sub_ps(va, _mm_mul_ps(vs, b));
 
+        if constexpr (kFast)
+        {
+            // The PS2's range: exponent 255 -> the largest finite value with
+            // the sign, exponent 0 -> the signed zero (as normalizeOperands4).
+            r = norm(r);
+            if constexpr (kFlags)
+            {
+                constexpr uint32_t kDestLanesFast = ps2_vu1_fmac_detail::kReverse4[kDest];
+                const __m128i bits = _mm_castps_si128(r);
+                const __m128i isZero = _mm_cmpeq_epi32(_mm_and_si128(bits, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128());
+                const uint32_t zeroLanes = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(isZero))) & kDestLanesFast;
+                const uint32_t signLanes = static_cast<uint32_t>(_mm_movemask_ps(r)) & kDestLanesFast;
+                const uint32_t current = (zeroLanes != 0u ? 0x1u : 0u) | (signLanes != 0u ? 0x2u : 0u);
+                *macOut = static_cast<uint32_t>(ps2_vu1_fmac_detail::kReverse4[zeroLanes]) |
+                          (static_cast<uint32_t>(ps2_vu1_fmac_detail::kReverse4[signLanes]) << 4);
+                *statusOut = current | (current << 6); // appendFmacFlagEntry
+            }
+            (void)guard;
+            return r;
+        }
+        else
+        {
         // fmacFlagsFast, with applyFmacDest's second tries folded in:
         // - a product-sum word (isProductSum): range, product range, or a
         //   zero result with a zero product operand;
@@ -562,6 +608,7 @@ struct NativeLean
             *statusOut = current | ((current | extraSticky) << 6); // appendFmacFlagEntry
         }
         return r;
+        }
     }
     // MAX/MINI (vuRawMinMax4 on the raw registers; MAXi/MINIi take I raw).
     template <uint32_t W>
