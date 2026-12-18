@@ -37,10 +37,19 @@ struct Command
 
 // Runs a command to its end. onLine gets each output line (stdout and
 // stderr together; "\r" also ends a line, for progress bars). cancel set
-// to true stops the command. Returns its exit code, or -1 if it could not
+// to true stops the command and every program it started (on Windows a job
+// object; elsewhere its process group). Returns its exit code, or -1 if it could not
 // be started (the reason as a line).
 int runCommand(const Command &cmd, const std::function<void(const std::string &)> &onLine,
                const std::atomic<bool> *cancel = nullptr);
+
+#ifdef _WIN32
+// The environment a batch file leaves behind (vcvars64.bat: the compiler's
+// PATH, INCLUDE, LIB...), read through "cmd /u" so that every value, accents
+// included, arrives intact. Empty if the batch file failed.
+std::vector<std::pair<std::string, std::string>> environmentAfter(const std::string &batchFile,
+                                                                  const std::vector<std::string> &batchArgs = {});
+#endif
 
 // A program started without waiting (the game).
 class Running

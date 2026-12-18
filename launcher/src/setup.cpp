@@ -1056,25 +1056,25 @@ bool Setup::stepBuild(bool clean)
         {"Preparing the build", {"cmake", "-S", utf8(src), "-B", b}, 0.10f, 0.12f},
         {"Compiling the game (this takes a while)", {"cmake", "--build", b, "--target", "ben10_poe", "--", "-j", jobsArg}, 0.12f, 1.0f},
     };
+#ifdef _WIN32
+    // The compiler's environment, from vcvars64.bat, given to every phase.
+    const std::string vcvars = utf8(pathFromUtf8(m_vsPath) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat");
+    setTask("Preparing the compiler", 0.0f);
+    const std::vector<std::pair<std::string, std::string>> compilerEnv = environmentAfter(vcvars);
+    if (compilerEnv.empty())
+    {
+        fail("Could not prepare the compiler (" + vcvars + " failed). Repair Visual Studio Build Tools in "
+             "\"Visual Studio Installer\", then press Build again.");
+        return false;
+    }
+#endif
     for (const Phase &p : phases)
     {
         setTask(p.name, p.from);
         Command cmd;
-#ifdef _WIN32
-        // The compiler's environment: run the phase inside vcvars64.bat
-        // through a small batch file.
-        const fs::path bat = pathFromUtf8(m_root) / "logs" / "build-step.bat";
-        {
-            std::ofstream f(bat);
-            f << "@echo off\r\ncall \"" << utf8(pathFromUtf8(m_vsPath) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat")
-              << "\" >nul\r\nif errorlevel 1 exit /b 1\r\n";
-            for (const std::string &a : p.args)
-                f << "\"" << a << "\" ";
-            f << "\r\nexit /b %ERRORLEVEL%\r\n";
-        }
-        cmd.args = {utf8(bat)};
-#else
         cmd.args = p.args;
+#ifdef _WIN32
+        cmd.env = compilerEnv;
 #endif
         const float from = p.from, to = p.to;
         const int code = run(cmd, [&](const std::string &line)

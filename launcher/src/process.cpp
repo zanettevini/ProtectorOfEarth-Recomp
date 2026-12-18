@@ -228,16 +228,34 @@ int runCommand(const Command &cmd, const std::function<void(const std::string &)
     }
     std::wstring env = environmentBlock(cmd);
     const std::wstring cwd = widen(cmd.cwd);
+    // A job holds the program and everything it starts (cmake -> ninja ->
+    // the compilers): Cancel ends them all, and so does the launcher closing.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job)
+    {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    }
     const BOOL ok = CreateProcessW(app.c_str(), line.data(), nullptr, nullptr, TRUE,
-                                   CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env.data(),
+                                   CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, env.data(),
                                    cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
     CloseHandle(writeEnd);
     if (!ok)
     {
+        const DWORD error = GetLastError();
         CloseHandle(readEnd);
-        onLine("Could not start " + cmd.args[0] + " (error " + std::to_string(GetLastError()) + ").");
+        if (job)
+            CloseHandle(job);
+        onLine("Could not start " + cmd.args[0] + " (error " + std::to_string(error) + ").");
         return -1;
     }
+    if (job && !AssignProcessToJobObject(job, pi.hProcess))
+    {
+        CloseHandle(job); // (inside another job that forbids nesting: no tree kill)
+        job = nullptr;
+    }
+    ResumeThread(pi.hThread);
     LineSplitter split(onLine);
     char buf[4096];
     for (;;)
@@ -248,7 +266,12 @@ int runCommand(const Command &cmd, const std::function<void(const std::string &)
         if (avail == 0)
         {
             if (cancel && cancel->load())
-                TerminateProcess(pi.hProcess, 1);
+            {
+                if (job)
+                    TerminateJobObject(job, 1);
+                else
+                    TerminateProcess(pi.hProcess, 1);
+            }
             if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0)
             {
                 // Read what is left.
@@ -272,7 +295,71 @@ int runCommand(const Command &cmd, const std::function<void(const std::string &)
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     CloseHandle(readEnd);
+    if (job)
+        CloseHandle(job); // ends whatever the program left running
     return int(code);
+}
+
+std::vector<std::pair<std::string, std::string>> environmentAfter(const std::string &batchFile,
+                                                                  const std::vector<std::string> &batchArgs)
+{
+    std::vector<std::pair<std::string, std::string>> vars;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE readEnd = nullptr, writeEnd = nullptr;
+    if (!CreatePipe(&readEnd, &writeEnd, &sa, 0))
+        return vars;
+    SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
+    wchar_t comspec[MAX_PATH] = L"C:\\Windows\\System32\\cmd.exe";
+    GetEnvironmentVariableW(L"ComSpec", comspec, MAX_PATH);
+    // cmd /u: internal commands (set) write UTF-16 to the pipe. The batch
+    // file's own output goes to nul.
+    std::wstring args;
+    for (const std::string &a : batchArgs)
+        args += L" " + quoteArg(widen(a));
+    std::wstring line = quoteArg(comspec) + L" /d /u /s /c \"call " + quoteArg(widen(batchFile)) + args +
+                        L" >nul 2>&1 && set\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = writeEnd;
+    si.hStdError = writeEnd;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(comspec, line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(writeEnd);
+    if (!ok)
+    {
+        CloseHandle(readEnd);
+        return vars;
+    }
+    std::string bytes;
+    char buf[4096];
+    DWORD n = 0;
+    while (ReadFile(readEnd, buf, sizeof(buf), &n, nullptr) && n > 0)
+        bytes.append(buf, n);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(readEnd);
+    if (code != 0)
+        return vars;
+    std::wstring text(bytes.size() / 2, L'\0');
+    std::memcpy(text.data(), bytes.data(), text.size() * 2);
+    size_t start = 0;
+    while (start < text.size())
+    {
+        size_t end = text.find_first_of(L"\r\n", start);
+        if (end == std::wstring::npos)
+            end = text.size();
+        const std::wstring entry = text.substr(start, end - start);
+        const size_t eq = entry.find(L'=', 1);
+        if (eq != std::wstring::npos)
+            vars.emplace_back(narrow(entry.substr(0, eq)), narrow(entry.substr(eq + 1)));
+        start = end + 1;
+    }
+    return vars;
 }
 
 Running::~Running()
@@ -384,7 +471,8 @@ pid_t spawn(const Command &cmd, int fd)
     const pid_t pid = fork();
     if (pid != 0)
         return pid;
-    // Child.
+    // Child, in a process group of its own (Cancel ends the whole group).
+    setpgid(0, 0);
     dup2(fd, 1);
     dup2(fd, 2);
     if (!cmd.cwd.empty() && chdir(cmd.cwd.c_str()) != 0)
@@ -434,7 +522,7 @@ int runCommand(const Command &cmd, const std::function<void(const std::string &)
         if (n == 0)
             break; // closed
         if (cancel && cancel->load())
-            kill(pid, SIGTERM);
+            kill(-pid, SIGTERM);
         usleep(20000);
     }
     split.flush();
