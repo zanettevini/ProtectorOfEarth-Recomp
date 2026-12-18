@@ -859,12 +859,12 @@ namespace ben10::native
 
             std::string statsLine() const override
             {
-                char text[640];
+                char text[768];
                 std::snprintf(text, sizeof(text),
                               "%llu draws, %llu passes, %zu surfaces (%llu MB, %llu images made, %llu freed for memory), %zu textures (%llu decoded, %llu unchanged after "
                               "an upload), %llu depth "
                               "clears drawn as colour, %llu draws without their depth buffer, %llu blend "
-                              "equations approximated, %llu feedback draws skipped",
+                              "equations approximated, %llu feedback draws from a copy, %llu feedback draws skipped",
                               static_cast<unsigned long long>(m_stats.draws),
                               static_cast<unsigned long long>(m_stats.passes), m_surfaces.size(),
                               static_cast<unsigned long long>(surfaceBytes() >> 20),
@@ -875,6 +875,7 @@ namespace ben10::native
                               static_cast<unsigned long long>(m_stats.colourIntoDepth),
                               static_cast<unsigned long long>(m_stats.depthMismatch),
                               static_cast<unsigned long long>(m_stats.blendApproximated),
+                              static_cast<unsigned long long>(m_stats.feedbackCopied),
                               static_cast<unsigned long long>(m_stats.feedback));
                 return text;
             }
@@ -1120,6 +1121,71 @@ namespace ben10::native
                     else
                         ++it;
                 }
+            }
+
+            // The copy for a draw that samples its own colour surface: the
+            // texture's rows (TEX0 TW/TH from sourceRow, in target pixels) go
+            // from the surface to a scratch image of the same size, at the same
+            // place, so the draw's texture coordinates stay as they are. Null
+            // when no scratch image could be made (the draw is then skipped).
+            Vulkan::Image *feedbackCopy(Surface &surface, const DrawKey &k, uint32_t sourceRow)
+            {
+                endPass(); // copies and barriers only outside a render pass
+                if (!surface.initialized)
+                    initializeSurface(surface);
+                if (!m_feedbackImage || m_feedbackImage->get_width() != surface.width ||
+                    m_feedbackImage->get_height() != surface.height)
+                {
+                    auto info = Vulkan::ImageCreateInfo::immutable_2d_image(surface.width, surface.height,
+                                                                           VK_FORMAT_R16G16B16A16_SFLOAT);
+                    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                    info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    info.misc = 0;
+                    m_feedbackImage = m_device->create_image(info);
+                    m_feedbackSampled = false;
+                    if (!m_feedbackImage)
+                        return nullptr;
+                }
+                // The rows and columns the texture can address, in PS2 pixels,
+                // then in the surface's pixels.
+                const uint32_t texWidth = 1u << std::min<uint32_t>(k.tex0.tw, 10u);
+                const uint32_t texHeight = 1u << std::min<uint32_t>(k.tex0.th, 10u);
+                const uint32_t psWidth = std::min(texWidth, surface.fbw * 64u);
+                const uint32_t psTop = std::min(sourceRow, surface.lines);
+                const uint32_t psBottom = std::min(sourceRow + texHeight, surface.lines);
+                const uint32_t x1 = std::min(surface.width, uint32_t(std::ceil(psWidth * m_scaleX)));
+                const uint32_t y0 = std::min(surface.height, uint32_t(std::floor(psTop * m_scaleY)));
+                const uint32_t y1 = std::min(surface.height, uint32_t(std::ceil(psBottom * m_scaleY)));
+                if (x1 == 0u || y1 <= y0)
+                    return nullptr;
+                const VkImageLayout from =
+                    surface.sampled ? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+                m_cmd->image_barrier(*surface.image, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                     VK_ACCESS_2_TRANSFER_READ_BIT);
+                // The scratch image's earlier contents outside the copied rows
+                // are never sampled by this draw: UNDEFINED discards them.
+                m_cmd->image_barrier(*m_feedbackImage,
+                                     m_feedbackSampled ? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                const VkOffset3D offset = {0, int32_t(y0), 0};
+                const VkExtent3D extent = {x1, y1 - y0, 1u};
+                m_cmd->copy_image(*m_feedbackImage, *surface.image, offset, offset, extent,
+                                  {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
+                m_cmd->image_barrier(*surface.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                     VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, 0,
+                                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                     VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                surface.sampled = false;
+                m_cmd->image_barrier(*m_feedbackImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                     VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                m_feedbackSampled = true;
+                return m_feedbackImage.get();
             }
 
             void ensureAttachment(Surface &s)
@@ -1799,18 +1865,31 @@ namespace ben10::native
                         sourceSurface = nullptr;
                     if (sourceSurface)
                         sourceSurface->lastUse = m_frameNumber; // read this frame: kept by makeRoom
-                    if (sourceSurface && (sourceSurface == colour))
+                }
+                // Reading the buffer being drawn (a texture inside the colour
+                // surface: art kept below the picture, or the picture itself
+                // for an effect). The GS reads what memory held before the
+                // draw; here the rows the texture can address are copied to
+                // a scratch image of the surface's size first, and the draw
+                // samples the copy (findings/59). Before, such draws were
+                // skipped: HUD parts and effects vanished and flickered.
+                Vulkan::Image *feedbackImage = nullptr;
+                if (sourceSurface && sourceSurface == colour)
+                {
+                    feedbackImage = feedbackCopy(*colour, k, sourceRow);
+                    if (!feedbackImage)
                     {
-                        // Reading the buffer being drawn: needs a copy (not done).
                         ++m_stats.feedback;
                         tracePixel(frame, c, k, vertices, "skipped (feedback)");
                         return;
                     }
+                    ++m_stats.feedbackCopied;
+                    tracePixel(frame, c, k, vertices, "texture from a copy of its own surface");
                 }
                 Vulkan::ImageHandle decoded;
                 if (k.tme && !sourceSurface)
                     decoded = texture(k);
-                if (sourceSurface && !sourceSurface->sampled)
+                if (sourceSurface && !feedbackImage && !sourceSurface->sampled)
                 {
                     endPass();
                     ensureSampled(*sourceSurface);
@@ -1823,7 +1902,9 @@ namespace ben10::native
                     tracePixel(frame, c, k, vertices, "texture from a surface");
                 if (k.tme)
                 {
-                    if (sourceSurface)
+                    if (feedbackImage)
+                        m_cmd->set_texture(0, 0, feedbackImage->get_view(), Vulkan::StockSampler::NearestClamp);
+                    else if (sourceSurface)
                         m_cmd->set_texture(0, 0, sourceSurface->image->get_view(), Vulkan::StockSampler::NearestClamp);
                     else
                         m_cmd->set_texture(0, 0, decoded->get_view(), Vulkan::StockSampler::NearestClamp);
@@ -2024,7 +2105,8 @@ namespace ben10::native
                 uint64_t colourIntoDepth = 0;
                 uint64_t depthMismatch = 0;
                 uint64_t blendApproximated = 0;
-                uint64_t feedback = 0;
+                uint64_t feedback = 0;       // draws sampling their own surface, skipped
+                uint64_t feedbackCopied = 0; // the same, drawn from a copy (findings/59)
                 uint64_t presented = 0;
                 uint64_t revalidated = 0;
                 uint64_t imagesCreated = 0;
@@ -2057,6 +2139,8 @@ namespace ben10::native
 
             std::vector<std::unique_ptr<Surface>> m_surfaces;
             std::vector<Vulkan::ImageHandle> m_imagePool; // images of ended surfaces
+            Vulkan::ImageHandle m_feedbackImage;          // scratch copy for feedback draws
+            bool m_feedbackSampled = false;               // m_feedbackImage in READ_ONLY_OPTIMAL
             bool m_passOpen = false;
             Surface *m_passColor = nullptr;
             Surface *m_passDepth = nullptr;
