@@ -44,8 +44,10 @@ Windows' limit is 260); every program the launcher starts gets Git's
    channel, of the newest `v*` tag whose `launcher/REQUIRED_LAUNCHER.txt`
    is not newer than the launcher's own version (a tag without the file
    needs none); the tag is remembered in `launcher.ini` (`release = `).
-   The PS2Recomp submodule is reset first (CMake applies the project's
-   patches again) and updated after. `source/game` is a link (a junction
+   The PS2Recomp submodule is kept as it is (patched) when the pinned
+   commit did not change, so CMake re-applies patches only if the patch
+   set changed and an update compiles only what changed (findings/58);
+   with a new pinned commit it is reset and updated. `source/game` is a link (a junction
    on Windows) to `game/`.
 4. **Build**: configure, `ben10_codegen`, configure again, `ben10_poe`
    (docs/01-building.md s.5), with clang-cl inside `vcvars64.bat` on
@@ -87,6 +89,7 @@ For tests, `BEN10_LAUNCHER_ROOT` chooses another install folder,
 `BEN10_LAUNCHER_BUILD_TYPE` and `BEN10_LAUNCHER_CMAKE_ARGS` change the
 build (Linux), and `ben10_launcher --setup <disc.iso> [--channel
 development] [--install-folder <folder>]` runs the whole setup without a
-window (`--install-folder` also remembers the folder); `--check` only
+window (`--install-folder` also remembers the folder); `--update` does
+what "Update now" does; `--check` only
 detects what is there and `--play` starts the installed game (a shortcut
 can point at it).

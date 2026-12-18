@@ -61,6 +61,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
@@ -74,6 +75,25 @@ using ben10::vu::Native;
 
 namespace
 {
+    // A file that already holds this text is not written again: its
+    // modification time stays, so the build does not compile it again
+    // (findings/58; patch 0113 does the same for the recompiler).
+    void writeIfChanged(const std::filesystem::path &path, const std::string &text)
+    {
+        // Text mode both ways, as the files were always written ("\r\n" on
+        // Windows compares equal).
+        {
+            std::ifstream in(path);
+            if (in)
+            {
+                const std::string old((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                if (old == text)
+                    return;
+            }
+        }
+        std::ofstream(path) << text;
+    }
+
     // Many small files: MSVC compiles each translated file slowly (every pair
     // inlines the step), so the work is spread over as many cores as there are.
     constexpr int kFileCount = 32;
@@ -1848,10 +1868,11 @@ int main(int argc, char **argv)
                 "    using Pair = Native::Pair;\n"
                 "    using Frame = Native::Frame;\n"
                 "    using Result = Native::Result;\n";
-        std::ofstream(outDir / ("vu1_native_blocks_" + std::to_string(f) + ".cpp"))
-            << head.str() << blockFiles[f].str() << "}\n\nnamespace ben10::vu1_native\n{\n    extern const NativeBlock kBlocks" << f
-            << "[];\n    const NativeBlock kBlocks" << f << "[] = {\n" << blockTables[f].str()
-            << (blockCounts[f] == 0 ? "        {0u, 0u, nullptr, nullptr, false},\n" : "") << "    };\n}\n";
+        std::ostringstream blocksText;
+        blocksText << head.str() << blockFiles[f].str() << "}\n\nnamespace ben10::vu1_native\n{\n    extern const NativeBlock kBlocks" << f
+                   << "[];\n    const NativeBlock kBlocks" << f << "[] = {\n" << blockTables[f].str()
+                   << (blockCounts[f] == 0 ? "        {0u, 0u, nullptr, nullptr, false},\n" : "") << "    };\n}\n";
+        writeIfChanged(outDir / ("vu1_native_blocks_" + std::to_string(f) + ".cpp"), blocksText.str());
     }
 
     std::ostringstream index;
@@ -1866,7 +1887,7 @@ int main(int argc, char **argv)
         const std::string decls = "namespace ben10::vu1_native::upper\n{\n" + upperDecls[f].str() + "}\n"
                                   "namespace ben10::vu1_native::lower\n{\n" + lowerDecls[f].str() + "}\n\n";
         text.replace(text.find("@UPPER_DECLS@"), 13, decls);
-        std::ofstream(outDir / ("vu1_native_" + std::to_string(f) + ".cpp")) << text;
+        writeIfChanged(outDir / ("vu1_native_" + std::to_string(f) + ".cpp"), text);
     }
     for (int f = 0; f < kFileCount; ++f)
         index << "    extern const NativeBlock kBlocks" << f << "[];\n";
@@ -1878,7 +1899,7 @@ int main(int argc, char **argv)
     for (int f = 0; f < kFileCount; ++f)
         index << "        {kPairs" << f << ", " << counts[f] << "u},\n";
     index << "    };\n    const size_t kTableCount = " << kFileCount << ";\n}\n";
-    std::ofstream(outDir / "vu1_native_index.cpp") << index.str();
+    writeIfChanged(outDir / "vu1_native_index.cpp", index.str());
 
     std::printf("vu1_translate: longest VF/VI write latency %u cycles\n", kMaxWriteLatency);
     std::printf("vu1_translate: %zu block body pairs with operands known to be normalised\n", knownNormalPairs);

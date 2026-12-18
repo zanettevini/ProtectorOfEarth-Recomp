@@ -1002,7 +1002,25 @@ bool Setup::stepSource()
     const bool release = ref != "main";
     const std::string shown = release ? (ref.empty() ? std::string("the newest release") : ref) : ref;
     const std::string sub = utf8(src / "thirdparty" / "PS2Recomp");
-    if (!fs::exists(src / ".git"))
+    // The recompiler's pinned commit (the submodule entry of the checked-out
+    // source): an update that keeps it leaves the submodule as it is, with
+    // the project's patches applied, and CMake re-applies them only if the
+    // patch set changed (findings/58). Resetting it each time gave every
+    // runtime file a new modification time and rebuilt the whole game.
+    const auto pinned = [&]
+    {
+        std::string commit;
+        runCommand({{git, "-C", s, "rev-parse", "HEAD:thirdparty/PS2Recomp"}, {}, env},
+                   [&](const std::string &l)
+                   {
+                       if (commit.empty())
+                           commit = trim(l);
+                   });
+        return commit;
+    };
+    const bool fresh = !fs::exists(src / ".git");
+    const std::string pinnedBefore = fresh ? std::string() : pinned();
+    if (fresh)
     {
         setTask("Downloading the source (" + shown + ")");
         std::error_code ec;
@@ -1024,10 +1042,6 @@ bool Setup::stepSource()
     else
     {
         setTask("Updating the source (" + shown + ")");
-        // The recompiler's submodule carries the project's patches, applied
-        // by CMake (AGENTS.md s.5): reset it, CMake applies them again.
-        run({{git, "-C", sub, "checkout", "--", "."}, {}, env});
-        run({{git, "-C", sub, "clean", "-fdq"}, {}, env});
         if (run({{git, "-C", s, "fetch", "--tags", "--force", "origin"}, {}, env}) != 0)
         {
             fail("Downloading the update failed. Check the internet connection; see the log.");
@@ -1051,7 +1065,26 @@ bool Setup::stepSource()
     }
     const bool ok = !release ? run({{git, "-C", s, "checkout", "--force", "-B", "main", "origin/main"}, {}, env}) == 0
                              : run({{git, "-C", s, "checkout", "--force", ref}, {}, env}) == 0;
-    if (!ok || run({{git, "-C", s, "submodule", "update", "--init", "--recursive", "--force"}, {}, env}) != 0)
+    bool subOk = true;
+    if (ok)
+    {
+        const bool keepSubmodule = !fresh && !pinnedBefore.empty() && pinned() == pinnedBefore &&
+                                   fs::exists(pathFromUtf8(sub) / ".git");
+        if (keepSubmodule)
+            log("   the recompiler's commit did not change: its patched files are kept");
+        else
+        {
+            // A new pinned commit: the patched files go back to git's
+            // version (CMake applies the patches again on top).
+            if (!fresh)
+            {
+                run({{git, "-C", sub, "checkout", "--", "."}, {}, env});
+                run({{git, "-C", sub, "clean", "-fdq"}, {}, env});
+            }
+            subOk = run({{git, "-C", s, "submodule", "update", "--init", "--recursive", "--force"}, {}, env}) == 0;
+        }
+    }
+    if (!ok || !subOk)
     {
         fail("Switching the source to " + ref + " failed; see the log.");
         return false;

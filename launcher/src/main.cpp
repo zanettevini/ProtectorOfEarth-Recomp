@@ -148,7 +148,7 @@ void loadFont(float size)
 // Without the window: ben10_launcher --setup <disc.iso> [--channel development]
 // does what the Install button does, printing the log, and exits with 0 when
 // the game is built; --check only detects; --play starts the game (for a
-// shortcut). For scripts and tests.
+// shortcut); --update does what "Update now" does. For scripts and tests.
 int runWithoutWindow(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -160,7 +160,7 @@ int runWithoutWindow(int argc, char **argv)
     }
 #endif
     std::string iso, channel, folder;
-    bool check = false, play = false;
+    bool check = false, play = false, update = false;
     for (int i = 1; i < argc; ++i)
     {
         const std::string a = argv[i];
@@ -174,6 +174,8 @@ int runWithoutWindow(int argc, char **argv)
             check = true;
         else if (a == "--play")
             play = true;
+        else if (a == "--update")
+            update = true;
     }
     Setup setup;
     size_t index = 0;
@@ -220,7 +222,12 @@ int runWithoutWindow(int argc, char **argv)
         drain();
         return started ? 0 : 1;
     }
-    if (!check && !play)
+    if (update)
+    {
+        setup.update();
+        wait();
+    }
+    else if (!check && !play)
     {
         if (!iso.empty() && !setup.snapshot().discReady)
         {
@@ -241,7 +248,7 @@ int runWithoutWindow(int argc, char **argv)
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; ++i)
-        if (std::string(argv[i]) == "--setup" || std::string(argv[i]) == "--check" || std::string(argv[i]) == "--play" ||
+        if (std::string(argv[i]) == "--setup" || std::string(argv[i]) == "--check" || std::string(argv[i]) == "--play" || std::string(argv[i]) == "--update" ||
             std::string(argv[i]) == "--install-folder")
             return runWithoutWindow(argc, argv);
     if (!SDL_Init(SDL_INIT_VIDEO))

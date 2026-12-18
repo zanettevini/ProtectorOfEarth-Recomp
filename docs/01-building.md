@@ -59,7 +59,11 @@ git submodule update --init
 ```
 
 Don't apply patches by hand: CMake's configure applies the ones in
-`patches/ps2recomp/` by itself (docs/DECISIONS.md D10).
+`patches/ps2recomp/` by itself (docs/DECISIONS.md D10). When the patch
+set changes it re-applies them all, and the files that come out the same
+keep their modification times, so only what a patch really changed is
+compiled again (findings/58). The recompiler and the VU1 translator also
+leave unchanged output files alone.
 
 ## 3. The disc files
 

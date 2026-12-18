@@ -83,7 +83,7 @@ set(PS2X_HOST_SDL3 ON CACHE BOOL "" FORCE)
 # A stamp file in the submodule records the SHA-256 of the patch set last
 # applied. When the set changes (a patch added, edited, merged or renamed),
 # the submodule's files are reset to the pinned commit and every patch is
-# applied again. (Checking each patch alone, as before, failed when a new
+# applied again; files that come out the same keep their old times. (Checking each patch alone, as before, failed when a new
 # patch changed the same lines as an older one, or replaced it.)
 # Do not keep work in thirdparty/PS2Recomp itself: a reset removes it. Make
 # it a patch (AGENTS.md s.5). To undo all patches by hand:
@@ -107,6 +107,30 @@ if(EXISTS "${BEN10_PATCH_STAMP}")
 endif()
 if(NOT BEN10_PATCH_STAMP_VALUE STREQUAL BEN10_PATCH_SET_HASH)
     message(STATUS "PS2Recomp: patch set changed, resetting the submodule's files and applying the patches")
+    # The files the previous patch set produced, kept aside with their
+    # modification times (file(COPY) keeps them): a file the new set
+    # produces byte for byte the same gets its old time back below, so the
+    # build compiles again only what the patch change really touched, not
+    # the whole runtime and every generated file that includes its headers
+    # (findings/58).
+    set(BEN10_PATCHED_BACKUP "${CMAKE_BINARY_DIR}/ps2recomp-patched-files")
+    file(REMOVE_RECURSE "${BEN10_PATCHED_BACKUP}")
+    execute_process(COMMAND "${GIT_EXECUTABLE}" status --porcelain --untracked-files=all
+        WORKING_DIRECTORY "${BEN10_PS2RECOMP_DIR}" OUTPUT_VARIABLE BEN10_PATCHED_STATUS)
+    string(REPLACE "\n" ";" BEN10_PATCHED_STATUS "${BEN10_PATCHED_STATUS}")
+    set(BEN10_PATCHED_FILES "")
+    foreach(BEN10_STATUS_LINE IN LISTS BEN10_PATCHED_STATUS)
+        string(LENGTH "${BEN10_STATUS_LINE}" BEN10_STATUS_LENGTH)
+        if(BEN10_STATUS_LENGTH GREATER 3)
+            string(SUBSTRING "${BEN10_STATUS_LINE}" 3 -1 BEN10_PATCHED_FILE)
+            if(EXISTS "${BEN10_PS2RECOMP_DIR}/${BEN10_PATCHED_FILE}" AND NOT IS_DIRECTORY "${BEN10_PS2RECOMP_DIR}/${BEN10_PATCHED_FILE}"
+               AND NOT BEN10_PATCHED_FILE STREQUAL ".ben10_patches_applied")
+                get_filename_component(BEN10_PATCHED_SUBDIR "${BEN10_PATCHED_FILE}" DIRECTORY)
+                file(COPY "${BEN10_PS2RECOMP_DIR}/${BEN10_PATCHED_FILE}" DESTINATION "${BEN10_PATCHED_BACKUP}/${BEN10_PATCHED_SUBDIR}")
+                list(APPEND BEN10_PATCHED_FILES "${BEN10_PATCHED_FILE}")
+            endif()
+        endif()
+    endforeach()
     execute_process(COMMAND "${GIT_EXECUTABLE}" checkout -- .
         WORKING_DIRECTORY "${BEN10_PS2RECOMP_DIR}" RESULT_VARIABLE BEN10_RESET_RESULT)
     execute_process(COMMAND "${GIT_EXECUTABLE}" clean -fdq
@@ -126,6 +150,25 @@ if(NOT BEN10_PATCH_STAMP_VALUE STREQUAL BEN10_PATCH_SET_HASH)
         endif()
         message(STATUS "PS2Recomp: applied ${BEN10_PATCH_NAME}")
     endforeach()
+    set(BEN10_PATCHED_KEPT 0)
+    foreach(BEN10_PATCHED_FILE IN LISTS BEN10_PATCHED_FILES)
+        set(BEN10_NEW "${BEN10_PS2RECOMP_DIR}/${BEN10_PATCHED_FILE}")
+        set(BEN10_OLD "${BEN10_PATCHED_BACKUP}/${BEN10_PATCHED_FILE}")
+        if(EXISTS "${BEN10_NEW}")
+            file(SHA256 "${BEN10_NEW}" BEN10_NEW_HASH)
+            file(SHA256 "${BEN10_OLD}" BEN10_OLD_HASH)
+            if(BEN10_NEW_HASH STREQUAL BEN10_OLD_HASH)
+                get_filename_component(BEN10_PATCHED_SUBDIR "${BEN10_PATCHED_FILE}" DIRECTORY)
+                file(COPY "${BEN10_OLD}" DESTINATION "${BEN10_PS2RECOMP_DIR}/${BEN10_PATCHED_SUBDIR}")
+                math(EXPR BEN10_PATCHED_KEPT "${BEN10_PATCHED_KEPT} + 1")
+            endif()
+        endif()
+    endforeach()
+    list(LENGTH BEN10_PATCHED_FILES BEN10_PATCHED_COUNT)
+    if(BEN10_PATCHED_COUNT GREATER 0)
+        message(STATUS "PS2Recomp: ${BEN10_PATCHED_KEPT} of ${BEN10_PATCHED_COUNT} patched files unchanged, their times kept")
+    endif()
+    file(REMOVE_RECURSE "${BEN10_PATCHED_BACKUP}")
     file(WRITE "${BEN10_PATCH_STAMP}" "${BEN10_PATCH_SET_HASH}\n")
 endif()
 

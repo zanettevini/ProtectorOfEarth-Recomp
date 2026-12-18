@@ -1,0 +1,48 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] Recompiler: write a generated file only when its content changed
+
+Why:
+  ps2_recomp rewrote every generated file (about 21,000 for this game) on
+  each run, so every codegen gave them all a new modification time and
+  the build compiled the whole game code again (about a quarter of a
+  Windows build's compile time, findings/58), even when nothing in the
+  output changed: after an update of the runtime or the port, or in the
+  launcher's build phases, which run the codegen target every time.
+
+The fix:
+  writeToFile reads the existing file first (text mode, as it is
+  written, so "\r\n" on Windows compares equal) and returns without
+  writing when it already holds the content.
+
+How it was tested: a codegen run over an existing output on Linux left
+every generated file's modification time as it was; ninja compiled none
+of the game code after it.
+--- a/ps2xRecomp/src/lib/ps2_recompiler.cpp
++++ b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+@@ -10,6 +10,7 @@
+ #include <algorithm>
+ #include <stdexcept>
+ #include <filesystem>
++#include <iterator>
+ #include <cctype>
+ #include <condition_variable>
+ #include <cstring>
+@@ -2293,6 +2294,18 @@
+ 
+     bool PS2Recompiler::writeToFile(const std::string &path, const std::string &content)
+     {
++        // A file that already holds this content is left alone, so its
++        // modification time stays and the build does not compile it again.
++        // Read and written in text mode, as before ("\r\n" on Windows).
++        {
++            std::ifstream existing(path);
++            if (existing)
++            {
++                const std::string old((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
++                if (old == content)
++                    return true;
++            }
++        }
+         std::ofstream file(path);
+         if (!file)
+         {
