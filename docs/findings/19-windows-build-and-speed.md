@@ -304,3 +304,15 @@ cycle loop that drains PATH1 after a microprogram ends (`flushPipelines`,
   interpreter's helpers, the GS rasteriser) with `/arch:AVX2`, where
   clang's default (`-ffp-contract=on`) may fuse within an expression. The
   x86-64-v2 default stays.
+
+## 14. clang-cl ignored -ffp-contract=off (2026-12-18)
+
+The Windows clang-cl builds logged "unknown argument ignored in
+clang-cl: '-ffp-contract=off'": clang-cl does not take that option
+directly, so the s.13 setting never applied there. A test function
+`a * b + c` built with `/O2 /arch:AVX2` (PS2Recomp's runtime flags) gives
+a `vfmadd` with the bare option and none with `/clang:-ffp-contract=off`,
+which passes it to the clang driver. CMakeLists.txt now uses the
+`/clang:` form for clang-cl. Every Windows clang-cl build before this
+fused such expressions in the runtime and the game code; the change
+rebuilds everything once. Not yet built on Windows by the maintainer.

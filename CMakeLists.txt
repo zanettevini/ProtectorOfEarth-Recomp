@@ -44,9 +44,11 @@ elseif(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     # SSE4.2; the same x86-64-v2 level (findings/19 s.12). No contraction of
     # a * b + c into one FMA: PS2Recomp's runtime is built with /arch:AVX2,
     # where clang would fuse such expressions and round once instead of
-    # twice (findings/19 s.13).
+    # twice (findings/19 s.13). clang-cl ignores a bare -ffp-contract=off
+    # ("unknown argument ignored"), so it goes to the clang driver through
+    # /clang:.
     set(BEN10_ARCH_FLAGS "-msse4.2;-mpopcnt" CACHE STRING "CPU flags for clang-cl")
-    add_compile_options(${BEN10_ARCH_FLAGS} -ffp-contract=off)
+    add_compile_options(${BEN10_ARCH_FLAGS} /clang:-ffp-contract=off)
 endif()
 
 # ---------------------------------------------------------------------------
