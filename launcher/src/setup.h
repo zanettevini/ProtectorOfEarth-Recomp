@@ -143,6 +143,8 @@ private:
     Snapshot m_snap;              // guarded by m_mutex
     std::vector<std::string> m_log; // guarded by m_mutex
     std::string m_builtCommit;    // from launcher.ini
+    std::string m_cmakePath;      // Windows: the CMake and Ninja the build uses
+    std::string m_ninjaPath;
     std::string m_releaseTag;     // the release the source is at (launcher.ini)
     std::string m_repository;     // kRepositoryUrl, or BEN10_LAUNCHER_REPO (tests)
     bool m_channelChosen = false; // the channel was set in launcher.ini or by the player

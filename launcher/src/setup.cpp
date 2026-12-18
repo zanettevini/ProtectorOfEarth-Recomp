@@ -505,14 +505,13 @@ void Setup::detect()
     // Visual Studio 2022 (or its Build Tools) with the C++ tools, clang-cl
     // and CMake/Ninja (decision D16), found by vswhere.
     {
-        Tool t{"Visual Studio Build Tools (C++, clang-cl, CMake)", "", ""};
+        Tool t{"Visual Studio Build Tools (C++, clang-cl)", "", ""};
         const std::string vswhere = programFilesX86 + "\\Microsoft Visual Studio\\Installer\\vswhere.exe";
         if (fs::exists(pathFromUtf8(vswhere)))
         {
             const std::string path = firstLine({{vswhere, "-latest", "-products", "*", "-requires",
                                                  "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                                                 "Microsoft.VisualStudio.Component.VC.Llvm.Clang",
-                                                 "Microsoft.VisualStudio.Component.VC.CMake.Project", "-property",
+                                                 "Microsoft.VisualStudio.Component.VC.Llvm.Clang", "-property",
                                                  "installationPath"},
                                                 {},
                                                 {}});
@@ -526,12 +525,63 @@ void Setup::detect()
                 const std::string any = firstLine({{vswhere, "-latest", "-products", "*", "-property", "installationPath"}, {}, {}});
                 t.detail = any.empty() ? "not found"
                                        : "found at " + any +
-                                             ", but without the C++ tools, \"C++ Clang Compiler for Windows\" or \"C++ CMake tools\"";
+                                             ", but without the C++ tools or \"C++ Clang Compiler for Windows\"";
             }
         }
         else
             t.detail = "not found";
         m_vsPath = t.path;
+        tools.push_back(t);
+    }
+    // CMake and Ninja: Visual Studio's own ("C++ CMake tools for Windows"),
+    // else the ones in PATH or where their installers put them (winget
+    // Kitware.CMake and Ninja-build.Ninja).
+    {
+        Tool t{"CMake and Ninja", "", ""};
+        std::vector<std::string> cmakes, ninjas;
+        if (!m_vsPath.empty())
+        {
+            const std::string ext = m_vsPath + "\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake";
+            cmakes.push_back(ext + "\\CMake\\bin\\cmake.exe");
+            ninjas.push_back(ext + "\\Ninja\\ninja.exe");
+        }
+        cmakes.push_back(findInPath("cmake"));
+        cmakes.push_back(programFiles + "\\CMake\\bin\\cmake.exe");
+        ninjas.push_back(findInPath("ninja"));
+        if (!localAppData.empty())
+            ninjas.push_back(localAppData + "\\Microsoft\\WinGet\\Links\\ninja.exe");
+        m_cmakePath.clear();
+        m_ninjaPath.clear();
+        for (const std::string &c : cmakes)
+            if (!c.empty() && fs::exists(pathFromUtf8(c)))
+            {
+                m_cmakePath = c;
+                break;
+            }
+        for (const std::string &c : ninjas)
+            if (!c.empty() && fs::exists(pathFromUtf8(c)))
+            {
+                m_ninjaPath = c;
+                break;
+            }
+        // WinGet's own package folder for Ninja (a versioned folder name).
+        if (m_ninjaPath.empty() && !localAppData.empty())
+        {
+            std::error_code ec;
+            const fs::path packages = pathFromUtf8(localAppData) / "Microsoft" / "WinGet" / "Packages";
+            if (fs::is_directory(packages, ec))
+                for (const auto &e : fs::directory_iterator(packages, ec))
+                    if (e.path().filename().string().rfind("Ninja-build.Ninja", 0) == 0 &&
+                        fs::exists(e.path() / "ninja.exe", ec))
+                        m_ninjaPath = utf8(e.path() / "ninja.exe");
+        }
+        if (!m_cmakePath.empty() && !m_ninjaPath.empty())
+        {
+            t.path = m_cmakePath;
+            t.detail = m_cmakePath + "; " + m_ninjaPath;
+        }
+        else
+            t.detail = std::string("not found:") + (m_cmakePath.empty() ? " CMake" : "") + (m_ninjaPath.empty() ? " Ninja" : "");
         tools.push_back(t);
     }
     canInstall = !findInPath("winget").empty();
@@ -874,6 +924,29 @@ bool Setup::stepTools()
             args.push_back("Python.Python.3.12");
             what = "Installing Python 3";
         }
+        else if (t.name == "CMake and Ninja")
+        {
+            // Visual Studio's installation (next in the list) may bring both;
+            // otherwise the standalone packages.
+            if (std::any_of(tools.begin(), tools.end(), [](const Tool &o) { return o.name.rfind("Visual Studio", 0) == 0 && o.path.empty(); }))
+                continue;
+            if (!m_cmakePath.empty() && m_ninjaPath.empty())
+                args.push_back("Ninja-build.Ninja");
+            else
+            {
+                if (m_ninjaPath.empty())
+                {
+                    std::vector<std::string> ninja = {winget, "install", "--id", "Ninja-build.Ninja"};
+                    ninja.insert(ninja.end(), common.begin(), common.end());
+                    setTask("Installing Ninja");
+                    const int code = run({ninja, {}, {}});
+                    if (code != 0 && code != -1978335189)
+                        log("   Installing Ninja: winget exit code " + std::to_string(code) + "; checking whether it got installed");
+                }
+                args.push_back("Kitware.CMake");
+            }
+            what = "Installing CMake";
+        }
         else
         {
             if (t.detail.rfind("found at ", 0) == 0)
@@ -898,11 +971,12 @@ bool Setup::stepTools()
         setTask(what);
         const int code = run({args, {}, {}});
         // winget: 0 = done; -1978335189 (0x8A15002B) = already installed.
+        // Any other code is not taken as a failure here: installers also
+        // report "done, restart needed" (3010 and others) with their own
+        // codes. The tools are detected again after this step, and that
+        // decides.
         if (code != 0 && code != -1978335189)
-        {
-            fail(what + " failed (winget exit code " + std::to_string(code) + "). See the log.");
-            return false;
-        }
+            log("   " + what + ": winget exit code " + std::to_string(code) + "; checking whether it got installed");
     }
     return true;
 #else
@@ -1068,7 +1142,12 @@ bool Setup::stepBuild(bool clean)
         return false;
     }
 #endif
-    std::vector<std::string> configure = {"cmake", "-S", utf8(src), "-B", b, "-G", "Ninja", "-DBEN10_BUILD_GAME=ON",
+#ifdef _WIN32
+    const std::string cmake = m_cmakePath;
+#else
+    const std::string cmake = "cmake";
+#endif
+    std::vector<std::string> configure = {cmake, "-S", utf8(src), "-B", b, "-G", "Ninja", "-DBEN10_BUILD_GAME=ON",
                                           "-DBEN10_BUILD_TESTS=OFF", "-DGIT_EXECUTABLE=" + git};
     if (!m_pythonPath.empty())
         configure.push_back("-DPython3_EXECUTABLE=" + m_pythonPath);
@@ -1077,6 +1156,7 @@ bool Setup::stepBuild(bool clean)
     configure.push_back("-DCMAKE_BUILD_TYPE=Release");
     configure.push_back("-DCMAKE_C_COMPILER=" + clang);
     configure.push_back("-DCMAKE_CXX_COMPILER=" + clang);
+    configure.push_back("-DCMAKE_MAKE_PROGRAM=" + m_ninjaPath);
     // MSVC's own linker (link.exe from the compiler's PATH), the one the
     // clang-cl builds so far were linked with (its /MAP format is the one
     // tools/perf/win_profile.py reads); CMake would otherwise pick lld-link
@@ -1112,9 +1192,9 @@ bool Setup::stepBuild(bool clean)
     }
     const std::vector<Phase> phases = {
         {"Preparing the build", configure, 0.00f, 0.03f},
-        {"Recompiling the game's code", {"cmake", "--build", b, "--target", "ben10_codegen", "--", "-j", jobsArg}, 0.03f, 0.10f},
-        {"Preparing the build", {"cmake", "-S", utf8(src), "-B", b}, 0.10f, 0.12f},
-        {"Compiling the game (this takes a while)", {"cmake", "--build", b, "--target", "ben10_poe", "--", "-j", jobsArg}, 0.12f, 1.0f},
+        {"Recompiling the game's code", {cmake, "--build", b, "--target", "ben10_codegen", "--", "-j", jobsArg}, 0.03f, 0.10f},
+        {"Preparing the build", {cmake, "-S", utf8(src), "-B", b}, 0.10f, 0.12f},
+        {"Compiling the game (this takes a while)", {cmake, "--build", b, "--target", "ben10_poe", "--", "-j", jobsArg}, 0.12f, 1.0f},
     };
     for (const Phase &p : phases)
     {
@@ -1179,9 +1259,15 @@ void Setup::installAll()
                      return;
                  }
                  detect();
+                 // A second pass: what the first one's installs did not
+                 // bring (CMake and Ninja when Visual Studio came without them).
+                 if (!current().toolsReady && stepTools())
+                     detect();
                  if (!current().toolsReady)
                  {
-                     fail("The tools are still missing after the installation. Restart the computer and open the launcher again.");
+                     fail("Some tools are still missing after the installation (the log says which). If Windows asked for "
+                          "permission and it was refused, press Install again and allow it; otherwise restart the computer "
+                          "and open the launcher again.");
                      saveLog();
                      return;
                  }

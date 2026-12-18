@@ -28,10 +28,17 @@ Windows' limit is 260); every program the launcher starts gets Git's
 1. **Disc**: reads the `.iso` (ISO 9660), checks that `SLUS_216.61` has
    the supported SHA-1 (`ac2ef382...`, USA 1.01) and copies every file of
    the disc into `game/`. An interrupted copy resumes.
-2. **Tools** (Windows): Git, Python 3 and Visual Studio 2022 Build Tools
-   with clang-cl and CMake (decision D16), found with `vswhere` and the
-   usual install folders, installed with `winget` when missing. On Linux
-   it only checks for git, python3, cmake, ninja and a C++ compiler.
+2. **Tools** (Windows): Git, Python 3, Visual Studio 2022 Build Tools
+   with the C++ tools and clang-cl (decision D16, found with `vswhere`),
+   and CMake and Ninja (Visual Studio's own when it has "C++ CMake tools",
+   else the ones in PATH or from `Kitware.CMake` / `Ninja-build.Ninja`);
+   missing ones are installed with `winget`, and a second pass installs
+   what the first did not bring. A winget exit code other than 0 is
+   logged, and the tools are detected again to decide. The build runs
+   cmake with the environment `vcvars64.bat` leaves (read through
+   `cmd /u`), clang-cl as the compiler and MSVC's `link.exe` as the
+   linker. On Linux it only checks for git, python3, cmake, ninja and a
+   C++ compiler.
 3. **Source**: `git clone` into `source/`, or `git fetch --tags` there,
    then a checkout of `main` (the development channel) or, on the release
    channel, of the newest `v*` tag whose `launcher/REQUIRED_LAUNCHER.txt`
