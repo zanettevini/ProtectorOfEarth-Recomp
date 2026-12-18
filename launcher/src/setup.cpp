@@ -6,6 +6,7 @@
 #include "sha1.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -1030,6 +1031,18 @@ bool Setup::stepBuild(bool clean)
         std::vector<std::string> args;
         float from, to;
     };
+#ifdef _WIN32
+    // The compiler's environment, from vcvars64.bat, given to every phase.
+    const std::string vcvars = utf8(pathFromUtf8(m_vsPath) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat");
+    setTask("Preparing the compiler", 0.0f);
+    const std::vector<std::pair<std::string, std::string>> compilerEnv = environmentAfter(vcvars);
+    if (compilerEnv.empty())
+    {
+        fail("Could not prepare the compiler (" + vcvars + " failed). Repair Visual Studio Build Tools in "
+             "\"Visual Studio Installer\", then press Build again.");
+        return false;
+    }
+#endif
     std::vector<std::string> configure = {"cmake", "-S", utf8(src), "-B", b, "-G", "Ninja", "-DBEN10_BUILD_GAME=ON",
                                           "-DBEN10_BUILD_TESTS=OFF", "-DGIT_EXECUTABLE=" + git};
     if (!m_pythonPath.empty())
@@ -1039,6 +1052,28 @@ bool Setup::stepBuild(bool clean)
     configure.push_back("-DCMAKE_BUILD_TYPE=Release");
     configure.push_back("-DCMAKE_C_COMPILER=" + clang);
     configure.push_back("-DCMAKE_CXX_COMPILER=" + clang);
+    // MSVC's own linker (link.exe from the compiler's PATH), the one the
+    // clang-cl builds so far were linked with (its /MAP format is the one
+    // tools/perf/win_profile.py reads); CMake would otherwise pick lld-link
+    // next to clang-cl.
+    for (const auto &[k, v] : compilerEnv)
+        if (_stricmp(k.c_str(), "PATH") == 0)
+        {
+            std::istringstream dirs(v);
+            std::string dir;
+            while (std::getline(dirs, dir, ';'))
+            {
+                std::error_code e;
+                const fs::path link = pathFromUtf8(dir) / "link.exe";
+                std::string lower = dir;
+                std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
+                if (lower.find("\\msvc\\") != std::string::npos && fs::is_regular_file(link, e))
+                {
+                    configure.push_back("-DCMAKE_LINKER=" + utf8(link));
+                    break;
+                }
+            }
+        }
 #else
     configure.push_back("-DCMAKE_BUILD_TYPE=" + envOr("BEN10_LAUNCHER_BUILD_TYPE", "Release"));
 #endif
@@ -1056,18 +1091,6 @@ bool Setup::stepBuild(bool clean)
         {"Preparing the build", {"cmake", "-S", utf8(src), "-B", b}, 0.10f, 0.12f},
         {"Compiling the game (this takes a while)", {"cmake", "--build", b, "--target", "ben10_poe", "--", "-j", jobsArg}, 0.12f, 1.0f},
     };
-#ifdef _WIN32
-    // The compiler's environment, from vcvars64.bat, given to every phase.
-    const std::string vcvars = utf8(pathFromUtf8(m_vsPath) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat");
-    setTask("Preparing the compiler", 0.0f);
-    const std::vector<std::pair<std::string, std::string>> compilerEnv = environmentAfter(vcvars);
-    if (compilerEnv.empty())
-    {
-        fail("Could not prepare the compiler (" + vcvars + " failed). Repair Visual Studio Build Tools in "
-             "\"Visual Studio Installer\", then press Build again.");
-        return false;
-    }
-#endif
     for (const Phase &p : phases)
     {
         setTask(p.name, p.from);
@@ -1218,6 +1241,10 @@ const char *const kFirstSettings =
     "# No anti-flicker blur, full colour.\n"
     "no_flicker_blur = 1\n"
     "full_colour = 1\n"
+    "\n"
+    "# Faster effect-heavy scenes: the VU1's float math without the PS2's\n"
+    "# edge-case checks (results may differ slightly from the PS2's).\n"
+    "# fast_vu_math = 1\n"
     "\n"
     "# Borderless fullscreen (F11 switches to a window).\n"
     "fullscreen = 1\n"
