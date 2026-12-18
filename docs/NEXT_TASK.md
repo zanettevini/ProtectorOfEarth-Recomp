@@ -7,8 +7,13 @@ setup kit (decision D20): the launcher (`launcher/`) builds the port from
 the player's disc. Done: the function list versioned (`data/`), the
 launcher (disc, tools through winget, source, build, play, updates), the
 release workflow (`.github/workflows/launcher.yml`), README and
-CHANGELOG. To do: the launcher run end to end on Windows by the
-maintainer (a MinGW build was sent for it); the Windows confirmations of
+CHANGELOG; the Windows path checked under Wine with stand-in tools
+(detection, the vcvars environment, CMake/Ninja/link.exe, the build
+phases; not the junction, winget or a real compiler). Also done: the
+version in the window's title and log, the fast VU math option
+(findings/57, to be measured in a fight on Windows with it on and off).
+To do: the launcher run end to end on Windows by the maintainer (a MinGW
+build was sent for it); the Windows confirmations of
 B27/B29 and the playthrough logs; then VERSION.txt to 0.1.0, the tag
 v0.1.0, the draft release checked and published. Each later release:
 raise `launcher/REQUIRED_LAUNCHER.txt` to the new version only if the
