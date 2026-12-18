@@ -29,8 +29,9 @@
 //     --limit N  stop after record N (as if the recording ended there), for
 //                quick runs and instruction counts under callgrind
 //     --list A B print records A to B (numbered from 1) on stderr: draws
-//                with their frame, Z, texture and scissor; transfers; CLUT
-//                loads
+//                with their frame, Z buffer, texture, scissor, depth range,
+//                TEST and ALPHA registers, XYOFFSET and first vertex colour;
+//                transfers; CLUT loads
 //
 // What a replay does not have: the CLUT buffer and texture page caches the
 // game's backend held when the recording started (only GS memory is saved),
@@ -142,19 +143,27 @@ namespace
         const GSDrawState &st = batch.state;
         const GSContext &c = st.context;
         float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+        double z0 = 1e300, z1 = -1e300;
         for (uint32_t i = 0; i < batch.vertexCount && i < 3u; ++i)
         {
             x0 = std::min(x0, batch.vertices[i].x);
             x1 = std::max(x1, batch.vertices[i].x);
             y0 = std::min(y0, batch.vertices[i].y);
             y1 = std::max(y1, batch.vertices[i].y);
+            z0 = std::min(z0, batch.vertices[i].z);
+            z1 = std::max(z1, batch.vertices[i].z);
         }
         std::fprintf(stderr,
                      "%lld draw type %d frame fbp %u fbw %u psm %02x | z zbp %u psm %02x mask %d | scissor x %u-%u y %u-%u"
-                     " | abe %d | tex %s tbp0 %u tbw %u psm %02x tw %u th %u | xy %.1f-%.1f, %.1f-%.1f\n",
+                     " | abe %d | tex %s tbp0 %u tbw %u psm %02x tw %u th %u | xy %.1f-%.1f, %.1f-%.1f"
+                     " | z %.0f-%.0f | test %llx alpha %llx | ofs %u,%u | rgba0 %u %u %u %u\n",
                      n, static_cast<int>(st.prim.type), c.frame.fbp, c.frame.fbw, c.frame.psm, c.zbuf.zbp, c.zbuf.psm,
                      c.zbuf.zmask ? 1 : 0, c.scissor.x0, c.scissor.x1, c.scissor.y0, c.scissor.y1, st.prim.abe ? 1 : 0,
-                     st.prim.tme ? "on" : "off", c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, c.tex0.tw, c.tex0.th, x0, x1, y0, y1);
+                     st.prim.tme ? "on" : "off", c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, c.tex0.tw, c.tex0.th, x0, x1, y0, y1,
+                     z0, z1, static_cast<unsigned long long>(c.test), static_cast<unsigned long long>(c.alpha),
+                     static_cast<unsigned>(c.xyoffset.ofx), static_cast<unsigned>(c.xyoffset.ofy),
+                     batch.vertexCount ? batch.vertices[0].r : 0u, batch.vertexCount ? batch.vertices[0].g : 0u,
+                     batch.vertexCount ? batch.vertices[0].b : 0u, batch.vertexCount ? batch.vertices[0].a : 0u);
     }
     bool listing(long long n) { return n >= g_listFrom && n <= g_listTo; }
 

@@ -31,6 +31,9 @@ in the download.
   one); the install folder can be chosen; the first start uses
   widescreen, 60 fps and 3x resolution; one log per session in `logs/`.
 - The version and commit in the window's title and the log's first line.
+- Long frame lists are no longer cut: in the Hoover Dam boss fight the
+  HUD, the boss bar and the pause menu stayed invisible or flickered
+  (findings/60).
 
 ### Known issues
 

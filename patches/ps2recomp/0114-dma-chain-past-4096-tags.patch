@@ -1,0 +1,61 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] PS2Memory: a DMA chain is followed past 4096 tags
+
+Why:
+  The chain-mode DMA walker in PS2Memory::writeIORegister stopped after
+  4096 tags (kMaxChainTags) and dropped the rest of the chain. The real
+  DMAC has no such limit: it follows tags until an end tag. The game's
+  VIF1 frame list in the Hoover Dam boss fight is 4,500 to 4,800 tags
+  in one kick, and its tail (the 2D layer: the HUD's last panels, the
+  boss's health bar, the pause menu) never reached the GS; on both GS
+  renderers the HUD and the boss bar came and went with the length of
+  the list, and the pause menu was invisible (findings/60).
+
+The fix:
+  The limit stays only as a guard against a chain that loops forever,
+  at 1 << 20 tags, and a chain cut by it is reported once on stderr
+  ("[dma] channel ...: chain cut after N tags (loop guard)").
+
+How it was found: a GS command recording of the paused fight showed the
+frame's list ending right after the boss bar's texture upload, although
+the game's packet buffer in EE RAM held the boss bar's and the pause
+menu's draws after it; a log of chain lengths showed VIF1 chains of up
+to 4,792 tags in that fight.
+
+How it was tested: the fight on Linux with the CPU GS: the boss bar
+stays on screen and the pause menu (with the PC Settings item) shows;
+ctest.
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1368,7 +1368,13 @@
+                     uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
+                     uint32_t asp = (chcr >> 4) & 0x3u;
+                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
+-                    const int kMaxChainTags = 4096;
++                    // A guard against a chain that loops forever, not a
++                    // limit of the hardware (the DMAC follows tags until an
++                    // end tag). 4096 cut the game's VIF1 frame list in busy
++                    // scenes: a boss fight sends more than 4096 tags in one
++                    // kick, and everything after the cut (the 2D layer, the
++                    // HUD's last panels, the pause menu) never reached the GS.
++                    const int kMaxChainTags = 1 << 20;
+                     std::vector<uint8_t> chainBuf = takeChainBuffer();
+ 
+                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+@@ -1544,6 +1550,16 @@
+                         if (endChain)
+                             break;
+                     }
++                    if (tagsProcessed >= kMaxChainTags)
++                    {
++                        static bool reported = false;
++                        if (!reported)
++                        {
++                            reported = true;
++                            std::fprintf(stderr, "[dma] channel 0x%08X: chain cut after %d tags (loop guard)\n",
++                                         channelBase, tagsProcessed);
++                        }
++                    }
+ 
+                     m_ioRegisters[channelBase + 0x30] = tagAddr;
+                     m_ioRegisters[channelBase + 0x40] = asr0;

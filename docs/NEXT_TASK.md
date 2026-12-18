@@ -14,7 +14,10 @@ version in the window's title and log, the fast VU math option
 (findings/57, to be measured in a fight on Windows with it on and off).
 To do: the launcher run end to end on Windows by the maintainer (a MinGW
 build was sent for it); the Windows confirmations of
-B27/B29 and the playthrough logs; then VERSION.txt to 0.1.0, the tag
+B27/B29/B30 and the playthrough logs (B30, the Hoover Dam HUD and pause
+menu, is fixed on Linux by patch 0114: DMA chains are no longer cut at
+4096 tags, findings/60; B29, the scenery that vanished in Crater Lake and
+the third level, is open: check first whether a chain was cut there); then VERSION.txt to 0.1.0, the tag
 v0.1.0, the draft release checked and published. Each later release:
 raise `launcher/REQUIRED_LAUNCHER.txt` to the new version only if the
 launcher's own work changed (D20); otherwise launchers already out update

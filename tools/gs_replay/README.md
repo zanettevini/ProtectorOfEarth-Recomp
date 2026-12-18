@@ -52,8 +52,10 @@ Other options:
   differ by design).
 - `--dump N FILE`: GS memory after record N, raw, to compare two backends
   byte by byte (a page is 8 KB).
-- `--list A B`: records A to B on stderr (draws with frame, Z, texture,
-  scissor and vertex range; transfers; CLUT loads; TEXFLUSH).
+- `--list A B`: records A to B on stderr (draws with frame, Z buffer,
+  texture, scissor, vertex range, depth range, TEST and ALPHA registers,
+  XYOFFSET and the first vertex's colour; transfers; CLUT loads;
+  TEXFLUSH). findings/60 used it to see which 2D draws reached the GS.
 
 A replay starts without the CLUT buffer and texture page caches the
 game's backend had when the recording started, so its first frames may

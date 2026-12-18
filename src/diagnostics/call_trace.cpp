@@ -11,7 +11,7 @@
 //   recompiled functions is wrapped. The wrapper prints the arguments
 //   ($a0-$a3) and the return address, calls the original unchanged, then
 //   prints the return value ($v0):
-//     [call] 0x001B2730(a0=0x4 a1=0x1 a2=0x... a3=0x12) ra=0x001183F0 -> 0x0
+//     [call] 0x001B2730(a0=0x4 a1=0x1 a2=0x... a3=0x12 f12=0 f13=0) ra=0x001183F0 -> 0x0
 //   Without the variable nothing is installed.
 
 #include "ps2_runtime.h"
@@ -39,9 +39,11 @@ namespace ben10::call_trace
             const uint32_t a0 = getRegU32(ctx, 4), a1 = getRegU32(ctx, 5);
             const uint32_t a2 = getRegU32(ctx, 6), a3 = getRegU32(ctx, 7);
             const uint32_t ra = getRegU32(ctx, 31);
+            // $f12 and $f13: the first float arguments (MIPS EABI).
+            const float f12 = ctx->f[12], f13 = ctx->f[13];
             g_original[Slot](rdram, ctx, runtime);
-            std::fprintf(stderr, "[call] 0x%08X(a0=0x%X a1=0x%X a2=0x%X a3=0x%X) ra=0x%08X -> 0x%X\n",
-                         g_address[Slot], a0, a1, a2, a3, ra, getRegU32(ctx, 2));
+            std::fprintf(stderr, "[call] 0x%08X(a0=0x%X a1=0x%X a2=0x%X a3=0x%X f12=%g f13=%g) ra=0x%08X -> 0x%X\n",
+                         g_address[Slot], a0, a1, a2, a3, f12, f13, ra, getRegU32(ctx, 2));
         }
 
         template <int... Slots>
