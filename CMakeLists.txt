@@ -417,6 +417,17 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         "${CMAKE_SOURCE_DIR}/generated/default"
         "${CMAKE_SOURCE_DIR}/src")
     target_link_libraries(ben10_poe PRIVATE ben10_vu_core ben10_spu2 ps2_runtime ben10_settings)
+    # The version in the log and the window's title (src/diagnostics/
+    # version.cpp): VERSION.txt and the source's commit at configure time,
+    # given to that one file so that no other object changes with a commit.
+    find_package(Git QUIET)
+    set(BEN10_COMMIT "")
+    if(GIT_FOUND)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_SOURCE_DIR}" rev-parse --short HEAD
+                        OUTPUT_VARIABLE BEN10_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    endif()
+    set_property(SOURCE "${CMAKE_SOURCE_DIR}/src/diagnostics/version.cpp" APPEND PROPERTY COMPILE_DEFINITIONS
+        "BEN10_VERSION_TEXT=\"${BEN10_VERSION}\"" "BEN10_COMMIT=\"${BEN10_COMMIT}\"")
     if(TARGET ben10_vu1_native)
         target_link_libraries(ben10_poe PRIVATE ben10_vu1_native)
     endif()
@@ -542,6 +553,10 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         "${CMAKE_SOURCE_DIR}/src/settings/settings_file.cpp" PROPERTIES
         SKIP_UNITY_BUILD_INCLUSION ON
         SKIP_PRECOMPILE_HEADERS ON)
+    # The version file has definitions of its own: outside the unity batches
+    # so that they reach it alone.
+    set_source_files_properties("${CMAKE_SOURCE_DIR}/src/diagnostics/version.cpp" PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION ON)
 
     if(MSVC)
         # Large generated functions exceed the COFF format's section limit.
