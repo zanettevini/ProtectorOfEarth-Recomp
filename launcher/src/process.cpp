@@ -312,12 +312,14 @@ std::vector<std::pair<std::string, std::string>> environmentAfter(const std::str
     wchar_t comspec[MAX_PATH] = L"C:\\Windows\\System32\\cmd.exe";
     GetEnvironmentVariableW(L"ComSpec", comspec, MAX_PATH);
     // cmd /u: internal commands (set) write UTF-16 to the pipe. The batch
-    // file's own output goes to nul.
+    // file's own output goes to nul. "&", not "&&": some vcvars versions end
+    // with a non-zero errorlevel after a successful set-up; the caller
+    // checks the variables it needs instead.
     std::wstring args;
     for (const std::string &a : batchArgs)
         args += L" " + quoteArg(widen(a));
     std::wstring line = quoteArg(comspec) + L" /d /u /s /c \"call " + quoteArg(widen(batchFile)) + args +
-                        L" >nul 2>&1 && set\"";
+                        L" >nul 2>&1 & set\"";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
@@ -343,8 +345,7 @@ std::vector<std::pair<std::string, std::string>> environmentAfter(const std::str
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     CloseHandle(readEnd);
-    if (code != 0)
-        return vars;
+    (void)code; // the variables tell (see the header)
     std::wstring text(bytes.size() / 2, L'\0');
     std::memcpy(text.data(), bytes.data(), text.size() * 2);
     size_t start = 0;

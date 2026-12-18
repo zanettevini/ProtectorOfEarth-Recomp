@@ -116,6 +116,7 @@ private:
     bool stepTools();
     bool stepSource();
     bool stepBuild(bool clean);
+    bool linkGame();
     void checkUpdates();
     // The newest release tag in source/ whose launcher/REQUIRED_LAUNCHER.txt
     // this launcher meets; `tooNew` gets a newer tag that needs a newer

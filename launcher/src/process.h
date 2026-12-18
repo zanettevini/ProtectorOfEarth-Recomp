@@ -46,7 +46,8 @@ int runCommand(const Command &cmd, const std::function<void(const std::string &)
 #ifdef _WIN32
 // The environment a batch file leaves behind (vcvars64.bat: the compiler's
 // PATH, INCLUDE, LIB...), read through "cmd /u" so that every value, accents
-// included, arrives intact. Empty if the batch file failed.
+// included, arrives intact. Empty if cmd.exe could not run; the caller
+// checks for the variables the batch file should have set.
 std::vector<std::pair<std::string, std::string>> environmentAfter(const std::string &batchFile,
                                                                   const std::vector<std::string> &batchArgs = {});
 #endif

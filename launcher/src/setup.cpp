@@ -984,8 +984,16 @@ bool Setup::stepSource()
     }
     if (release)
         setReleaseTag(ref);
-    // source/game -> ../game: the recompiler reads game/SLUS_216.61 from the
-    // source folder, the saves stay in the install folder's game/.
+    return linkGame();
+}
+
+// source/game -> ../game: the recompiler reads game/SLUS_216.61 from the
+// source folder, the saves stay in the install folder's game/. Made after a
+// download and checked again before each build.
+bool Setup::linkGame()
+{
+    const fs::path root = pathFromUtf8(m_root);
+    const fs::path src = root / "source";
     const fs::path link = src / "game";
     std::error_code ec;
     if (!fs::exists(link, ec))
@@ -995,12 +1003,17 @@ bool Setup::stepSource()
         // link would need them).
         const std::string comspec = envOr("ComSpec", "C:\\Windows\\System32\\cmd.exe");
         run({{comspec, "/d", "/c", "mklink", "/J", utf8(link), utf8(root / "game")}, {}, {}});
+        // Without junctions (some file systems): a symbolic link, which
+        // works with Windows' developer mode or as administrator.
+        if (!fs::exists(link / "SLUS_216.61", ec))
+            fs::create_directory_symlink(root / "game", link, ec);
 #else
         fs::create_directory_symlink(root / "game", link, ec);
 #endif
         if (!fs::exists(link / "SLUS_216.61", ec))
         {
-            fail("Could not link " + utf8(link) + " to the game's files.");
+            fail("Could not link " + utf8(link) + " to the game's files. The install folder needs a drive that "
+                 "supports folder junctions (NTFS); choose a folder on an NTFS drive.");
             return false;
         }
     }
@@ -1009,6 +1022,8 @@ bool Setup::stepSource()
 
 bool Setup::stepBuild(bool clean)
 {
+    if (!linkGame())
+        return false;
     const fs::path src = pathFromUtf8(m_root) / "source";
     const std::string b = buildFolder();
     std::error_code ec;
@@ -1036,7 +1051,17 @@ bool Setup::stepBuild(bool clean)
     const std::string vcvars = utf8(pathFromUtf8(m_vsPath) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat");
     setTask("Preparing the compiler", 0.0f);
     const std::vector<std::pair<std::string, std::string>> compilerEnv = environmentAfter(vcvars);
-    if (compilerEnv.empty())
+    bool compilerReady = false; // vcvars64.bat sets VCToolsInstallDir and INCLUDE
+    {
+        bool tools = false, include = false;
+        for (const auto &[k, v] : compilerEnv)
+        {
+            tools = tools || (_stricmp(k.c_str(), "VCToolsInstallDir") == 0 && !v.empty());
+            include = include || (_stricmp(k.c_str(), "INCLUDE") == 0 && !v.empty());
+        }
+        compilerReady = tools && include;
+    }
+    if (!compilerReady)
     {
         fail("Could not prepare the compiler (" + vcvars + " failed). Repair Visual Studio Build Tools in "
              "\"Visual Studio Installer\", then press Build again.");
