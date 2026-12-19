@@ -434,6 +434,11 @@ widescreen view draws more. Next measure: `BEN10_NATIVE_READBACK=async`
 Follow-up: the copy back is gone when the window's OpenGL can import the
 renderer's images; the picture then never leaves the GPU (findings/37).
 
+Follow-up (findings/61 s.4.2): windows of 15 VBlanks, 3 slow of the last
+4 (about 0.75 s); a hold ends early when the EE thread has been busy at
+most 42% for 2 s at 30 fps (the scheduler's wait time, patch 0116). The
+decision is in `src/overrides/frame_pace_rule.h`, with unit tests.
+
 ## 17. Open
 
 - The triple jump and the stalled update at the first jump at 60 fps

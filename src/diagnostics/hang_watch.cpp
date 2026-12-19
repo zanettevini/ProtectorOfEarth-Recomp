@@ -48,6 +48,7 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_memory.h"
 
+#include "diagnostics/frame_counters.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -89,6 +90,7 @@ namespace ben10::hang_watch
     void watchedVBlank(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_lastVBlankMs.store(nowMs(), std::memory_order_relaxed);
+        frame_counters::vblanks.fetch_add(1, std::memory_order_relaxed);
         g_originalVBlank(rdram, ctx, runtime);
     }
 
@@ -97,7 +99,10 @@ namespace ben10::hang_watch
         // Read the flag before the original handler clears it.
         const uint32_t *state = reinterpret_cast<const uint32_t *>(getConstMemPtr(rdram, kGameState + 0x08u));
         if (state && (*state & kFrameKickedBit) != 0u)
+        {
             g_lastFrameMs.store(nowMs(), std::memory_order_relaxed);
+            frame_counters::frames.fetch_add(1, std::memory_order_relaxed);
+        }
         g_originalDmaEnd(rdram, ctx, runtime);
     }
 

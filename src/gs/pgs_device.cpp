@@ -27,6 +27,7 @@
 //   forced and anti-blur on (the de-interlacing paraLLEl-GS recommends for
 //   480i games). Enhancements come later, behind options (D4).
 
+#include "../host/vulkan_log_filter.h"
 #include "gs/pgs_device.h"
 
 #include "context.hpp"
@@ -49,6 +50,7 @@ namespace ben10::pgs
             {
                 // The thread that creates the device is Granite's thread 0;
                 // every later call comes from it (pgs_mirror.cpp's thread).
+                vulkan_log::filterThisThread(); // no Granite start-up chatter in the log
                 Util::register_thread_index(0);
                 if (!Vulkan::Context::init_loader(nullptr))
                 {

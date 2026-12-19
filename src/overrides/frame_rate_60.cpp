@@ -28,9 +28,10 @@
 //   doubles the interval and the ticks (30 frames, two 1/60 s ticks each),
 //   so its speed stays the same. That rule measures frames with EE Timer 0,
 //   which the port does not run (the times read 0), so this override has
-//   its own: when 60 VBlanks take clearly longer than a second of host
-//   time, it holds the game's on-time count at 0 for a while (30 fps at
-//   full speed), then tries 60 again (findings/35 s.7). The VIF1 transfers
+//   its own: when the VBlanks come clearly slower than 60 a second, it
+//   holds the game's on-time count at 0 for a while (30 fps at full
+//   speed), then tries 60 again when the EE thread has room for it
+//   (findings/35 s.7, findings/61; frame_pace_rule.h). The VIF1 transfers
 //   must also end within a VBlank: with BEN10_60FPS the async VIF1 worker
 //   gets a delivery limit (src/vu/async_vu1_install.cpp, patch 0097).
 //   The replacements are installed whether or not the option is on; off,
@@ -48,6 +49,9 @@
 #include "game_overrides.h"
 #include "settings/live_settings.h"
 #include "vu/async_vu1.h"
+#include "overrides/frame_pace_rule.h"
+#include "diagnostics/frame_counters.h"
+#include "runtime/ps2_pacing.h"
 
 #include <algorithm>
 #include <atomic>
@@ -73,83 +77,75 @@ namespace ben10::frame_rate_60
     PS2Runtime::RecompiledFunction g_original = nullptr;
     uint32_t g_reported = 0;
 
-    // The port's own late-frame rule (findings/35 s.7, s.16). The game
-    // decides that frames are late from EE Timer 0 times that the port does
-    // not produce (they read 0), so it never falls back to 30 fps by itself.
-    // When the port cannot keep up, its VBlanks come late instead (they
-    // follow the EE's clock), and the game would run in slow motion. So
-    // the host time of every 30 VBlanks (half a second) is measured; a
-    // window under kSlowRate VBlanks a second is slow. When 3 of the last 4
-    // windows were slow (about 2 s of slow motion), the on-time count
-    // (+0x14) is held at 0 for a while: the game's own rule then flips
+    // The port's own late-frame rule (findings/35 s.7, s.16, findings/61).
+    // The game decides that frames are late from EE Timer 0 times that the
+    // port does not produce (they read 0), so it never falls back to 30 fps
+    // by itself. When the port cannot keep up, its VBlanks come late instead
+    // (they follow the EE's clock), and the game would run in slow motion.
+    // So the host time of every 15 VBlanks (a quarter of a second) is
+    // measured, with the time the EE thread spent waiting for the next
+    // VBlank in it (the scheduler's wait counter, patch 0116), and
+    // PaceRule (frame_pace_rule.h) decides: while it holds 30 fps, the
+    // on-time count (+0x14) is kept at 0, and the game's own rule then flips
     // every second VBlank with two 1/60 s ticks per frame (30 fps at full
-    // speed). After the hold, 60 fps is tried again; each failure doubles
-    // the hold (4 s up to 30 s), 30 s at 60 fps resets it. History: one
-    // window of 60 VBlanks ran a few seconds in slight slow motion before
-    // falling back (s.8); one window of 20 VBlanks fell back on every
-    // short hitch (a level loading, a busy frame), for 2, 4, 8, 16, 30 s,
-    // and most of a widescreen run went at 30 (s.16).
-    constexpr uint32_t kMeasureVBlanks = 30u;
-    constexpr double kSlowRate = 54.0;            // VBlanks per second below which a window is slow
-    constexpr uint32_t kSlowWindowsToFall = 3u;   // slow windows among the last kWindowsKept
-    constexpr uint32_t kWindowsKept = 4u;
-    constexpr double kFirstHoldSeconds = 4.0;
-    constexpr double kLongestHoldSeconds = 30.0;
-    constexpr double kGoodSecondsToReset = 30.0;
+    // speed).
+    constexpr uint32_t kMeasureVBlanks = 15u;
 
     using Clock = std::chrono::steady_clock;
     bool g_sixtyMode = false;                     // the override switched the current mode to 60 fps
     uint32_t g_measureStartVBlank = 0;
     Clock::time_point g_measureStart{};
-    Clock::time_point g_holdUntil{};
-    Clock::time_point g_goodSince{};
-    double g_holdSeconds = kFirstHoldSeconds;
+    uint64_t g_measureStartWaitedNs = 0;
+    const Clock::time_point g_clockZero = Clock::now();
+    PaceRule g_rule;
     uint32_t g_fallbacks = 0;
-    uint32_t g_recentWindows = 0;                 // one bit per window, 1 = slow (newest in bit 0)
+    uint32_t g_resumes = 0;
     bool g_fallback = true;                       // BEN10_60FPS_FALLBACK=0 (tests): never fall back
 
     void watchPace(uint8_t *rdram)
     {
         const auto now = Clock::now();
+        const double nowSeconds = std::chrono::duration<double>(now - g_clockZero).count();
         const uint32_t vblank = FAST_READ32(kVBlankCounter);
-        const bool holding = now < g_holdUntil;
+        const uint64_t waitedNs = ps2_pacing::waitedNanoseconds();
+        const bool holding = g_rule.holding(nowSeconds);
+        frame_counters::holdingThirty.store(holding, std::memory_order_relaxed);
         if (holding)
             FAST_WRITE32(kOnTimeFrames, 0u);
-        if (g_measureStart.time_since_epoch().count() == 0 || vblank < g_measureStartVBlank)
+        if (!g_rule.started() || vblank < g_measureStartVBlank)
         {
+            if (!g_rule.started())
+                g_rule.start(nowSeconds);
             g_measureStart = now;
             g_measureStartVBlank = vblank;
-            g_goodSince = now;
+            g_measureStartWaitedNs = waitedNs;
             return;
         }
         if (vblank - g_measureStartVBlank < kMeasureVBlanks)
             return;
         const double seconds = std::chrono::duration<double>(now - g_measureStart).count();
         const double rate = (vblank - g_measureStartVBlank) / seconds;
+        const double waited = static_cast<double>(waitedNs - g_measureStartWaitedNs) * 1e-9;
+        const double busy = std::clamp(1.0 - waited / seconds, 0.0, 1.0);
         g_measureStart = now;
         g_measureStartVBlank = vblank;
-        if (holding)
+        g_measureStartWaitedNs = waitedNs;
+        switch (g_rule.onWindow(nowSeconds, seconds, rate, busy))
         {
-            g_recentWindows = 0;
-            return;
-        }
-        g_recentWindows = ((g_recentWindows << 1) | (rate < kSlowRate ? 1u : 0u)) & ((1u << kWindowsKept) - 1u);
-        uint32_t slowWindows = 0;
-        for (uint32_t bits = g_recentWindows; bits != 0u; bits &= bits - 1u)
-            ++slowWindows;
-        if (slowWindows >= kSlowWindowsToFall)
-        {
-            g_recentWindows = 0;
-            g_holdUntil = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(g_holdSeconds));
+        case PaceRule::Action::FallBack:
             FAST_WRITE32(kOnTimeFrames, 0u);
+            frame_counters::holdingThirty.store(true, std::memory_order_relaxed);
             if (g_fallbacks++ < 32u)
-                std::fprintf(stderr, "[60fps] %.1f VBlanks per second: 30 fps for %.0f s (BEN10_60FPS)\n", rate, g_holdSeconds);
-            g_holdSeconds = std::min(g_holdSeconds * 2.0, kLongestHoldSeconds);
-            g_goodSince = g_holdUntil;
-        }
-        else if (rate >= kSlowRate && std::chrono::duration<double>(now - g_goodSince).count() >= kGoodSecondsToReset)
-        {
-            g_holdSeconds = kFirstHoldSeconds;
+                std::fprintf(stderr, "[60fps] %.1f VBlanks per second (game thread %.0f%% busy): 30 fps for up to %.0f s\n",
+                             rate, busy * 100.0, g_rule.holdSeconds());
+            break;
+        case PaceRule::Action::Resume:
+            frame_counters::holdingThirty.store(false, std::memory_order_relaxed);
+            if (g_resumes++ < 32u)
+                std::fprintf(stderr, "[60fps] game thread %.0f%% busy at 30 fps for 2 s: 60 fps again\n", busy * 100.0);
+            break;
+        case PaceRule::Action::None:
+            break;
         }
     }
 
@@ -199,6 +195,7 @@ namespace ben10::frame_rate_60
         }
         if (g_suspended)
         {
+            frame_counters::holdingThirty.store(false, std::memory_order_relaxed);
             g_original(rdram, ctx, runtime);
             return;
         }

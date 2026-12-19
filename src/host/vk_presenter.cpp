@@ -34,6 +34,7 @@
 //   BEN10_PRESENTER=sdl   no presenter: SDL's 2D renderer draws the pixels
 //   BEN10_VSYNC=0         present without waiting for the display (may tear)
 
+#include "vulkan_log_filter.h"
 #include "host/vk_presenter.h"
 
 #include "settings/live_settings.h"
@@ -197,6 +198,7 @@ namespace ben10::host
             {
                 m_window = window;
                 Util::register_thread_index(0); // Granite's thread 0 of this (the window's) thread
+                vulkan_log::filterThisThread(); // no Granite start-up or swapchain chatter in the log
                 if (!Vulkan::Context::init_loader(nullptr))
                 {
                     why = "no Vulkan loader (vulkan-1.dll / libvulkan.so.1)";

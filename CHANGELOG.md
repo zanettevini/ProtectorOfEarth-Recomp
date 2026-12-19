@@ -37,6 +37,15 @@ in the download.
 - Long frame lists are no longer cut: in the Hoover Dam boss fight the
   HUD, the boss bar and the pause menu stayed invisible or flickered
   (findings/60).
+- Less work per animated object: scenes with many enemies (Mount
+  Rushmore) spent much of the game thread on setting up each VU0 call
+  (findings/61).
+- The 60 fps option falls back to 30 sooner when the PC cannot keep up
+  (about 0.75 s instead of 2 s of slow motion), and tries 60 again only
+  when there is room for it.
+- A more readable log: one section per level with a summary of how it
+  ran (frame rate, slow motion, time at 30 fps), one line per message,
+  and less noise from the memory card and Vulkan.
 
 ### Known issues
 

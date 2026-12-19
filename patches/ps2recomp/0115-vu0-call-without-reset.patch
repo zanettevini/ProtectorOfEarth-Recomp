@@ -1,0 +1,38 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] PS2Runtime: a VU0 microprogram call no longer resets VU0 first
+
+Why:
+  executeVU0Microprogram (VCALLMS and VCALLMSR) called m_vu0.reset()
+  before every call. That reset cleared the interpreter's state and
+  pipeline tables, then the external VU model's state and pipeline
+  tables. The call then did the same work again:
+  copyVu0ContextToState clears the whole state and sets every register
+  from the EE's copy, and execute() clears the pipelines. The game makes
+  one VU0 call per animated object; in a busy Mount Rushmore fight the
+  reset took about 6% of the EE thread (findings/61).
+
+The fix:
+  No reset before the call. The only other thing the reset did was set
+  the cycle count back to 0. After the pipeline clear every register is
+  ready at any cycle, so a run takes the same time from any count.
+
+How it was tested: ctest; the game on Linux to the title screen and its
+menus. Not yet measured in a level on Windows (findings/61).
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1574,7 +1574,14 @@
+         return;
+     }
+ 
+-    m_vu0.reset();
++    // No m_vu0.reset() here: copyVu0ContextToState clears the whole state
++    // and sets every register from the EE's copy, and execute() clears the
++    // pipelines, so a reset only repeated that work. It cleared the
++    // interpreter's and the VU model's pipeline tables and states on every
++    // VCALLMS: with a VU0 call per animated object, about 6% of the EE
++    // thread in busy scenes. The cycle count is no longer set back to 0;
++    // after the pipeline clear every register is ready at any cycle, so the
++    // run times the same.
+     copyVu0ContextToState(ctx, m_vu0.state());
+     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
+                   vu0Data, PS2_VU0_DATA_SIZE,

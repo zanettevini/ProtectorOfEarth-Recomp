@@ -323,6 +323,18 @@ logged at once (`[heap] sbrk refused ...`). `BEN10_HANG_WATCH=0` turns both
 off. A wait of 100 ms or more in the game's GS wait (`sceGsSyncPath`) is
 logged as `[gs-sync] ...` and names the path it waited for (findings/47).
 
+The log (findings/61) has one section per level, each starting with a
+line such as `[MOUNT RUSHMORE] level 32 starts` and ending with a
+summary: the time in the level, the frames drawn per second (on average
+and in the slowest second), the game's speed (under 100% is slow
+motion), and how long the 60 fps option held 30 fps. The last level's
+summary is written when the game is closed. Some output is left out by
+default: the memory card's `[MC]` lines (`BEN10_TRACE_MC=1` keeps them)
+and Granite's Vulkan `[INFO]` lines (`BEN10_VULKAN_LOG=1`). The
+runtime's stdout is rewritten as one line per message;
+`BEN10_RAW_STDOUT=1` leaves it as it was. `BEN10_GAME_PRINT=1` adds the
+game's own debug messages as `[game] ...` (findings/25).
+
 Every option of the in-game PC Settings screen takes effect at once,
 the renderer included (findings/49). For tests, the same changes without
 the menu: `BEN10_SETTINGS_SCRIPT=<vblank>:<VARIABLE>=<value>;...` (e.g.

@@ -8,18 +8,21 @@
 //   game is doing (findings/25), so the port can print them.
 //
 // What this file does
-//   Only when BEN10_GAME_PRINT is set: it replaces FUN_00205600 with a native
-//   function that formats the message and writes it to stderr as
-//   "[game] ...". Arguments follow the EE's n32 convention: the format in
+//   It replaces FUN_00205600 with a native function. Always: the message
+//   "Opening %s (%s) ..." (format at 0x00248408, a level file opening) goes
+//   to level_log.cpp, which divides the log into one section per level.
+//   Only when BEN10_GAME_PRINT is set: every message is formatted and
+//   written to stderr as "[game] ...". Arguments follow the EE's n32 convention: the format in
 //   $a0, the next values in $a1-$a3 and $t0-$t3 (registers 5-11). Supported
 //   conversions: %d %i %u %x %X %c %s %p %% (with flags/width ignored);
 //   floating-point ones print "<float>" (their values travel in FPU
 //   registers). Strings are read through the runtime's accessors, at most
-//   256 bytes. Without the variable nothing is installed.
+//   256 bytes.
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "game_overrides.h"
+#include "diagnostics/level_log.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +34,7 @@ namespace ben10::game_debug_print
     namespace
     {
         constexpr uint32_t kDebugPrint = 0x00205600u; // empty varargs function
+        constexpr uint32_t kOpeningFormat = 0x00248408u; // "Opening %s (%s) ...": a level file opens (level_log.cpp)
 
         std::string guestString(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t address)
         {
@@ -47,10 +51,18 @@ namespace ben10::game_debug_print
             return text;
         }
 
+        bool g_printAll = false; // BEN10_GAME_PRINT
+
         void nativePrint(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             // Back to $ra, also when the scheduler resumed the call (findings/48 s.5).
             ctx->pc = getRegU32(ctx, 31);
+            // A level file opened: the log's level sections (level_log.cpp).
+            if (getRegU32(ctx, 4) == kOpeningFormat)
+                level_log::onOpen(guestString(rdram, ctx, runtime, getRegU32(ctx, 5)),
+                                  guestString(rdram, ctx, runtime, getRegU32(ctx, 6)));
+            if (!g_printAll)
+                return;
             const std::string format = guestString(rdram, ctx, runtime, getRegU32(ctx, 4));
             std::string out;
             int nextArg = 5; // $a1
@@ -93,10 +105,10 @@ namespace ben10::game_debug_print
 
         void apply(PS2Runtime &runtime)
         {
-            if (!std::getenv("BEN10_GAME_PRINT"))
-                return;
+            g_printAll = std::getenv("BEN10_GAME_PRINT") != nullptr;
             runtime.replaceFunction(kDebugPrint, &nativePrint);
-            std::fprintf(stderr, "[game] debug messages on (BEN10_GAME_PRINT)\n");
+            if (g_printAll)
+                std::fprintf(stderr, "[game] debug messages on (BEN10_GAME_PRINT)\n");
         }
     }
 }

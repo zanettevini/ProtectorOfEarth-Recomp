@@ -1,0 +1,84 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] main: hooks to run when the program ends normally
+
+Why:
+  main() leaves with std::_Exit, so no atexit handler and no static
+  destructor runs. That avoids waiting on threads that are still running,
+  but the port could not write anything at the end of a session, such as
+  the log's summary of the last level played (findings/61).
+
+The fix:
+  A new header, runtime/ps2_shutdown.h: ps2_shutdown::add(hook)
+  registers a function, and ps2_shutdown::run() calls each one once.
+  main() calls run() after runtime.run() returns, before it flushes the
+  streams and calls _Exit. It is header-only, so only main.cpp is
+  rebuilt.
+
+How it was tested: the game on Linux, stopped (SIGTERM, which closes the
+window's loop): the last section's summary is in the log, exit code 0
+(findings/61).
+--- a/ps2xRuntime/src/main.cpp
++++ b/ps2xRuntime/src/main.cpp
+@@ -7,6 +7,7 @@
+ #ifdef _DEBUG
+ #include "ps2_log.h"
+ #endif
++#include "runtime/ps2_shutdown.h"
+ 
+ #include <iostream>
+ #include <string>
+@@ -227,6 +228,7 @@
+         }
+ 
+         runtime.run();
++        ps2_shutdown::run();
+ 
+ #ifdef _DEBUG
+         ps2_log::print_saved_location();
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_shutdown.h
+@@ -0,0 +1,44 @@
++#pragma once
++
++#include <mutex>
++#include <vector>
++
++// Functions to call once when the program ends normally. main() leaves
++// with std::_Exit (no atexit handlers, no static destructors, so no wait
++// on threads that are still running); it calls these first, after
++// runtime.run() returns. The port uses one to write its log's last
++// summary (findings/61). A hook must not block.
++namespace ps2_shutdown
++{
++    using Hook = void (*)();
++
++    inline std::mutex &hookMutex()
++    {
++        static std::mutex *mutex = new std::mutex; // never destroyed
++        return *mutex;
++    }
++
++    inline std::vector<Hook> &hookList()
++    {
++        static std::vector<Hook> *hooks = new std::vector<Hook>;
++        return *hooks;
++    }
++
++    inline void add(Hook hook)
++    {
++        std::lock_guard lock(hookMutex());
++        hookList().push_back(hook);
++    }
++
++    // Calls every hook once, in the order they were added.
++    inline void run()
++    {
++        std::vector<Hook> hooks;
++        {
++            std::lock_guard lock(hookMutex());
++            hooks.swap(hookList());
++        }
++        for (Hook hook : hooks)
++            hook();
++    }
++}

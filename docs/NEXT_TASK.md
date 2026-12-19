@@ -18,7 +18,13 @@ B27/B29/B30 and the playthrough logs (B30, the Hoover Dam HUD and pause
 menu, is fixed on Linux by patch 0114: DMA chains are no longer cut at
 4096 tags, findings/60; B29, the scenery that vanished in Crater Lake and
 the third level, is open: check first whether a chain was cut there); then VERSION.txt to 0.1.0, the tag
-v0.1.0, the draft release checked and published. Each later release:
+v0.1.0, the draft release checked and published. **Now (Windows,
+findings/61):** Mount Rushmore again with the same profile
+(`BEN10_PROFILE`) to measure the VU0 call changes (rounding through
+MXCSR, patch 0115) and to check the new 60/30 switch (patch 0116); the
+new log sections and summaries. Then: the translated VU0 blocks could
+take the fast VU math path (findings/57); the
+`[VU1 reserved lower] pc=0x370` line in the logs. Each later release:
 raise `launcher/REQUIRED_LAUNCHER.txt` to the new version only if the
 launcher's own work changed (D20); otherwise launchers already out update
 to it with "Update now".

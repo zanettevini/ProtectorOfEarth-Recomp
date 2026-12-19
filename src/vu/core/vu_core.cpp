@@ -8,6 +8,9 @@
 #include "vu/core/vu_core_detail.h"
 #include <algorithm>
 #include <cfenv>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1280,6 +1283,46 @@ void Core::noteInterpretedPair(bool noPair) noexcept
     add(m_coverage.interpretedAt[(m_state.pc >> 3) & (m_coverage.interpretedAt.size() - 1u)]);
 }
 
+namespace
+{
+    // The VU rounds toward zero; host float math rounds to nearest, so each
+    // run switches the rounding mode and puts it back. std::fesetround and
+    // std::fegetround are library calls that also set the x87 unit (in
+    // ucrtbase about 6% of the game thread with many VU0 calls a frame,
+    // findings/61); the port's float math is SSE only (x86-64), so on x86-64
+    // the run sets the SSE control register (MXCSR rounding bits 13-14,
+    // 11 = toward zero) directly, and only when it is not set already.
+    struct VuRoundingScope
+    {
+#if defined(__x86_64__) || defined(_M_X64)
+        static constexpr unsigned kRoundingBits = 0x6000u;
+        unsigned saved = _mm_getcsr();
+        bool changed = (saved & kRoundingBits) != kRoundingBits;
+        VuRoundingScope()
+        {
+            if (changed)
+                _mm_setcsr(saved | kRoundingBits);
+        }
+        ~VuRoundingScope()
+        {
+            if (changed)
+                _mm_setcsr(saved);
+        }
+#else
+        int saved = std::fegetround();
+        bool changed = std::fesetround(FE_TOWARDZERO) == 0;
+        VuRoundingScope() = default;
+        ~VuRoundingScope()
+        {
+            if (changed && saved != -1)
+                std::fesetround(saved);
+        }
+#endif
+        VuRoundingScope(const VuRoundingScope &) = delete;
+        VuRoundingScope &operator=(const VuRoundingScope &) = delete;
+    };
+}
+
 void Core::run(uint8_t *vuCode, uint32_t codeSize,
                          uint8_t *vuData, uint32_t dataSize,
                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
@@ -1289,8 +1332,7 @@ void Core::run(uint8_t *vuCode, uint32_t codeSize,
     m_activeGs = &gs;
     m_activeMemory = memory;
 
-    const int previousRoundingMode = std::fegetround();
-    const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
+    const VuRoundingScope rounding;
     RunFrame frame;
     frame.vuCode = vuCode;
     frame.codeSize = codeSize;
@@ -1355,8 +1397,6 @@ void Core::run(uint8_t *vuCode, uint32_t codeSize,
         add(m_coverage.leanRejected, m_runLeanRejected);
         add(m_coverage.leanGuard, m_runLeanGuard);
     }
-    if (useVuRounding && previousRoundingMode != -1)
-        std::fesetround(previousRoundingMode);
 }
 
 } // namespace ben10::vu

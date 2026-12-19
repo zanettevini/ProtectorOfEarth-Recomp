@@ -1,0 +1,100 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] EeScheduler: count the host time the EE thread waits
+
+Why:
+  The port's 60 fps option falls back to 30 fps when the port cannot keep
+  up. It then has to decide when to try 60 again. It used fixed waits,
+  and a retry on a PC without room for 60 went back into slow motion for
+  about a second each time. The time the EE thread waits in the scheduler
+  for the next VBlank shows how much room it has: at 30 fps the game's
+  work at 60 is at most twice its busy time (findings/61).
+
+The fix:
+  ps2_pacing::waitedNanoseconds() (new header runtime/ps2_pacing.h): the
+  total host time the scheduler loop has spent in its three waits, kept
+  in a relaxed atomic. The waits are processDueDeadlines' wait for a
+  paced deadline, and waitForEvent's two waits (no deadline, or the next
+  deadline or EE timer). The port reads it as a share of the time between
+  two reads. Nothing else changes.
+
+How it was tested: ctest (the port's decision that reads the counter has
+unit tests, tests/runtime/test_frame_pace_rule.cpp); the game on Linux to
+the title screen. The 60 fps switch in a level is not yet checked on
+Windows (findings/61).
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1,3 +1,5 @@
++#include <atomic>
++#include "runtime/ps2_pacing.h"
+ #include "runtime/ee_scheduler.h"
+ 
+ #include "ps2_log.h"
+@@ -9,6 +11,31 @@
+ #include <limits>
+ #include <stdexcept>
+ 
++namespace ps2_pacing
++{
++    // Host time the EE thread spent waiting in the scheduler for a host
++    // deadline (VBlank pacing) or for an event: the time the emulated PS2
++    // had nothing to do. Read by the port (its 60 fps rule) as a share of
++    // the time between two reads.
++    std::atomic<uint64_t> g_waitedNs{0};
++
++    uint64_t waitedNanoseconds()
++    {
++        return g_waitedNs.load(std::memory_order_relaxed);
++    }
++
++    struct WaitTimer
++    {
++        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++        ~WaitTimer()
++        {
++            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
++            if (ns > 0)
++                g_waitedNs.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
++        }
++    };
++}
++
+ namespace
+ {
+     constexpr int KE_OK = 0;
+@@ -1885,6 +1912,7 @@
+ 
+             if (now < pacingDeadline)
+             {
++                ps2_pacing::WaitTimer waitTimer;
+                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
+                                      { return !m_events.empty() ||
+                                               m_stopRequested.load(std::memory_order_acquire); });
+@@ -2110,6 +2138,7 @@
+     const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
+     if (m_deadlines.empty() && !hasTimerDeadline)
+     {
++        ps2_pacing::WaitTimer waitTimer;
+         m_eventCv.wait(lock, [this]()
+                        { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
+         return;
+@@ -2141,6 +2170,7 @@
+         }
+     }
+ 
++    ps2_pacing::WaitTimer waitTimer;
+     const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
+                                                { return !m_events.empty() ||
+                                                         m_stopRequested.load(std::memory_order_acquire); });
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_pacing.h
+@@ -0,0 +1,10 @@
++#pragma once
++
++#include <cstdint>
++
++// Host time the EE thread has spent waiting in the scheduler (VBlank pacing,
++// no event to run), in nanoseconds since start; EeScheduler.cpp keeps it.
++namespace ps2_pacing
++{
++    uint64_t waitedNanoseconds();
++}

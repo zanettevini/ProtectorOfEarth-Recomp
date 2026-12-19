@@ -27,6 +27,7 @@
 // NOT DONE YET (D19 steps 3-5): presentation (PMODE/DISPFB), dithering and
 // 16-bit quantisation of PSMCT16 buffers, fog, mipmaps, points and lines.
 
+#include "../../host/vulkan_log_filter.h"
 #include "gs/native/native_renderer.h"
 
 #include "runtime/gs/gs_cpu_backend.h"
@@ -272,6 +273,7 @@ namespace ben10::native
                     m_scaleX = m_scaleY = 1.0f;
                     m_lodBias = 0.0f;
                 }
+                vulkan_log::filterThisThread(); // no Granite start-up chatter in the log
                 Util::register_thread_index(0);
                 if (!Vulkan::Context::init_loader(nullptr))
                 {
