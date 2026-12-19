@@ -58,6 +58,7 @@ add_executable(ben10_launcher WIN32
     src/main.cpp
     src/ui.cpp
     src/controls_page.cpp
+    src/settings_page.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/embedded_fonts.cpp"
     src/setup.cpp
     src/process.cpp

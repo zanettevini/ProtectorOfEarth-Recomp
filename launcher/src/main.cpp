@@ -21,6 +21,8 @@
 
 #include "controls_page.h"
 #include "process.h"
+#include "settings_page.h"
+#include "../../src/settings/option_table.h"
 #include "report.h"
 #include "setup.h"
 #include "ui.h"
@@ -139,6 +141,11 @@ struct Window
 
     // Controls (controls_page.h).
     launcher::ControlsPage controls;
+
+    // Settings: the tab (0 General, 1 Game, 2 Experimental) and the two
+    // option tabs (settings_page.h).
+    int settingsTab = 0;
+    launcher::SettingsPage settingsPage;
 
     // Report a bug.
     int chosen = 0;
@@ -657,12 +664,34 @@ struct Window
 
     void settings(const Setup::Snapshot &s)
     {
+        // The title, and the tabs at its right.
+        const float titleY = ImGui::GetCursorPosY();
         pageTitle("Settings");
+        const char *const tabs[] = {"General", "Game", "Experimental"};
+        ImGui::SetCursorPos(ImVec2(ImGui::GetContentRegionMax().x - u(380.0f), titleY + u(2.0f)));
+        const int before = settingsTab;
+        ui::segmented("##tabs", settingsTab, tabs, 3, true);
+        if (settingsTab != before)
+            settingsPage.open(setup.settingsFile());
         ImGui::Dummy(ImVec2(0.0f, u(4.0f)));
+        if (settingsTab != 0)
+        {
+            settingsPage.draw(settingsTab == 1 ? ben10::option_table::kGame : ben10::option_table::kExperimental, fonts, k,
+                              s.running, [](void *c) { return static_cast<Setup *>(c)->ensureSettingsFile(); }, &setup);
+            return;
+        }
+        generalSettings(s);
+    }
+
+    void generalSettings(const Setup::Snapshot &s)
+    {
         const float gap = u(18.0f);
         const float noteH = u(52.0f);
         const float w = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
-        const float h = std::max(u(170.0f), (ImGui::GetContentRegionAvail().y - noteH - gap * 2.0f - u(30.0f)) * 0.5f);
+        // Cards as tall as their content needs (about 190 units), not the
+        // whole page.
+        const float h = std::clamp((ImGui::GetContentRegionAvail().y - noteH - gap * 2.0f - u(30.0f)) * 0.5f, u(170.0f),
+                                   u(200.0f));
 
         ui::beginCard("##folder", ImVec2(w, h), k, true);
         installFolder(s, false);
@@ -728,13 +757,13 @@ struct Window
         dl->AddRectFilled(p, ImVec2(p.x + nw, p.y + noteH), tint(kAccentRGB(0.06f)), u(10.0f));
         dl->AddRect(p, ImVec2(p.x + nw, p.y + noteH), tint(kAccentRGB(0.28f)), u(10.0f));
         ImGui::SetCursorScreenPos(ImVec2(p.x + u(20.0f), p.y + (noteH - ImGui::GetTextLineHeight()) * 0.5f));
-        ImGui::TextUnformatted("Graphics, controls and frame rate are set in the game itself:");
+        ImGui::TextUnformatted("Graphics, display and controls: the Game tab here, or");
         ImGui::SameLine(0.0f, u(4.0f));
         ImGui::PushFont(fonts.strong, 0.0f);
         ImGui::TextUnformatted("PC Settings");
         ImGui::PopFont();
         ImGui::SameLine(0.0f, 0.0f);
-        ImGui::TextUnformatted(", in the pause and options menus.");
+        ImGui::TextUnformatted(" in the game's pause and options menus (changes there apply at once).");
         ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + noteH + u(12.0f)));
         ImGui::PushFont(nullptr, 13.0f);
         ui::mutedText(std::string("Launcher ") + LAUNCHER_VERSION);

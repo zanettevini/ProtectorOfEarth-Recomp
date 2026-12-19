@@ -57,6 +57,8 @@ Today:
 | `src/overrides/second_player.cpp` | with `BEN10_PLAYER2=1` (settings: `player2 = 1`), a second host gamepad is the controller in port 1 for the game's co-op (patch 0104); off by default; on and off while the game runs (findings/49) |
 | `src/overrides/vibration.cpp` | the game's two motors (`scePadSetActAlign`, `scePadSetActDirect`) on the player's gamepad rumble through SDL3 (findings/39); `BEN10_VIBRATION=0` off |
 | `src/input/players.h`, `players.cpp` | players 1-4: where the game sees each (port, multitap slot), which host gamepad (and the keyboard for player 1) drives it, its DualShock 2 frame from the bindings and its rumble (findings/40, 62); `BEN10_PLAYERS`, `BEN10_PLAYER<n>_GAMEPAD` |
+| `src/settings/option_table.h` | every option of `ben10_poe.ini` (name, variable, label, choices, default, where it shows), shared with the launcher (findings/63) |
+| `src/overrides/skip_intro_movies.cpp` | skips the five intro movies when `BEN10_SKIP_INTRO=1` (findings/63) |
 | `src/ben10_poe.rc` | the game's .exe icon on Windows (`assets/icons/game.ico`), when a resource compiler is found |
 | `src/input/controls.h` | the remappable inputs, shared with the launcher: `key_<id>`/`pad_<id>` settings and their defaults (findings/62 s.2) |
 | `src/input/cursor_hide.cpp` | the mouse cursor hides over the window when the mouse is idle (`BEN10_CURSOR_HIDE_MS`, patch 0119, findings/62 s.1) |

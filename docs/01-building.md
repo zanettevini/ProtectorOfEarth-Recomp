@@ -304,6 +304,15 @@ names (`Space`, `Left Shift`, `Keypad 0`), buttons SDL gamepad names (`a`,
 several separated by commas; `none` binds nothing. The launcher's Controls
 page writes these lines.
 
+`BEN10_SKIP_INTRO=1` (`skip_intro`, "Skip Intro Videos") skips the five
+logo movies at boot; the story movies still play (findings/63).
+
+The launcher's Settings page has the game's options (Game tab) and
+`src/settings/option_table.h`'s experimental ones (Experimental tab: fast
+VU math, renderer, `vu1_lean`, `gs_thread`, `fps60_fallback`, `presenter`,
+`gpu_presentation`, `readback`, `surface_mb`, `no_flicker_blur`, and the
+diagnostics `fps_log`, `profile`, `vulkan_log`, `trace_mc`, `raw_stdout`).
+
 The mouse cursor hides over the window after 3 seconds without mouse
 movement (findings/62 s.1); `BEN10_CURSOR_HIDE_MS` (`cursor_hide`, "Hide
 Mouse" in PC Settings) sets the delay in milliseconds, `0` never hides it.

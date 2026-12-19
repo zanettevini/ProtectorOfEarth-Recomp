@@ -7,6 +7,7 @@
 #include "settings/live_settings.h"
 
 #include "input/controls.h"
+#include "settings/option_table.h"
 
 #include <algorithm>
 #include <atomic>
@@ -37,69 +38,26 @@ namespace ben10::settings
     {
         constexpr const char *kFileName = "ben10_poe.ini";
 
-        // The list. label == nullptr: a file-only option (still a short
-        // name for the parser). The menu shows the rest, by section, in
-        // this order. Defaults are what the port does with the variable
-        // unset (the original game's behaviour, AGENTS.md s.6).
+        // The list, from the shared table (option_table.h): label ==
+        // nullptr for an option the PC Settings menu does not show (file
+        // only, or only in the launcher). The menu shows the rest, by
+        // section, in this order. Defaults are what the port does with the
+        // variable unset (the original game's behaviour, AGENTS.md s.6).
         const std::vector<Option> &table()
         {
-            // Local, like the list: the list is first used by other files'
-            // static constructors (settings_file.cpp's loader), before this
-            // file's namespace-scope objects would be made.
-            const std::vector<Choice> kOnOff = {{"0", "Off"}, {"1", "On"}};
-            const std::vector<Choice> kOnOffDefaultOn = {{"1", "On"}, {"0", "Off"}};
-            static const std::vector<Option> list = [&] {
-                std::vector<Option> l = {
-                    // Display
-                    {"fullscreen", "BEN10_FULLSCREEN", "Display", "Fullscreen", "Borderless, at the desktop's resolution (F11 also switches)", "0", kOnOff},
-                    {"vsync", "BEN10_VSYNC", "Display", "Vertical Sync", "Off: lower latency, the picture may tear", "1", kOnOffDefaultOn},
-                    {"present_filter", "BEN10_PRESENT_FILTER", "Display", "Picture", "How the picture is stretched to the window", "auto",
-                     {{"auto", "Automatic"}, {"nearest", "Sharp"}, {"linear", "Smooth"}}},
-                    {"widescreen", "BEN10_WIDESCREEN", "Display", "Widescreen", "The game's own 16:9 mode", "0", kOnOff},
-                    {"fps60", "BEN10_60FPS", "Display", "60 FPS", "The levels at 60 fps (30 when the PC cannot keep up)", "0", kOnOff},
-                    {"aspect", "BEN10_ASPECT", "Display", nullptr, nullptr, "", {}},
-                    {"window", "BEN10_WINDOW", "Display", nullptr, nullptr, "", {}},
-                    {"fps60_fallback", "BEN10_60FPS_FALLBACK", "Display", nullptr, nullptr, "", {}},
-                    {"fps_log", "BEN10_FPS_LOG", "Display", nullptr, nullptr, "", {}},
-                    // Graphics
-                    // The native renderer is the game's renderer (findings/51);
-                    // paraLLEl-GS (gpu) and the CPU GS (cpu) stay for
-                    // comparisons and are no longer in the menu.
-                    {"renderer", "BEN10_GS_GPU", "Graphics", nullptr, nullptr, "native", {}},
-                    {"scale", "BEN10_NATIVE_SCALE", "Graphics", "Resolution", "The screen's, or a multiple of the PS2's 640x448", "1",
-                     {{"screen", "Screen"}, {"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"4", "4x"}, {"6", "6x"}}},
-                    {"antialiasing", "BEN10_NATIVE_SSAA", "Graphics", "Anti-Aliasing", "Draws larger and averages", "1",
-                     {{"1", "Off"}, {"2", "2x2"}, {"4", "4x4"}}},
-                    {"mip_bias", "BEN10_NATIVE_MIP_BIAS", "Graphics", "Sharp Textures", "At a higher resolution", "0",
-                     {{"0", "Off"}, {"auto", "On"}}},
-                    // Off by default and not in the menu (the maintainer's
-                    // choice, 2026-12-18): the PS2's two-line blend was made to
-                    // hide interlace flicker on a CRT; on a PC screen at a
-                    // higher resolution it only blurs and doubles the picture.
-                    // "no_flicker_blur = 0" in the .ini brings it back.
-                    {"no_flicker_blur", "BEN10_NATIVE_SHARP", "Graphics", nullptr, nullptr, "", {}},
-                    {"full_colour", "BEN10_NATIVE_FULL_COLOUR", "Graphics", "Full Colour", "No 16-bit dithering", "0", kOnOff},
-                    // On by default (decision D22, the maintainer's choice).
-                    {"fast_vu_math", "BEN10_VU_FAST_MATH", "Graphics", "Fast VU Math",
-                     "Faster effects; may differ slightly from the PS2 (next start)", "1", kOnOffDefaultOn},
-                    {"presenter", "BEN10_PRESENTER", "Graphics", nullptr, nullptr, "", {}},
-                    {"gpu_presentation", "BEN10_NATIVE_PRESENT", "Graphics", nullptr, nullptr, "", {}},
-                    // Controls
-                    {"vibration", "BEN10_VIBRATION", "Controls", "Vibration", nullptr, "1", kOnOffDefaultOn},
-                    {"player2", "BEN10_PLAYER2", "Controls", "Second Player", "A second gamepad as player 2's controller (co-op)", "0", kOnOff},
-                    {"player1_gamepad", "BEN10_PLAYER1_GAMEPAD", "Controls", "Player 1 Pad", "In the order they were connected", "0",
-                     {{"0", "Pad 1"}, {"1", "Pad 2"}, {"2", "Pad 3"}, {"3", "Pad 4"}}},
-                    {"player2_gamepad", "BEN10_PLAYER2_GAMEPAD", "Controls", "Player 2 Pad", "In the order they were connected", "1",
-                     {{"0", "Pad 1"}, {"1", "Pad 2"}, {"2", "Pad 3"}, {"3", "Pad 4"}}},
-                    // findings/62 s.1: the cursor over the window hides when the
-                    // mouse is idle (src/input/cursor_hide.cpp).
-                    {"cursor_hide", "BEN10_CURSOR_HIDE_MS", "Controls", "Hide Mouse", "After 3 seconds without moving it", "3000",
-                     {{"3000", "On"}, {"0", "Off"}}},
-                    {"players", "BEN10_PLAYERS", "Controls", nullptr, nullptr, "", {}},
-                    {"player3_gamepad", "BEN10_PLAYER3_GAMEPAD", "Controls", nullptr, nullptr, "", {}},
-                    {"player4_gamepad", "BEN10_PLAYER4_GAMEPAD", "Controls", nullptr, nullptr, "", {}},
-                    {"save_folder", "BEN10_SAVE_DIR", "Controls", nullptr, nullptr, "", {}},
-                };
+            // A local static: the list is first used by other files' static
+            // constructors (settings_file.cpp's loader), before this file's
+            // namespace-scope objects would be made.
+            static const std::vector<Option> list = [] {
+                std::vector<Option> l;
+                for (const option_table::Entry &e : option_table::kEntries)
+                {
+                    Option o{e.key, e.variable, e.section, (e.where & option_table::kMenu) ? e.label : nullptr,
+                             (e.where & option_table::kMenu) ? e.help : nullptr, e.byDefault ? e.byDefault : "", {}};
+                    for (size_t i = 0; i < e.choiceCount; ++i)
+                        o.choices.push_back({e.choices[i].value, e.choices[i].label});
+                    l.push_back(std::move(o));
+                }
                 // The remappable controls (src/input/controls.h, findings/62
                 // s.2): key_<id> and pad_<id>, file only (the launcher's
                 // Controls page writes them), read at the start.

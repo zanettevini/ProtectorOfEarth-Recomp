@@ -12,6 +12,7 @@ CHANGELOG; the Windows path checked under Wine with stand-in tools
 phases; not the junction, winget or a real compiler). Also done: the
 version in the window's title and log, the fast VU math option
 (findings/57, to be measured in a fight on Windows with it on and off).
+Also done (findings/63): Skip Intro Videos; the launcher's Settings tabs (Game, Experimental) from one option table shared with the game.
 Also done (findings/62): the idle mouse cursor hides, the controls are remappable (the launcher's Controls page); Fast VU Math is on by default (D22). To check on Windows: the cursor, a remapped key and a gamepad on the Controls page.
 Also done: the launcher's new window (side rail, banner, cards; `launcher/src/ui.cpp`), checked on Linux in every state with `-DLAUNCHER_PREVIEW=ON`, not yet on Windows (the dark title bar, Segoe UI for other scripts, DPI scaling).
 To do: the launcher run end to end on Windows by the maintainer (a MinGW

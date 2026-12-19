@@ -56,6 +56,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 // Named namespace: the port sources are compiled as one unity batch, where
 // two anonymous-namespace "apply" functions would collide.
@@ -227,7 +228,9 @@ namespace ben10::frame_rate_log
 
     void apply(PS2Runtime &runtime)
     {
-        if (!std::getenv("BEN10_FPS_LOG"))
+        // On when set, except to 0 (the launcher's Experimental tab writes
+        // no line for off; a hand-written "fps_log = 0" means off too).
+        if (const char *on = std::getenv("BEN10_FPS_LOG"); !on || std::strcmp(on, "0") == 0)
             return;
         g_originalDmaEnd = runtime.lookupFunction(kVif1DmaEndHandler);
         g_originalVBlank = runtime.lookupFunction(kVBlankHandler);

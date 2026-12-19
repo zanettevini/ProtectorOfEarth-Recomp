@@ -43,6 +43,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 #if defined(_WIN32)
@@ -281,7 +282,7 @@ namespace ben10::sample_profiler
     void apply(PS2Runtime &)
     {
         const char *value = std::getenv("BEN10_PROFILE");
-        if (value == nullptr)
+        if (value == nullptr || std::strcmp(value, "0") == 0) // "0": off
             return;
         std::string path = (std::string(value) == "1" || *value == '\0') ? "profile.txt" : value;
         // BEN10_PROFILE_THREAD: one name, or several separated by commas,
@@ -319,7 +320,7 @@ namespace ben10::sample_profiler
 {
     void apply(PS2Runtime &)
     {
-        if (std::getenv("BEN10_PROFILE") != nullptr)
+        if (const char *on = std::getenv("BEN10_PROFILE"); on != nullptr && std::strcmp(on, "0") != 0)
             std::fprintf(stderr, "[profile] BEN10_PROFILE: the sampling profiler is Windows only (use tools/perf on Linux)\n");
     }
 }

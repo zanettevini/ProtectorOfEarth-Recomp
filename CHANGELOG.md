@@ -53,6 +53,11 @@ in the download.
 - "Build again" deletes the old build completely on Windows: it used to
   stop at git's read-only files and leave broken copies of the fetched
   libraries, so the next build failed ("not a git repository").
+- **Skip Intro Videos**: the five logo movies at boot can be skipped (PC
+  Settings, the launcher's Game tab).
+- The launcher's Settings page has three tabs: General, **Game** (the
+  game's options) and **Experimental** (fast VU math, renderer and
+  performance switches, diagnostics for bug reports).
 - **Controls** can be remapped: the launcher's Controls page binds any
   key or gamepad button to each PS2 button and stick direction
   (findings/62).
