@@ -64,7 +64,7 @@ in the download.
   game was built before. On the development channel only changes to the
   game count as updates (not documents, the launcher or its art).
 - The launcher has its own icon (a green planet with a ring) in Explorer,
-  the taskbar and its window.
+  the taskbar and its window; the game's executable a flat version of it.
 - **A new launcher window**: a side rail (Home, Settings, Report a bug),
   a banner with a starfield, a big PLAY button (INSTALL before the first
   build) with the version, the running task and Update now beside it, and

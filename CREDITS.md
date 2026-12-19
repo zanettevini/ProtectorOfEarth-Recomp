@@ -18,7 +18,7 @@ this project's.
 
 ## Art
 
-The launcher's icon (`assets/icons/`) and the starfield in its window
+The launcher's and the game's icons (`assets/icons/`) and the starfield in its window
 (drawn by `launcher/src/ui.cpp` at run time) are the project's own work.
 
 ## Software the port is built on

@@ -1,0 +1,4 @@
+<!-- game-planet.svg: the icon of the game's executable (ben10_poe.exe), a flat green planet with a ring; the project's own drawing (tools/launcher_icon/make_icon.py makes game.ico from it). -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><rect x="8" y="8" width="240" height="240" rx="56" fill="#0f1a12"/>
+<g transform="rotate(-20 128 128)"><path d="M28 128 A100 26 0 0 1 228 128" fill="none" stroke="#5fd83a" stroke-width="12"/>
+<circle cx="128" cy="128" r="62" fill="#5fd83a"/><path d="M28 128 A100 26 0 0 0 228 128" fill="none" stroke="#b8f59a" stroke-width="12"/></g></svg>

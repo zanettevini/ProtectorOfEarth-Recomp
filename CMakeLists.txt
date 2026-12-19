@@ -458,6 +458,27 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         ${BEN10_PORT_SOURCES}
         "${CMAKE_SOURCE_DIR}/thirdparty/PS2Recomp/ps2xRuntime/src/main.cpp")
 
+    # The .exe's icon on Windows (src/ben10_poe.rc, assets/icons/game.ico).
+    # Only with a resource compiler (rc.exe from the Visual Studio
+    # environment, or MinGW's windres): without one the game builds as
+    # before, without an icon.
+    if(WIN32)
+        include(CheckLanguage)
+        check_language(RC)
+        if(CMAKE_RC_COMPILER)
+            enable_language(RC)
+            target_sources(ben10_poe PRIVATE "${CMAKE_SOURCE_DIR}/src/ben10_poe.rc")
+            # The icon's path is relative to the .rc file: its folder is an
+            # include folder, where rc.exe and windres look for it.
+            set_property(SOURCE "${CMAKE_SOURCE_DIR}/src/ben10_poe.rc" APPEND PROPERTY
+                INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/src")
+            set_property(SOURCE "${CMAKE_SOURCE_DIR}/src/ben10_poe.rc" APPEND PROPERTY
+                OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/assets/icons/game.ico")
+        else()
+            message(STATUS "No resource compiler: ben10_poe.exe gets no icon")
+        endif()
+    endif()
+
     target_include_directories(ben10_poe PRIVATE
         "${CMAKE_SOURCE_DIR}/generated/default"
         "${CMAKE_SOURCE_DIR}/src")

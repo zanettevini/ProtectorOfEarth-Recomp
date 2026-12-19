@@ -97,6 +97,9 @@ if(WIN32)
     enable_language(RC)
     target_sources(ben10_launcher PRIVATE launcher.rc)
     set_property(SOURCE launcher.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../assets/icons/launcher.ico")
+    # The icon's path is relative to the .rc file: its folder is an include
+    # folder, where rc.exe (MSVC) and windres look for it.
+    set_property(SOURCE launcher.rc APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(ben10_launcher PRIVATE shell32 bcrypt dwmapi)
     if(MINGW)
         # No MinGW runtime DLLs next to the launcher.

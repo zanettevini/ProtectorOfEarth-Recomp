@@ -1,0 +1,7 @@
+// ben10_poe.rc: the Windows resources of the game's executable (ben10_poe.exe).
+// Its icon in Explorer, shortcuts and the taskbar: a flat green planet with a
+// ring, the project's own drawing (assets/icons/game-planet.svg, made into
+// game.ico by tools/launcher_icon/make_icon.py). SDL3 takes the first icon
+// resource of the executable for its window class, so the window's title
+// bar and taskbar button show it too.
+1 ICON "../assets/icons/game.ico"

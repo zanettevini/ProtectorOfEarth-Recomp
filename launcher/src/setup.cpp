@@ -838,11 +838,12 @@ void Setup::checkUpdates()
         runCommand({{git, "-C", src, "fetch", "--quiet", "origin", "main"}, {}, {}}, [](const std::string &) {});
         std::string count;
         // Only commits that change what the game is built from: documents,
-        // the launcher and its icon tool (the launcher updates on its own),
-        // the bug report relay, the art, the tests and GitHub's workflows
+        // the launcher, its fonts, icon and icon tool (the launcher updates
+        // on its own), the bug report relay, the tests and GitHub's workflows
         // are left out, so a README change is not offered as an update.
         runCommand({{git, "-C", src, "rev-list", "--count", "HEAD..origin/main", "--", ".", ":(exclude)docs",
-                     ":(exclude)*.md", ":(exclude)launcher", ":(exclude)assets", ":(exclude)tests",
+                     ":(exclude)*.md", ":(exclude)launcher", ":(exclude)assets/fonts",
+                     ":(exclude)assets/icons/launcher*", ":(exclude)tests",
                      ":(exclude)tools/report-relay", ":(exclude)tools/launcher_icon", ":(exclude).github", ":(exclude)LICENSE"},
                     {},
                     {}},
