@@ -1,0 +1,18 @@
+# wrangler.toml: the bug report relay's Cloudflare Worker (README.md).
+#
+# The Discord webhook is not here: it is a secret, set once with
+#   npx wrangler secret put DISCORD_WEBHOOK_URL
+
+name = "poe-report-relay"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# 3 reports a minute per address (the key is the sender's IP). namespace_id
+# is any number unique within the Cloudflare account.
+[[ratelimits]]
+name = "REPORT_LIMITER"
+namespace_id = "4701"
+
+  [ratelimits.simple]
+  limit = 3
+  period = 60

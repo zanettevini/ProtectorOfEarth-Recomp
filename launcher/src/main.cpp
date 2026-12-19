@@ -11,6 +11,7 @@
 // the launcher has none of them.
 
 #include "process.h"
+#include "report.h"
 #include "setup.h"
 
 #include <SDL3/SDL.h>
@@ -18,7 +19,10 @@
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlrenderer3.h>
+#include <imgui_stdlib.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <filesystem>
 #ifdef _WIN32
@@ -33,6 +37,9 @@
 
 #ifndef LAUNCHER_VERSION
 #define LAUNCHER_VERSION "0.0.0"
+#endif
+#ifndef LAUNCHER_REPORT_URL
+#define LAUNCHER_REPORT_URL "" // REPORT_URL.txt (CMakeLists.txt)
 #endif
 
 namespace
@@ -143,6 +150,179 @@ void loadFont(float size)
     cfg.SizePixels = size;
     io.Fonts->AddFontDefault(&cfg);
 }
+// "Report a bug" (report.h): the player picks a session, says what
+// happened, and the report goes to the project's relay.
+struct ReportWindow
+{
+    std::vector<launcher::Session> sessions;
+    int chosen = 0;
+    std::string text;
+    std::string contact;
+    bool includeSettings = true;
+    launcher::ReportSender sender;
+
+    void open(Setup &setup)
+    {
+        sessions = launcher::listSessions(setup.logsFolder());
+        chosen = 0;
+        sender.reset();
+        ImGui::OpenPopup("Report a bug");
+    }
+
+    void draw(Setup &setup, const Setup::Snapshot &s)
+    {
+        const ImGuiViewport *vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x * 0.9f, vp->WorkSize.y * 0.9f));
+        ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
+                                ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        if (!ImGui::BeginPopupModal("Report a bug", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize))
+            return;
+        using State = launcher::ReportSender::State;
+        const State state = sender.state();
+        const bool sending = state == State::Sending;
+        const bool relay = std::string(LAUNCHER_REPORT_URL).size() > 0;
+
+        ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
+        ImGui::TextWrapped("Choose the session where the problem happened and tell what you saw. %s",
+                           relay ? "The report goes to the project's private Discord channel."
+                                 : "This launcher has no report server built in: the report is saved in a folder "
+                                   "for you to send by hand.");
+        ImGui::PopStyleColor();
+
+        // The form scrolls; the status line and the buttons stay below it.
+        const float footer = ImGui::GetFrameHeight() * 1.8f + ImGui::GetTextLineHeightWithSpacing() * 2.6f +
+                             ImGui::GetStyle().ItemSpacing.y * 2.0f;
+        ImGui::BeginChild("##form", ImVec2(0, -footer));
+        if (sessions.empty())
+        {
+            ImGui::Spacing();
+            ImGui::TextWrapped("No game session yet: each time the game is played, it writes a log here. Play until "
+                               "the problem happens, close the game, then come back.");
+        }
+        else
+        {
+            ImGui::TextUnformatted("1. The session");
+            const float listHeight = ImGui::GetTextLineHeightWithSpacing() * 2.3f * float(std::min<size_t>(sessions.size(), 5));
+            ImGui::BeginChild("##sessions", ImVec2(0, listHeight + ImGui::GetStyle().WindowPadding.y * 2.0f), ImGuiChildFlags_Borders);
+            for (int i = 0; i < int(sessions.size()); ++i)
+            {
+                const launcher::Session &ss = sessions[size_t(i)];
+                ImGui::PushID(i);
+                const std::string title = ss.setupLog ? ss.started + "   " + launcher::levelsText(ss)
+                                                      : ss.started + "   " + launcher::durationText(ss.seconds) + "   " + launcher::levelsText(ss);
+                if (ImGui::Selectable("##pick", chosen == i, ImGuiSelectableFlags_None,
+                                      ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 2.0f)))
+                    chosen = i;
+                ImGui::SameLine(ImGui::GetStyle().ItemSpacing.x);
+                ImGui::BeginGroup();
+                ImGui::TextUnformatted(title.c_str());
+                ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
+                ImGui::TextUnformatted(ss.version.empty() ? ss.fileName.c_str() : ss.version.c_str());
+                ImGui::PopStyleColor();
+                if (!ss.problems.empty())
+                {
+                    std::string p = "seen in the log:";
+                    for (const std::string &x : ss.problems)
+                        p += " " + x;
+                    ImGui::SameLine();
+                    ImGui::TextColored(kRed, "%s", p.c_str());
+                }
+                ImGui::EndGroup();
+                ImGui::PopID();
+            }
+            ImGui::EndChild();
+
+            ImGui::TextUnformatted("2. What happened");
+            ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
+            ImGui::TextWrapped("What you were doing, what you expected and what happened instead. The level and the "
+                               "moment help (\"the boss fight at Hoover Dam, after the second phase\").");
+            ImGui::PopStyleColor();
+            ImGui::BeginDisabled(sending);
+            ImGui::InputTextMultiline("##text", &text, ImVec2(-1.0f, ImGui::GetTextLineHeight() * 5.5f));
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##contact", "Contact (optional): your Discord name or e-mail, for an answer", &contact);
+            ImGui::Checkbox("Include my settings (ben10_poe.ini)", &includeSettings);
+            ImGui::EndDisabled();
+            ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
+            ImGui::TextWrapped("Sent: this session's log, your text, %sthe game's, the launcher's and Windows' versions. "
+                               "Your user folder in them is replaced by %%USERPROFILE%%. Nothing from the game disc.",
+                               includeSettings ? "your settings, " : "");
+            ImGui::PopStyleColor();
+        }
+        ImGui::EndChild();
+
+        // Status of the last report.
+        switch (state)
+        {
+        case State::Sending:
+            ImGui::TextColored(kAccent, "Sending...");
+            break;
+        case State::Sent:
+            ImGui::TextColored(kGreen, "Sent, thank you! Report %s: mention it if you talk about this bug.", sender.id().c_str());
+            break;
+        case State::Saved:
+            ImGui::TextColored(kAccent, "Saved. Send the folder's files to the project (Discord or GitHub).");
+            break;
+        case State::Failed:
+            ImGui::PushStyleColor(ImGuiCol_Text, kRed);
+            ImGui::TextWrapped("%s The report is saved in a folder: you can send its files by hand.", sender.error().c_str());
+            ImGui::PopStyleColor();
+            break;
+        case State::Idle:
+            break;
+        }
+
+        const bool haveSession = !sessions.empty() && chosen >= 0 && chosen < int(sessions.size());
+        size_t letters = 0;
+        for (char c : text)
+            letters += std::isspace(static_cast<unsigned char>(c)) ? 0u : 1u;
+        const bool canSend = haveSession && letters >= 10 && !sending && state != State::Sent;
+        if (bigButton(relay ? "Send" : "Save the report", canSend, 200.0f))
+        {
+            launcher::ReportInput in;
+            in.endpoint = LAUNCHER_REPORT_URL;
+            in.reportsFolder = setup.reportsFolder();
+            in.settingsFile = setup.settingsFile();
+            in.includeSettings = includeSettings;
+            in.session = sessions[size_t(chosen)];
+            in.description = text;
+            in.contact = contact;
+            in.launcherVersion = std::string(LAUNCHER_VERSION) + ", " + s.channel + " channel";
+            sender.start(in);
+        }
+        if (haveSession && letters < 10 && !sending)
+        {
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(kGrey, "Write a few words about the problem first.");
+        }
+        const bool saved = state == State::Saved || state == State::Failed;
+        const float buttonWidth = 160.0f;
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(ImGui::GetWindowContentRegionMax().x - (buttonWidth + ImGui::GetStyle().ItemSpacing.x) * (saved ? 3.0f : 2.0f));
+        ImGui::BeginDisabled(!haveSession);
+        if (ImGui::Button("Open this log", ImVec2(buttonWidth, 0)) && haveSession)
+            launcher::openWithSystem(sessions[size_t(chosen)].path);
+        ImGui::EndDisabled();
+        if (saved)
+        {
+            ImGui::SameLine();
+            if (ImGui::Button("Open the folder", ImVec2(buttonWidth, 0)))
+                launcher::openWithSystem(sender.folder());
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(sending);
+        if (ImGui::Button(state == State::Sent ? "Done" : "Close", ImVec2(buttonWidth, 0)))
+        {
+            if (state == State::Sent)
+                text.clear();
+            sender.reset();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
+};
 } // namespace
 
 // Without the window: ben10_launcher --setup <disc.iso> [--channel development]
@@ -297,6 +477,8 @@ int main(int argc, char **argv)
     ImGui_ImplSDLRenderer3_Init(renderer);
 
     Setup setup;
+    ReportWindow report;
+    bool openReport = false;
     std::vector<std::string> logLines;
     size_t logIndex = 0;
     bool scrollLog = true;
@@ -488,6 +670,9 @@ int main(int argc, char **argv)
             if (ImGui::Button("Logs folder"))
                 launcher::openWithSystem(setup.logsFolder());
             ImGui::SameLine();
+            if (ImGui::Button("Report a bug"))
+                openReport = true;
+            ImGui::SameLine();
             if (ImGui::Button("Check for updates"))
                 setup.refresh();
             ImGui::SameLine();
@@ -499,7 +684,8 @@ int main(int argc, char **argv)
             ImGui::EndDisabled();
             ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
             ImGui::TextWrapped("The game's options are in the game: PC Settings, in the pause and options menus. Its "
-                               "saves are in the saves folder; each session's log in the logs folder.");
+                               "saves are in the saves folder; each session's log in the logs folder. Something went "
+                               "wrong? \"Report a bug\" sends a session's log with your description.");
             ImGui::PopStyleColor();
         }
 
@@ -517,8 +703,24 @@ int main(int argc, char **argv)
                 ImGui::Spacing();
                 folderRow(false);
             }
+            else
+            {
+                // Reports of earlier sessions also while the game is not
+                // installed (a build that broke after an update).
+                ImGui::Spacing();
+                if (ImGui::Button("Report a bug"))
+                    openReport = true;
+            }
         }
         ImGui::EndChild();
+
+        // ---- Report a bug (a window over the rest) --------------------------------
+        if (openReport)
+        {
+            report.open(setup);
+            openReport = false;
+        }
+        report.draw(setup, s);
 
         // ---- Footer: progress, errors, log -------------------------------------
         if (s.busy)

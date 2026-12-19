@@ -39,6 +39,7 @@ Folders (inside the install folder)
 -----------------------------------
 game\saves   your saves (memory cards); keep a copy before updating
 logs         one log per game session, and setup.log
+reports      the bug reports you sent
 source       the port's source code and its build
 
 Updates
@@ -53,8 +54,14 @@ choose it there.
 
 Problems
 --------
-Send the newest file in "logs" (and logs\setup.log if the setup failed)
-with a description of what happened:
+Press "Report a bug" (next to "Logs folder"; in "Options" before the
+game is installed), choose the session where it happened and say what
+you saw. The report goes to the project's private Discord channel with
+that session's log, your settings and your Windows version. Your user
+folder in them is replaced by %USERPROFILE%, and nothing from the game
+disc is sent. A copy of each report stays in the "reports" folder. If
+sending fails, send that folder's files by hand.
+If the setup itself failed, send logs\setup.log with a description here:
 https://github.com/zanettevini/ProtectorOfEarth-Recomp/issues
 
 Ben 10 and Protector of Earth belong to their owners. This project is not

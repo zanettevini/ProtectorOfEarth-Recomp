@@ -11,6 +11,7 @@
 //                    build in source/out/build/launcher/; source/game is a
 //                    link to ../game (the recompiler reads game/SLUS_216.61)
 //   logs/            one log per game session
+//   reports/         the bug reports the player made, as sent (report.h)
 //   ben10_poe.ini    the game's settings (BEN10_SETTINGS)
 //   launcher.ini     what the launcher remembers (disc image, channel, build)
 //
@@ -101,6 +102,8 @@ public:
     static constexpr size_t kLongRootWarning = 50;
     std::string savesFolder() const;
     std::string logsFolder() const;
+    std::string reportsFolder() const; // bug reports as sent (report.h)
+    std::string settingsFile() const;  // ben10_poe.ini
 
 private:
     void post(std::function<void()> job);

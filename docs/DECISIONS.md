@@ -405,3 +405,22 @@ Each decision: what, why, alternatives, and status
   hand); an existing third-party launcher framework (depends on another
   project in beta).
 
+
+## D21. Bug reports go from the launcher to a private Discord channel through a relay
+
+- **Date**: 2026-12-19. **Decided by**: the maintainer.
+- **What**: the launcher's "Report a bug" sends the chosen session's log,
+  the player's description, an optional contact, `ben10_poe.ini` and the
+  versions. It posts them to a Cloudflare Worker (`tools/report-relay`,
+  free plan). The Worker posts them to the project's private Discord
+  channel through a webhook. The Worker's address is built into the
+  launcher (`launcher/REPORT_URL.txt`); the webhook is a secret of the
+  Worker only.
+- **Privacy**: reports are private, not public issues. Before anything
+  leaves the computer, the player's user folder in the texts becomes
+  `%USERPROFILE%`. The window says what is sent. Nothing from the game
+  disc is sent. Each report stays in the install folder's `reports/`.
+- **Instead of**: public GitHub issues filled in by the player (needs a
+  GitHub account and a manual upload, and logs become public); a Discord
+  webhook in the launcher itself (the launcher is open source: anyone
+  could flood or delete the webhook).

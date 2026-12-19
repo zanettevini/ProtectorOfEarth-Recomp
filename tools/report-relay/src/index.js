@@ -1,0 +1,180 @@
+// index.js: the bug report relay, a Cloudflare Worker (launcher "Report a
+// bug", launcher/src/report.h).
+//
+// Why a relay: the launcher is open source, so it cannot hold the Discord
+// webhook's address; anyone could read it and flood or delete the webhook.
+// The launcher posts its report here; only this Worker knows the webhook
+// (a Worker secret, DISCORD_WEBHOOK_URL), and it checks each report before
+// passing it on to the project's private Discord channel.
+//
+// The request (multipart/form-data, POST /report, header X-POE-Report: 1):
+//   description      what the player says happened (required, 10-4000 chars)
+//   contact          how to reach them (optional, up to 200 chars)
+//   session          the log's file name ("game-20261219-003720.log")
+//   game_version     the game's version line from the log
+//   launcher_version the launcher's version and channel
+//   os               the operating system
+//   levels           the levels the session went through ("MAP > HOOVER DAM")
+//   problems         short notes the launcher found in the log (freezes ...)
+//   log              the session's log, text (required)
+//   settings         ben10_poe.ini, text (optional)
+// The launcher has already replaced the player's user folder in the texts
+// with %USERPROFILE%.
+//
+// The answer: JSON {"ok": true, "id": "<report id>"} or {"ok": false,
+// "error": "..."} with an HTTP error code. The id is also in the Discord
+// message, so a player can name their report.
+//
+// Limits: 25 MB a request; 3 reports a minute per address (the
+// REPORT_LIMITER binding, wrangler.toml). Discord takes files of 8 MB on a
+// server without boosts, so a log over 7 MB is sent gzip-compressed, and a
+// compressed log still over 7.5 MB keeps its start and end (at most the
+// first 2 MB and the last 12 MB, less until it fits).
+
+const MAX_REQUEST_BYTES = 25 * 1024 * 1024;
+const MAX_PLAIN_ATTACHMENT = 7 * 1024 * 1024;
+const MAX_ATTACHMENT = 7.5 * 1024 * 1024;
+const KEEP_HEAD = 2 * 1024 * 1024;
+const KEEP_TAIL = 12 * 1024 * 1024;
+
+function reply(status, body) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+// A short id for the player and the Discord message: 6 letters and digits.
+function reportId() {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I
+  const bytes = crypto.getRandomValues(new Uint8Array(6));
+  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
+}
+
+// A form field as text, trimmed and cut to `max` characters.
+function field(form, name, max) {
+  const value = form.get(name);
+  if (typeof value !== "string") return "";
+  const text = value.trim();
+  return text.length > max ? text.slice(0, max - 1) + "…" : text;
+}
+
+async function gzip(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+// The log as a Discord attachment: plain text when small enough, else
+// gzip; a log still too large keeps its start and its end.
+async function logAttachment(file, session) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const name = /^[\w.-]{1,80}$/.test(session) ? session : "game.log";
+  if (bytes.length <= MAX_PLAIN_ATTACHMENT) return { name: name.replace(/\.log$/, "") + ".txt", bytes, note: "" };
+  let packed = await gzip(bytes);
+  let note = "";
+  // Still too large: keep the start and the end, halving both until the
+  // compressed log fits (a log compresses about tenfold, so this is rare).
+  const marker = new TextEncoder().encode("\n\n[... the middle of the log was cut to fit Discord's file limit ...]\n\n");
+  let head = KEEP_HEAD;
+  let tail = KEEP_TAIL;
+  while (packed.length > MAX_ATTACHMENT && tail >= 64 * 1024) {
+    head = Math.min(head, Math.floor(bytes.length / 4));
+    tail = Math.min(tail, bytes.length - head);
+    const cut = new Uint8Array(head + marker.length + tail);
+    cut.set(bytes.subarray(0, head), 0);
+    cut.set(marker, head);
+    cut.set(bytes.subarray(bytes.length - tail), head + marker.length);
+    packed = await gzip(cut);
+    note = " (middle cut to fit)";
+    head = Math.floor(head / 2);
+    tail = Math.floor(tail / 2);
+  }
+  return { name: name + ".gz", bytes: packed, note };
+}
+
+async function handleReport(request, env) {
+  if (request.headers.get("x-poe-report") !== "1") return reply(400, { ok: false, error: "not a launcher report" });
+  const length = Number(request.headers.get("content-length") || "0");
+  if (length > MAX_REQUEST_BYTES) return reply(413, { ok: false, error: "the report is larger than 25 MB" });
+
+  const address = request.headers.get("cf-connecting-ip") || "unknown";
+  if (env.REPORT_LIMITER) {
+    const { success } = await env.REPORT_LIMITER.limit({ key: address });
+    if (!success) return reply(429, { ok: false, error: "too many reports: wait a minute and try again" });
+  }
+
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return reply(400, { ok: false, error: "the report could not be read" });
+  }
+  const description = field(form, "description", 4000);
+  if (description.length < 10) return reply(400, { ok: false, error: "the description is too short" });
+  const log = form.get("log");
+  if (!(log instanceof File) || log.size === 0) return reply(400, { ok: false, error: "the log is missing" });
+
+  const id = reportId();
+  const session = field(form, "session", 80);
+  const contact = field(form, "contact", 200);
+  const settings = form.get("settings");
+
+  const attachment = await logAttachment(log, session);
+  const files = [attachment];
+  if (settings instanceof File && settings.size > 0 && settings.size < 256 * 1024)
+    files.push({ name: "ben10_poe.ini.txt", bytes: new Uint8Array(await settings.arrayBuffer()), note: "" });
+
+  const embedField = (name, value) => ({ name, value: (value || "-").slice(0, 1024), inline: false });
+  const message = {
+    username: "Bug reports",
+    // The player's text must not ping anyone (@everyone, roles, users).
+    allowed_mentions: { parse: [] },
+    embeds: [
+      {
+        title: `Bug report ${id}`,
+        description,
+        color: 0x5fd83a,
+        fields: [
+          embedField("Levels", field(form, "levels", 1000)),
+          embedField("Seen in the log", field(form, "problems", 1000)),
+          embedField("Game", field(form, "game_version", 200)),
+          embedField("Launcher", field(form, "launcher_version", 200)),
+          embedField("System", field(form, "os", 200)),
+          embedField("Session", session + attachment.note),
+          embedField("Contact", contact),
+        ],
+        timestamp: new Date().toISOString(),
+      },
+    ],
+    attachments: files.map((f, i) => ({ id: i, filename: f.name })),
+  };
+
+  const out = new FormData();
+  out.append("payload_json", JSON.stringify(message));
+  files.forEach((f, i) => out.append(`files[${i}]`, new Blob([f.bytes]), f.name));
+
+  const sent = await fetch(env.DISCORD_WEBHOOK_URL, { method: "POST", body: out });
+  if (!sent.ok) {
+    console.log(`Discord answered ${sent.status}: ${(await sent.text()).slice(0, 500)}`);
+    return reply(502, { ok: false, error: `Discord refused the report (${sent.status})` });
+  }
+  return reply(200, { ok: true, id });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/report" && request.method === "POST") {
+      if (!env.DISCORD_WEBHOOK_URL) return reply(500, { ok: false, error: "the relay has no Discord webhook set" });
+      try {
+        return await handleReport(request, env);
+      } catch (error) {
+        console.log(`report failed: ${error && error.stack ? error.stack : error}`);
+        return reply(500, { ok: false, error: "the relay failed" });
+      }
+    }
+    if (url.pathname === "/" && request.method === "GET")
+      return new Response("Protector of Earth Recomp bug report relay: the launcher posts to /report.\n");
+    return reply(404, { ok: false, error: "not found" });
+  },
+};

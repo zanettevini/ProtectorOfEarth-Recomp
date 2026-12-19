@@ -11,6 +11,8 @@ machine from their own disc and starts it.
 | `src/iso9660.h`, `iso9660.cpp` | reads the disc image's files without mounting it |
 | `src/process.h`, `process.cpp` | runs git, winget, CMake and the game (Windows and POSIX) |
 | `src/sha1.h` | SHA-1 of the executable, to recognise the supported disc (USA 1.01) |
+| `src/report.h`, `report.cpp` | "Report a bug": the game's sessions from `logs/` (when, how long, version, levels, problems seen in the log), and a report sent with curl to the bug report relay (`tools/report-relay`), which posts it to the project's private Discord channel |
+| `REPORT_URL.txt` | the relay's address, built in (the first `https://` line); without one, reports are only saved in `reports/` |
 | `README.txt` | the player's instructions, zipped with the release |
 | `cmake/mingw-w64.cmake` | a toolchain file to build the Windows launcher on Linux |
 

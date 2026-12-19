@@ -383,6 +383,8 @@ void Setup::setRootFolder(const std::string &folder)
 
 std::string Setup::savesFolder() const { return utf8(pathFromUtf8(m_root) / "game" / "saves"); }
 std::string Setup::logsFolder() const { return utf8(pathFromUtf8(m_root) / "logs"); }
+std::string Setup::reportsFolder() const { return utf8(pathFromUtf8(m_root) / "reports"); }
+std::string Setup::settingsFile() const { return utf8(pathFromUtf8(m_root) / "ben10_poe.ini"); }
 std::string Setup::buildFolder() const { return utf8(pathFromUtf8(m_root) / "source" / "out" / "build" / "launcher"); }
 std::string Setup::executablePath() const
 {

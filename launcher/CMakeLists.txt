@@ -51,14 +51,28 @@ add_executable(ben10_launcher WIN32
     src/setup.cpp
     src/process.cpp
     src/iso9660.cpp
+    src/report.cpp
     "${IMGUI_DIR}/imgui.cpp"
     "${IMGUI_DIR}/imgui_draw.cpp"
     "${IMGUI_DIR}/imgui_tables.cpp"
     "${IMGUI_DIR}/imgui_widgets.cpp"
+    "${IMGUI_DIR}/misc/cpp/imgui_stdlib.cpp"
     "${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp"
     "${IMGUI_DIR}/backends/imgui_impl_sdlrenderer3.cpp")
-target_include_directories(ben10_launcher PRIVATE "${IMGUI_DIR}" "${IMGUI_DIR}/backends")
-target_compile_definitions(ben10_launcher PRIVATE LAUNCHER_VERSION="${LAUNCHER_VERSION}")
+target_include_directories(ben10_launcher PRIVATE "${IMGUI_DIR}" "${IMGUI_DIR}/backends" "${IMGUI_DIR}/misc/cpp")
+# "Report a bug" posts to the bug report relay (tools/report-relay): its
+# address is the first https:// line of REPORT_URL.txt (none: reports are
+# only saved locally).
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/REPORT_URL.txt" LAUNCHER_REPORT_URLS REGEX "^https://")
+list(LENGTH LAUNCHER_REPORT_URLS LAUNCHER_REPORT_URL_COUNT)
+set(LAUNCHER_REPORT_URL "")
+if(LAUNCHER_REPORT_URL_COUNT GREATER 0)
+    list(GET LAUNCHER_REPORT_URLS 0 LAUNCHER_REPORT_URL)
+    string(STRIP "${LAUNCHER_REPORT_URL}" LAUNCHER_REPORT_URL)
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/REPORT_URL.txt")
+target_compile_definitions(ben10_launcher PRIVATE LAUNCHER_VERSION="${LAUNCHER_VERSION}"
+    LAUNCHER_REPORT_URL="${LAUNCHER_REPORT_URL}")
 target_link_libraries(ben10_launcher PRIVATE SDL3::SDL3-static)
 if(WIN32)
     target_link_libraries(ben10_launcher PRIVATE shell32)
