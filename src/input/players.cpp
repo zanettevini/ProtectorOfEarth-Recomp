@@ -1,7 +1,9 @@
 // players.cpp: the players' controllers, up to four (see players.h, findings/40).
 //
-// The button and key mapping is PS2Recomp's (ps2_pad.cpp, patches 0011,
-// 0017): the same keys and gamepad buttons as before this file existed.
+// The keys and gamepad buttons are remappable (findings/62 s.2): the list
+// of inputs, their settings (key_<id>, pad_<id>) and their defaults are in
+// controls.h. The defaults are PS2Recomp's mapping (ps2_pad.cpp, patches
+// 0011, 0017), the one this file had before:
 //   Gamepad (SDL's names): D-pad = D-pad, A/B/X/Y = cross/circle/square/
 //   triangle, LB/RB = L1/R1, LT/RT = L2/R2 (past 10%), Start/Back =
 //   START/SELECT, stick clicks = L3/R3, sticks = sticks.
@@ -9,32 +11,131 @@
 //   tilt), X or Space = cross, C or Esc = circle, Z or numpad 0 = square,
 //   V or numpad 1 = triangle, Q/E = L1/R1, left/right Shift = L2/R2,
 //   Enter = START, Tab = SELECT.
+// The gamepad bindings apply to every player's gamepad; the keyboard is
+// player 1's. A gamepad's analog sticks stay its sticks.
 //
 // Which gamepad each player uses can change while the game runs (the PC
 // Settings screen, findings/41, 44: the applier below). The screen itself
 // reads player 1's controller through read().
 
 #include "input/players.h"
+#include "input/controls.h"
 
 #include "ps2_host_backend.h" // IsKeyDown, IsGamepadButtonDown, ps2HostRumble (SDL3 host)
 #include "settings/live_settings.h"
 
 #include <array>
+#include <cctype>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace ben10::input
 {
     namespace
     {
-        // PS2 buttons in the frame's 16-bit word (active-low).
-        constexpr uint16_t kSelect = 0x0001u, kL3 = 0x0002u, kR3 = 0x0004u, kStart = 0x0008u;
-        constexpr uint16_t kUp = 0x0010u, kRight = 0x0020u, kDown = 0x0040u, kLeft = 0x0080u;
-        constexpr uint16_t kL2 = 0x0100u, kR2 = 0x0200u, kL1 = 0x0400u, kR1 = 0x0800u;
-        constexpr uint16_t kTriangle = 0x1000u, kCircle = 0x2000u, kCross = 0x4000u, kSquare = 0x8000u;
+        // SDL's gamepad names (controls.h) as the host's raylib button
+        // numbers (ps2_host_sdl3.h; triggers count past 10%).
+        int gamepadButtonOf(const std::string &name)
+        {
+            static const struct
+            {
+                const char *name;
+                int button;
+            } kNames[] = {
+                {"a", GAMEPAD_BUTTON_RIGHT_FACE_DOWN},       {"b", GAMEPAD_BUTTON_RIGHT_FACE_RIGHT},
+                {"x", GAMEPAD_BUTTON_RIGHT_FACE_LEFT},       {"y", GAMEPAD_BUTTON_RIGHT_FACE_UP},
+                {"dpup", GAMEPAD_BUTTON_LEFT_FACE_UP},       {"dpdown", GAMEPAD_BUTTON_LEFT_FACE_DOWN},
+                {"dpleft", GAMEPAD_BUTTON_LEFT_FACE_LEFT},   {"dpright", GAMEPAD_BUTTON_LEFT_FACE_RIGHT},
+                {"leftshoulder", GAMEPAD_BUTTON_LEFT_TRIGGER_1}, {"rightshoulder", GAMEPAD_BUTTON_RIGHT_TRIGGER_1},
+                {"lefttrigger", GAMEPAD_BUTTON_LEFT_TRIGGER_2},  {"righttrigger", GAMEPAD_BUTTON_RIGHT_TRIGGER_2},
+                {"back", GAMEPAD_BUTTON_MIDDLE_LEFT},        {"guide", GAMEPAD_BUTTON_MIDDLE},
+                {"start", GAMEPAD_BUTTON_MIDDLE_RIGHT},      {"leftstick", GAMEPAD_BUTTON_LEFT_THUMB},
+                {"rightstick", GAMEPAD_BUTTON_RIGHT_THUMB},
+            };
+            for (const auto &n : kNames)
+                if (name == n.name)
+                    return n.button;
+            return -1;
+        }
+
+        // "X, Space" -> {"X", "Space"}; "none" and "" -> {}.
+        std::vector<std::string> splitList(const std::string &value)
+        {
+            std::vector<std::string> out;
+            size_t start = 0;
+            while (start <= value.size())
+            {
+                size_t end = value.find(',', start);
+                if (end == std::string::npos)
+                    end = value.size();
+                std::string item = value.substr(start, end - start);
+                const size_t first = item.find_first_not_of(" \t");
+                const size_t last = item.find_last_not_of(" \t");
+                item = first == std::string::npos ? std::string() : item.substr(first, last - first + 1);
+                std::string lower = item;
+                for (char &ch : lower)
+                    ch = char(std::tolower(static_cast<unsigned char>(ch)));
+                if (!item.empty() && lower != "none")
+                    out.push_back(item); // matched in any case (SDL's names, gamepadButtonOf)
+                start = end + 1;
+            }
+            return out;
+        }
+
+        // Each control's keys (host key numbers) and gamepad buttons, read
+        // once from the settings (BEN10_KEY_<ID>, BEN10_PAD_<ID>) or the
+        // defaults (controls.h). An unknown name is left out, with a line
+        // in the log.
+        struct Binding
+        {
+            std::vector<int> keys;
+            std::vector<int> buttons;
+        };
+
+        const std::array<Binding, controls::kControlCount> &bindings()
+        {
+            static const std::array<Binding, controls::kControlCount> parsed = [] {
+                std::array<Binding, controls::kControlCount> b{};
+                int changed = 0;
+                for (size_t i = 0; i < controls::kControlCount; ++i)
+                {
+                    const controls::Control &c = controls::kControls[i];
+                    const char *keyValue = std::getenv(c.keyVar);
+                    const char *padValue = std::getenv(c.padVar);
+                    const bool keySet = keyValue && *keyValue;
+                    const bool padSet = padValue && *padValue;
+                    changed += (keySet ? 1 : 0) + (padSet ? 1 : 0);
+                    for (const std::string &name : splitList(keySet ? keyValue : c.keys))
+                    {
+                        const int key = ps2HostKeyFromName(name.c_str());
+                        if (key >= 0)
+                            b[i].keys.push_back(key);
+                        else
+                            std::fprintf(stderr, "[controls] %s: no key named \"%s\"\n", c.keyName, name.c_str());
+                    }
+                    for (const std::string &name : splitList(padSet ? padValue : c.pad))
+                    {
+                        std::string lower = name;
+                        for (char &ch : lower)
+                            ch = char(std::tolower(static_cast<unsigned char>(ch)));
+                        const int button = gamepadButtonOf(lower);
+                        if (button >= 0)
+                            b[i].buttons.push_back(button);
+                        else
+                            std::fprintf(stderr, "[controls] %s: no gamepad button named \"%s\"\n", c.padName,
+                                         name.c_str());
+                    }
+                }
+                if (changed > 0)
+                    std::fprintf(stderr, "[controls] %d binding(s) from the settings, the rest default\n", changed);
+                return b;
+            }();
+            return parsed;
+        }
 
         struct Options
         {
@@ -220,54 +321,44 @@ namespace ben10::input
 
         if (useGamepad)
         {
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_UP), kUp);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN), kDown);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT), kLeft);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT), kRight);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN), kCross);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT), kCircle);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT), kSquare);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP), kTriangle);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1), kL1);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1), kR1);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2), kL2);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2), kR2);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT), kStart);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE_LEFT), kSelect);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_THUMB), kL3);
-            press(IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_THUMB), kR3);
             frame[6] = axisByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_X));
             frame[7] = axisByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_Y));
             frame[4] = axisByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_X));
             frame[5] = axisByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_Y));
         }
 
-        if (player == 0)
+        // The bound keys (player 1) and gamepad buttons: a key and a button
+        // for the same input both press it. A stick direction's key or
+        // button gives full tilt on that axis, over the analog stick, as
+        // WASD did before (both directions at once: the stick as it is).
+        // stick[0..1] left X/Y, stick[2..3] right X/Y: -1, 0, +1.
+        int stick[4] = {0, 0, 0, 0};
+        const auto &binds = bindings();
+        for (size_t i = 0; i < controls::kControlCount; ++i)
         {
-            // The keyboard is player 1's, with or without a gamepad; a key and
-            // a button for the same PS2 button both press it; a WASD key
-            // overrides the left stick's axis.
-            press(IsKeyDown(KEY_UP), kUp);
-            press(IsKeyDown(KEY_DOWN), kDown);
-            press(IsKeyDown(KEY_LEFT), kLeft);
-            press(IsKeyDown(KEY_RIGHT), kRight);
-            const int stickX = (IsKeyDown(KEY_D) ? 1 : 0) - (IsKeyDown(KEY_A) ? 1 : 0);
-            const int stickY = (IsKeyDown(KEY_S) ? 1 : 0) - (IsKeyDown(KEY_W) ? 1 : 0);
-            if (stickX != 0)
-                frame[6] = stickX < 0 ? 0x00 : 0xFF;
-            if (stickY != 0)
-                frame[7] = stickY < 0 ? 0x00 : 0xFF;
-            press(IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE), kCross);
-            press(IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE), kCircle);
-            press(IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0), kSquare);
-            press(IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1), kTriangle);
-            press(IsKeyDown(KEY_Q), kL1);
-            press(IsKeyDown(KEY_E), kR1);
-            press(IsKeyDown(KEY_LEFT_SHIFT), kL2);
-            press(IsKeyDown(KEY_RIGHT_SHIFT), kR2);
-            press(IsKeyDown(KEY_ENTER), kStart);
-            press(IsKeyDown(KEY_TAB), kSelect);
+            const controls::Control &c = controls::kControls[i];
+            bool down = false;
+            if (player == 0)
+                for (int key : binds[i].keys)
+                    down = down || IsKeyDown(key);
+            if (useGamepad)
+                for (int button : binds[i].buttons)
+                    down = down || IsGamepadButtonDown(gamepad, button);
+            if (!down)
+                continue;
+            if (c.kind == controls::Kind::Button)
+                press(true, c.mask);
+            else
+            {
+                const int at = (c.kind == controls::Kind::StickLeft ? 0 : 2) + c.axis;
+                stick[at] += c.sign;
+            }
         }
+        // Frame bytes: [6] left X, [7] left Y, [4] right X, [5] right Y.
+        const int byteOf[4] = {6, 7, 4, 5};
+        for (int a = 0; a < 4; ++a)
+            if (stick[a] != 0)
+                frame[byteOf[a]] = stick[a] < 0 ? 0x00 : 0xFF;
 
         frame[2] = static_cast<uint8_t>(buttons & 0xFFu);
         frame[3] = static_cast<uint8_t>(buttons >> 8);

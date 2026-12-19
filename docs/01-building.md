@@ -250,7 +250,7 @@ renderer and the only one in the PC Settings menu (findings/51):
 |---|---|
 | `BEN10_NATIVE_SURFACE_MB=2048` | the most GPU memory its render targets may use (default: a quarter of the GPU's memory, between 768 MB and 4 GB); past it the least recently used ones are freed (findings/51) |
 | `BEN10_GS_THREAD=0` | the GS front end (GIF packet parsing, the recording of each primitive) runs where the packets arrive (the VIF1 worker, the game thread) instead of on its own thread (findings/51 s.4) |
-| `BEN10_VU_FAST_MATH=1` | the fast VU math option (`fast_vu_math` in `ben10_poe.ini`, "Fast VU Math" in PC Settings; findings/57): the lean VU1 bodies without the FMAC edge-case checks, faster in effect-heavy scenes, results may differ slightly from the PS2's; off by default |
+| `BEN10_VU_FAST_MATH=0` | the fast VU math option (`fast_vu_math` in `ben10_poe.ini`, "Fast VU Math" in PC Settings; findings/57): the lean VU bodies without the FMAC edge-case checks, faster in effect-heavy scenes, results may differ slightly from the PS2's; **on by default** since 2026-12-19 (decision D22), `0` gives the exact PS2 math |
 | `BEN10_VU1_LEAN=1` | the lean bodies of the translated VU1 loop blocks (findings/56): exact, measured no faster, off by default; `BEN10_VU1_LEAN_TRACE=1` prints the bodies that gave up |
 | `BEN10_NATIVE_SURFACE_LOG=1` | logs every new render target (`[gs-native] new colour surface at page ...`); without it, only the first 48 made while 12 or more exist |
 | `BEN10_NATIVE_SCALE=3` | resolution as a multiple of the PS2's: `2.5` is 1600x1120, `3` is 1920x1344, `5` is 3200x2240 (default 1) |
@@ -292,6 +292,21 @@ host gamepad a player uses (in the order they were connected).
 
 The controllers vibrate as the game asks (findings/39); `BEN10_VIBRATION=0`
 turns it off, `BEN10_TRACE_VIBRATION=1` logs it.
+
+**Remapping** (findings/62 s.2): `key_<input> = <keys>` (player 1's
+keyboard) and `pad_<input> = <buttons>` (every player's gamepad) in
+`ben10_poe.ini`, or `BEN10_KEY_<INPUT>` / `BEN10_PAD_<INPUT>`; the inputs
+and their defaults are in `src/input/controls.h` (`cross`, `circle`,
+`square`, `triangle`, `up`, `down`, `left`, `right`, `l1` ... `r3`,
+`start`, `select`, `lstick_up` ... `rstick_right`). Keys are SDL scancode
+names (`Space`, `Left Shift`, `Keypad 0`), buttons SDL gamepad names (`a`,
+`b`, `x`, `y`, `dpup`, `leftshoulder`, `lefttrigger`, `back`, `start` ...),
+several separated by commas; `none` binds nothing. The launcher's Controls
+page writes these lines.
+
+The mouse cursor hides over the window after 3 seconds without mouse
+movement (findings/62 s.1); `BEN10_CURSOR_HIDE_MS` (`cursor_hide`, "Hide
+Mouse" in PC Settings) sets the delay in milliseconds, `0` never hides it.
 
 **PC Settings** (findings/44): the game's pause menu has one more item,
 "PC Settings", after "Options". It opens a screen in the game's own style

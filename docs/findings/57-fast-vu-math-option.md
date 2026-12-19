@@ -3,8 +3,8 @@
 The lean VU1 bodies of findings/56 were exact but no faster: the
 per-instruction checks for the PS2's float edge cases cost what the lean
 structure saved. This finding adds the option that drops those checks,
-**off by default** (AGENTS.md s.6: the original's behaviour unless the
-player chooses).
+off by default at first (AGENTS.md s.6: the original's behaviour unless
+the player chooses); **on by default since 2026-12-19** (s.5, decision D22).
 
 ## 1. What was built
 
@@ -85,3 +85,15 @@ under that. Not measured in the game.
 - The exact lean body: cheaper exact tests (findings/56 s.4) would give
   part of this gain without the option.
 - Lean bodies for more blocks than the 27 self-loop ones.
+
+## 5. On by default (2026-12-19)
+
+The maintainer chose to have the option on for every player (decision
+D22), after the VU0 programs got the same fast path (findings/61 s.7) and
+the replays kept giving the same checksums with it. The default is now on
+when `BEN10_VU_FAST_MATH` is unset or empty; `0` (`fast_vu_math = 0` in
+`ben10_poe.ini`, or "Fast VU Math: Off" in PC Settings) gives the exact
+model. `NativeLean::fastMath()` reads it, `live_settings.cpp` has "1" as
+the menu's default, and the settings files the game and the launcher write
+show `# fast_vu_math = 0` as the way back to the exact math. Still not
+measured in the game (s.4).

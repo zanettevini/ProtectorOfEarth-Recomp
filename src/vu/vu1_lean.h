@@ -332,8 +332,9 @@ struct NativeLean
         }();
         return on;
     }
-    // The fast VU math option (BEN10_VU_FAST_MATH=1, "Fast VU Math" in PC
-    // Settings; off by default, read once): the lean bodies run, and their
+    // The fast VU math option (BEN10_VU_FAST_MATH, "Fast VU Math" in PC
+    // Settings; on by default since 2026-12-19, decision D22; 0 turns it
+    // off; read once): the lean bodies run, and their
     // FMAC words skip the PS2's edge cases (findings/57): the operands are
     // used as they are, and a result is the host's IEEE result with the
     // PS2's range applied (largest finite value for an overflow, signed
@@ -345,8 +346,9 @@ struct NativeLean
     {
         static const bool on = []
         {
+            // On unless the variable says 0 (unset or empty: on).
             const char *v = std::getenv("BEN10_VU_FAST_MATH");
-            return v != nullptr && v[0] == '1';
+            return v == nullptr || v[0] != '0';
         }();
         return on;
     }

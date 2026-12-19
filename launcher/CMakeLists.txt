@@ -57,6 +57,7 @@ launcher_embed_files("${CMAKE_CURRENT_BINARY_DIR}/embedded_fonts.cpp"
 add_executable(ben10_launcher WIN32
     src/main.cpp
     src/ui.cpp
+    src/controls_page.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/embedded_fonts.cpp"
     src/setup.cpp
     src/process.cpp

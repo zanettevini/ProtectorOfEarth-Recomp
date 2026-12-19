@@ -19,6 +19,7 @@
 // The game's own options stay inside the game (PC Settings in its menus);
 // the launcher has none of them.
 
+#include "controls_page.h"
 #include "process.h"
 #include "report.h"
 #include "setup.h"
@@ -93,6 +94,7 @@ enum class Page
 {
     Home,
     Settings,
+    Controls,
     Report,
 };
 
@@ -134,6 +136,9 @@ struct Window
     // The banner's starfield, made again when the banner's size changes.
     SDL_Texture *sky = nullptr;
     int skyW = 0, skyH = 0;
+
+    // Controls (controls_page.h).
+    launcher::ControlsPage controls;
 
     // Report a bug.
     int chosen = 0;
@@ -249,6 +254,12 @@ struct Window
         ImGui::SetCursorScreenPos(ImVec2(x, origin.y + u(80.0f)));
         if (ui::railButton("##settings", "Settings", page == Page::Settings, size, ui::iconSettings))
             page = Page::Settings;
+        ImGui::SetCursorScreenPos(ImVec2(x, origin.y + u(136.0f)));
+        if (ui::railButton("##controls", "Controls", page == Page::Controls, size, ui::iconControls) && page != Page::Controls)
+        {
+            controls.open(setup.settingsFile());
+            page = Page::Controls;
+        }
         ImGui::SetCursorScreenPos(ImVec2(x, origin.y + height - u(24.0f) - size));
         if (ui::railButton("##report", "Report a bug", page == Page::Report, size, ui::iconBug) && page != Page::Report)
             openReport(0);
@@ -889,7 +900,7 @@ struct Window
 #ifdef LAUNCHER_PREVIEW
     // Builds with -DLAUNCHER_PREVIEW=ON show made-up states for screenshots
     // of the window without an install: BEN10_LAUNCHER_PREVIEW = ready, busy,
-    // error, setup or pending; BEN10_LAUNCHER_PAGE = settings or report.
+    // error, setup or pending; BEN10_LAUNCHER_PAGE = settings, controls or report.
     static const char *previewMode()
     {
         const char *m = std::getenv("BEN10_LAUNCHER_PREVIEW");
@@ -1017,6 +1028,10 @@ struct Window
         case Page::Settings:
             settings(s);
             break;
+        case Page::Controls:
+            controls.draw(fonts, k, s.running, [](void *c) { return static_cast<Setup *>(c)->ensureSettingsFile(); },
+                          &setup);
+            break;
         case Page::Report:
             report(s);
             break;
@@ -1138,7 +1153,8 @@ int main(int argc, char **argv)
         if (std::string(argv[i]) == "--setup" || std::string(argv[i]) == "--check" || std::string(argv[i]) == "--play" || std::string(argv[i]) == "--update" ||
             std::string(argv[i]) == "--install-folder")
             return runWithoutWindow(argc, argv);
-    if (!SDL_Init(SDL_INIT_VIDEO))
+    // Gamepads: the Controls page binds their buttons.
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
     {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Protector of Earth Recomp", SDL_GetError(), nullptr);
         return 1;
@@ -1194,7 +1210,12 @@ int main(int argc, char **argv)
     w.fonts = ui::loadFonts(scale);
 #ifdef LAUNCHER_PREVIEW
     if (const char *p = std::getenv("BEN10_LAUNCHER_PAGE"))
-        w.page = std::string(p) == "settings" ? Page::Settings : std::string(p) == "report" ? Page::Report : Page::Home;
+        w.page = std::string(p) == "settings"   ? Page::Settings
+                 : std::string(p) == "report"   ? Page::Report
+                 : std::string(p) == "controls" ? Page::Controls
+                                                : Page::Home;
+    if (w.page == Page::Controls)
+        w.controls.open(setup.settingsFile());
     if (w.page == Page::Report)
         w.openReport(1);
     if (const char *p = std::getenv("BEN10_LAUNCHER_PREVIEW"))
@@ -1211,7 +1232,10 @@ int main(int argc, char **argv)
         {
             do
             {
-                ImGui_ImplSDL3_ProcessEvent(&e);
+                // The Controls page first: a key or button it is waiting
+                // for is not also an ImGui key.
+                if (!w.controls.handleEvent(e))
+                    ImGui_ImplSDL3_ProcessEvent(&e);
                 if (e.type == SDL_EVENT_QUIT || (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(window)))
                 {
                     // Closed while the game runs: the launcher stays, without
@@ -1261,6 +1285,7 @@ int main(int argc, char **argv)
 
     if (w.sky)
         SDL_DestroyTexture(w.sky);
+    w.controls.closeGamepads();
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();

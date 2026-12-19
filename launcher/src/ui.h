@@ -59,6 +59,7 @@ SDL_Texture *makeStarfield(SDL_Renderer *renderer, int w, int h);
 void iconHome(ImDrawList *dl, ImVec2 c, float s, ImU32 col);
 void iconSettings(ImDrawList *dl, ImVec2 c, float s, ImU32 col);
 void iconBug(ImDrawList *dl, ImVec2 c, float s, ImU32 col);
+void iconControls(ImDrawList *dl, ImVec2 c, float s, ImU32 col); // a gamepad
 void iconPlay(ImDrawList *dl, ImVec2 c, float s, ImU32 col);
 
 // ---- Widgets ------------------------------------------------------------------

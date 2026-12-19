@@ -1524,9 +1524,9 @@ const char *const kFirstSettings =
     "no_flicker_blur = 1\n"
     "full_colour = 1\n"
     "\n"
-    "# Faster effect-heavy scenes: the VU1's float math without the PS2's\n"
-    "# edge-case checks (results may differ slightly from the PS2's).\n"
-    "# fast_vu_math = 1\n"
+    "# Fast VU math is on (faster effect-heavy scenes; results may differ\n"
+    "# slightly from the PS2's): 0 here is the exact PS2 math.\n"
+    "# fast_vu_math = 0\n"
     "\n"
     "# Borderless fullscreen (F11 switches to a window).\n"
     "fullscreen = 1\n"
@@ -1547,19 +1547,27 @@ bool Setup::sessionToSeal()
     return !m_gameLog.empty();
 }
 
+bool Setup::ensureSettingsFile()
+{
+    const fs::path settings = pathFromUtf8(m_root) / "ben10_poe.ini";
+    std::error_code ec;
+    if (fs::exists(settings, ec))
+        return true;
+    fs::create_directories(settings.parent_path(), ec);
+    std::ofstream f(settings, std::ios::binary);
+    f << kFirstSettings;
+    log(f ? "== First start: wrote " + utf8(settings) + " (widescreen, 60 fps, 3x resolution, fullscreen)"
+          : "note: could not write " + utf8(settings) + "; the game starts with its own defaults");
+    return bool(f);
+}
+
 bool Setup::play()
 {
     if (m_game.alive())
         return true;
     const fs::path root = pathFromUtf8(m_root);
     const fs::path settings = root / "ben10_poe.ini";
-    if (!fs::exists(settings))
-    {
-        std::ofstream f(settings, std::ios::binary);
-        f << kFirstSettings;
-        log(f ? "== First start: wrote " + utf8(settings) + " (widescreen, 60 fps, 3x resolution, fullscreen)"
-              : "note: could not write " + utf8(settings) + "; the game starts with its own defaults");
-    }
+    ensureSettingsFile();
     // One log per session, the newest 10 kept.
     std::error_code ec;
     std::vector<fs::path> old;

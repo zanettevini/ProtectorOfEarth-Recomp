@@ -441,3 +441,19 @@ Each decision: what, why, alternatives, and status
   could flood or delete the webhook); a signing key built into release
   launchers (it can be read out of the program, so it would only look
   safer).
+
+## D22. Fast VU math is on by default
+
+- **Date**: 2026-12-19. **Decided by**: the maintainer.
+- **What**: the fast VU math option (findings/57, `BEN10_VU_FAST_MATH`,
+  "Fast VU Math" in PC Settings) is on unless the player turns it off
+  (`fast_vu_math = 0`). It runs the lean VU0 and VU1 bodies without the
+  PS2's float edge-case checks.
+- **Why**: effect-heavy scenes (Mount Rushmore, findings/61) are where the
+  port slows down; the replays of every capture gave the same checksums
+  with the option on.
+- **Against AGENTS.md s.6** (the original's behaviour by default): the
+  results can differ from the PS2's in the last bits of some products and
+  sums, with infinity, NaN or denormal operands, and in the VU's overflow
+  and underflow flags, which no microprogram was seen reading. The exact
+  model stays one setting away.

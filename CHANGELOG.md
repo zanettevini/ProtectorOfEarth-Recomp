@@ -18,8 +18,8 @@ in the download.
 - **Widescreen** (the game's own 16:9 mode) and **60 fps** in the levels
   (falls back to 30 where the PC cannot keep up), as options.
 - **PC Settings** inside the game's pause and options menus; most options
-  change while playing. **Fast VU Math** (off by default) trades the
-  PS2's exact float edge cases for less work in effect-heavy scenes.
+  change while playing. **Fast VU Math** (on by default; off gives the
+  PS2's exact float math) does less work in effect-heavy scenes.
 - **Controllers**: keyboard and any gamepad (SDL3), vibration, two-player
   co-op with a second gamepad.
 - **Sound** from the port's own SPU2 model and native audio modules, with
@@ -40,7 +40,7 @@ in the download.
 - Less work per animated object: scenes with many enemies (Mount
   Rushmore) spent much of the game thread on setting up each VU0 call
   (findings/61).
-- **Fast VU Math** (off by default) now also speeds up the animated
+- **Fast VU Math** (now on by default, decision D22) also speeds up the animated
   characters' VU0 work, and covers more VU1 programs (findings/61 s.7,
   s.9).
 - Less copying for each animated object's VU0 call (findings/61 s.10).
@@ -53,6 +53,11 @@ in the download.
 - "Build again" deletes the old build completely on Windows: it used to
   stop at git's read-only files and leave broken copies of the fetched
   libraries, so the next build failed ("not a git repository").
+- **Controls** can be remapped: the launcher's Controls page binds any
+  key or gamepad button to each PS2 button and stick direction
+  (findings/62).
+- The mouse cursor hides after 3 seconds without moving it ("Hide Mouse"
+  in PC Settings).
 - The launcher's PLAY button stays while an update waits to be built (or
   its build failed): it starts the build you had, and "Finish update"
   builds the new one. The button says BUILD instead of INSTALL when the

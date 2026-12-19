@@ -100,6 +100,9 @@ public:
     void cancel() { m_cancel = true; }
     // Starts the game. False with the reason as the error.
     bool play();
+    // ben10_poe.ini with the first start's settings when it does not exist
+    // yet (play() and the Controls page, before it adds its lines).
+    bool ensureSettingsFile();
 
     // The install folder as the window shows it (thread safe).
     std::string rootFolder();

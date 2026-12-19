@@ -307,6 +307,20 @@ void iconBug(ImDrawList *dl, ImVec2 c, float s, ImU32 col)
     }
 }
 
+void iconControls(ImDrawList *dl, ImVec2 c, float s, ImU32 col)
+{
+    const float t = s / 13.0f;
+    // The body: a rounded bar with two grips.
+    const ImVec2 body[] = {at(c, s, 6, 7),   at(c, s, 18, 7),  at(c, s, 21, 10), at(c, s, 22.5f, 17), at(c, s, 20, 19.5f),
+                           at(c, s, 16, 16), at(c, s, 8, 16),  at(c, s, 4, 19.5f), at(c, s, 1.5f, 17), at(c, s, 3, 10)};
+    dl->AddPolyline(body, 10, col, ImDrawFlags_Closed, t);
+    // A D-pad on the left, two buttons on the right.
+    dl->AddLine(at(c, s, 5.5f, 11.5f), at(c, s, 9.5f, 11.5f), col, t);
+    dl->AddLine(at(c, s, 7.5f, 9.5f), at(c, s, 7.5f, 13.5f), col, t);
+    dl->AddCircleFilled(at(c, s, 16, 10.5f), s * 1.2f / 24.0f, col);
+    dl->AddCircleFilled(at(c, s, 18.5f, 13), s * 1.2f / 24.0f, col);
+}
+
 void iconPlay(ImDrawList *dl, ImVec2 c, float s, ImU32 col)
 {
     dl->AddTriangleFilled(at(c, s, 6, 3), at(c, s, 21, 12), at(c, s, 6, 21), col);

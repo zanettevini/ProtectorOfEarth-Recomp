@@ -1,0 +1,138 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] SDL3 host: hide an idle mouse cursor; any key by its scancode
+
+Why:
+  1. The mouse cursor stayed over the game's window while playing with
+     the keyboard or a gamepad. The maintainer asked for it to go away
+     after a few seconds without mouse movement.
+  2. The port's controls become remappable (src/input/players.cpp,
+     ben10_poe.ini key_* lines written by the launcher's Controls page).
+     The host only knew the few raylib key numbers the runtime used, so a
+     key such as F, Page Up or a numpad key could not be read.
+
+The fix:
+  1. ps2HostSetCursorHideDelay(ms), any thread: ps2HostPumpEvents hides
+     the cursor (SDL_HideCursor, only over the window) after that long
+     without mouse motion, clicks or wheel, and shows it again at the next
+     one. 0, the default, never hides it, so the host behaves as before
+     unless a port asks.
+  2. KEY_SCANCODE_BASE + an SDL scancode is a key number for IsKeyDown and
+     IsKeyPressed; ps2HostKeyFromName turns SDL's scancode name ("Space",
+     "Left Shift", "Keypad 0") into one (SDL_GetScancodeFromName). raylib
+     numbers below the base work as before.
+
+How it was tested: the port built on Linux with this patch applied from a
+clean configure and started under Xvfb with remapped keys (findings/62
+s.3); not run on Windows yet.
+--- a/ps2xRuntime/include/ps2_host_sdl3.h
++++ b/ps2xRuntime/include/ps2_host_sdl3.h
+@@ -50,6 +50,14 @@
+     KEY_RIGHT_CONTROL = 345,
+ };
+ 
++// Any key by its SDL scancode: KEY_SCANCODE_BASE + the scancode, for
++// IsKeyDown and IsKeyPressed (raylib has no number for most keys; ports
++// with remappable keys use these, ps2HostKeyFromName).
++enum
++{
++    KEY_SCANCODE_BASE = 0x10000,
++};
++
+ // raylib's gamepad buttons and axes (same numbers as raylib 5.5).
+ enum
+ {
+@@ -107,3 +115,11 @@
+ void ps2HostDrawableSize(int &width, int &height);  // in pixels
+ // Any thread: rumble for `milliseconds` (0 stops it); 0..1 per motor.
+ bool ps2HostRumble(int gamepad, float low, float high, uint32_t milliseconds);
++// Any thread: the key number (KEY_SCANCODE_BASE + scancode) of a key by
++// SDL's scancode name ("Space", "Left Shift", "A", "Keypad 0", "Return"),
++// any letter case; -1 for an unknown name. Usable before the window exists.
++int ps2HostKeyFromName(const char *name);
++// Any thread: hide the mouse cursor over the window after `milliseconds`
++// without mouse movement or clicks; it comes back when the mouse moves.
++// 0 (the default) never hides it. Applied by ps2HostPumpEvents.
++void ps2HostSetCursorHideDelay(uint32_t milliseconds);
+--- a/ps2xRuntime/src/lib/ps2_host_sdl3.cpp
++++ b/ps2xRuntime/src/lib/ps2_host_sdl3.cpp
+@@ -31,8 +31,18 @@
+     // Keys pressed since the last pump (IsKeyPressed, window thread).
+     std::array<bool, SDL_SCANCODE_COUNT> g_pressed{};
+ 
++    // The cursor hiding (ps2HostSetCursorHideDelay): the delay, set from
++    // any thread; the last mouse activity and whether the cursor is hidden,
++    // window thread only.
++    std::atomic<uint32_t> g_cursorHideDelay{0};
++    Uint64 g_lastMouseActivity = 0;
++    bool g_cursorHidden = false;
++
+     SDL_Scancode scancodeOf(int key)
+     {
++        // A key given by its scancode (KEY_SCANCODE_BASE + scancode).
++        if (key >= KEY_SCANCODE_BASE && key < KEY_SCANCODE_BASE + SDL_SCANCODE_COUNT)
++            return static_cast<SDL_Scancode>(key - KEY_SCANCODE_BASE);
+         switch (key)
+         {
+         case KEY_SPACE: return SDL_SCANCODE_SPACE;
+@@ -270,11 +280,25 @@
+ {
+     g_pressed.fill(false);
+     bool open = true;
++    const Uint64 now = SDL_GetTicks();
++    if (g_lastMouseActivity == 0)
++        g_lastMouseActivity = now; // the first pump: the delay starts now
+     SDL_Event event;
+     while (SDL_PollEvent(&event))
+     {
+         switch (event.type)
+         {
++        case SDL_EVENT_MOUSE_MOTION:
++        case SDL_EVENT_MOUSE_BUTTON_DOWN:
++        case SDL_EVENT_MOUSE_BUTTON_UP:
++        case SDL_EVENT_MOUSE_WHEEL:
++            g_lastMouseActivity = now;
++            if (g_cursorHidden)
++            {
++                SDL_ShowCursor();
++                g_cursorHidden = false;
++            }
++            break;
+         case SDL_EVENT_QUIT:
+         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+             open = false;
+@@ -293,9 +317,35 @@
+             break;
+         }
+     }
++    // The cursor goes away after the delay without mouse activity (SDL
++    // hides it only while it is over the window).
++    const uint32_t delay = g_cursorHideDelay.load(std::memory_order_relaxed);
++    if (delay > 0 && !g_cursorHidden && now - g_lastMouseActivity >= delay)
++    {
++        SDL_HideCursor();
++        g_cursorHidden = true;
++    }
++    else if (delay == 0 && g_cursorHidden)
++    {
++        SDL_ShowCursor();
++        g_cursorHidden = false;
++    }
+     return open;
+ }
+ 
++int ps2HostKeyFromName(const char *name)
++{
++    if (!name || !*name)
++        return -1;
++    const SDL_Scancode code = SDL_GetScancodeFromName(name);
++    return code == SDL_SCANCODE_UNKNOWN ? -1 : KEY_SCANCODE_BASE + int(code);
++}
++
++void ps2HostSetCursorHideDelay(uint32_t milliseconds)
++{
++    g_cursorHideDelay.store(milliseconds, std::memory_order_relaxed);
++}
++
+ bool ps2HostFullscreen()
+ {
+     return g_window && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0;
