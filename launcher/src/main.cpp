@@ -298,8 +298,11 @@ struct Window
         const char *line = ready ? "Recompiled from your own disc and built on this PC."
                                  : "Built on this PC from your own disc: the first time takes 20 to 60 minutes "
                                    "and about 20 GB.";
-        const float eyebrowSize = u(12.5f), titleSize = u(ready ? 54.0f : 46.0f), lineSize = u(15.0f);
-        const float pad = u(40.0f);
+        // A short banner (Details open) gets smaller text and margins.
+        const bool compact = height < u(230.0f);
+        const float eyebrowSize = u(compact ? 11.5f : 12.5f);
+        const float titleSize = u(compact ? 36.0f : ready ? 54.0f : 46.0f), lineSize = u(compact ? 14.0f : 15.0f);
+        const float pad = u(compact ? 26.0f : 40.0f);
         float y = end.y - pad - lineSize;
         dl->AddText(fonts.body, lineSize, ImVec2(p.x + pad, y), ImGui::GetColorU32(ui::rgbv(190, 200, 194)), line);
         y -= titleSize * 1.12f;
@@ -467,6 +470,8 @@ struct Window
         ImGui::BeginChild("##log", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
                           ImGuiWindowFlags_HorizontalScrollbar);
         ImGui::PushFont(nullptr, 13.5f);
+        // Log lines close together, as in a terminal (more of them fit).
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, u(2.0f)));
         ImGuiListClipper clip;
         clip.Begin(int(logLines.size()));
         while (clip.Step())
@@ -480,6 +485,7 @@ struct Window
                 ImGui::TextUnformatted(l.c_str());
                 ImGui::PopStyleColor();
             }
+        ImGui::PopStyleVar();
         ImGui::PopFont();
         // Follow new lines while the view is at the bottom.
         if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4.0f)
@@ -621,8 +627,19 @@ struct Window
     {
         const float availH = ImGui::GetContentRegionAvail().y;
         const float gap = u(18.0f), row = u(58.0f);
-        const float cards = ready ? u(176.0f) : std::max(u(260.0f), availH * 0.5f);
-        const float bannerH = std::max(u(170.0f), availH - row - cards - gap * 2.0f);
+        // With "Details" open the log gets the room: a short banner (a
+        // quarter of the page, 150 to 240 units) and the rest for the log.
+        // Otherwise the cards keep their height and the banner takes what
+        // is left, up to 460 units (a large window gives the rest to the
+        // cards).
+        float bannerH;
+        if (showLog)
+            bannerH = std::clamp(availH * 0.25f, u(150.0f), u(240.0f));
+        else
+        {
+            const float cards = ready ? u(176.0f) : std::max(u(260.0f), availH * 0.5f);
+            bannerH = std::clamp(availH - row - cards - gap * 2.0f, u(170.0f), u(460.0f));
+        }
         banner(bannerH, ready);
         ImGui::Dummy(ImVec2(0.0f, gap - ImGui::GetStyle().ItemSpacing.y * 2.0f));
         actionRow(s, ready);
