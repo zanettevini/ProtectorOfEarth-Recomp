@@ -1222,6 +1222,36 @@ bool Setup::stepBuild(bool clean)
             return false;
         }
     }
+    // A library CMake downloaded (out/build/.../_deps/<name>-src) whose .git
+    // folder lost its HEAD can never update: CMake stops with "fatal: not a
+    // git repository". Launchers before 634897e left such folders after
+    // "Build again" (removeTree). They are downloaded again.
+    {
+        const fs::path deps = pathFromUtf8(b) / "_deps";
+        std::vector<fs::path> broken;
+        for (fs::directory_iterator it(deps, ec), end; !ec && it != end; it.increment(ec))
+        {
+            const std::string name = utf8(it->path().filename());
+            std::error_code e;
+            if (name.size() > 4 && name.compare(name.size() - 4, 4, "-src") == 0 && fs::is_directory(it->path() / ".git", e) &&
+                !fs::exists(it->path() / ".git" / "HEAD", e))
+                broken.push_back(it->path());
+        }
+        ec.clear();
+        for (const fs::path &d : broken)
+        {
+            const std::string name = utf8(d.filename());
+            const std::string base = name.substr(0, name.size() - 4);
+            log("   " + base + ": its download is damaged, downloading it again");
+            std::string why;
+            if (!removeTree(d, why) || !removeTree(deps / (base + "-subbuild"), why) || !removeTree(deps / (base + "-build"), why))
+            {
+                fail("Removing a damaged download failed: " + why + ". Close any window or program using that folder, "
+                     "then try again.");
+                return false;
+            }
+        }
+    }
     // How many compilers at once: the cores, but about 3 GB of memory each.
     const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
     const unsigned jobs = std::max(1u, std::min(cores, unsigned(memoryGb() / 3.0)));
@@ -1341,29 +1371,33 @@ bool Setup::stepBuild(bool clean)
     return true;
 }
 
+// logs/setup.log: this run's log, sealed for bug reports (log_seal.h).
+// Written after Install, Update now and Build again.
+void Setup::saveSetupLog()
+{
+    std::vector<std::string> lines;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        lines = m_log;
+    }
+    const fs::path file = pathFromUtf8(m_root) / "logs" / "setup.log";
+    {
+        std::ofstream f(file);
+        // The first line tells the bug report relay what this file is
+        // (tools/report-relay).
+        f << "[launcher] Protector of Earth Recomp launcher " << LAUNCHER_VERSION << " setup log\n";
+        for (const std::string &l : lines)
+            f << l << "\n";
+    }
+    sealLog(m_root, utf8(file));
+}
+
 void Setup::installAll()
 {
     post([this]
          {
              Snapshot s = current();
-             const auto saveLog = [this]
-             {
-                 std::vector<std::string> lines;
-                 {
-                     std::lock_guard<std::mutex> lock(m_mutex);
-                     lines = m_log;
-                 }
-                 const fs::path file = pathFromUtf8(m_root) / "logs" / "setup.log";
-                 {
-                     std::ofstream f(file);
-                     // The first line tells the bug report relay what this
-                     // file is (tools/report-relay).
-                     f << "[launcher] Protector of Earth Recomp launcher " << LAUNCHER_VERSION << " setup log\n";
-                     for (const std::string &l : lines)
-                         f << l << "\n";
-                 }
-                 sealLog(m_root, utf8(file)); // for bug reports (log_seal.h)
-             };
+             const auto saveLog = [this] { saveSetupLog(); };
              if (!s.discReady)
              {
                  if (s.discPath.empty() || !stepDisc(s.discPath))
@@ -1418,6 +1452,7 @@ void Setup::update()
              if (stepSource() && stepBuild(false))
                  log("   updated");
              detect();
+             saveSetupLog();
          });
 }
 
@@ -1428,6 +1463,7 @@ void Setup::rebuild()
              if (stepSource())
                  stepBuild(true);
              detect();
+             saveSetupLog();
          });
 }
 

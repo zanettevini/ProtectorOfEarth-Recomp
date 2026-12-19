@@ -113,6 +113,7 @@ private:
     void post(std::function<void()> job);
     Snapshot current(); // the snapshot without asking about the game (worker thread)
     void log(const std::string &line);
+    void saveSetupLog(); // logs/setup.log, sealed
     void setTask(const std::string &task, float progress = -1.0f);
     void fail(const std::string &why);
     int run(const Command &cmd, const std::function<void(const std::string &)> &onLine = {});
