@@ -27,7 +27,6 @@
 // NOT DONE YET (D19 steps 3-5): presentation (PMODE/DISPFB), dithering and
 // 16-bit quantisation of PSMCT16 buffers, fog, mipmaps, points and lines.
 
-#include "../../host/vulkan_log_filter.h"
 #include "gs/native/native_renderer.h"
 
 #include "runtime/gs/gs_cpu_backend.h"
@@ -36,6 +35,9 @@
 #include "context.hpp"
 #include "device.hpp"
 #include "thread_id.hpp"
+// After every header that can reach ps2_runtime.h: Granite's logging.hpp
+// includes <windows.h>, whose EXCEPTION_* macros break ps2_runtime.h's enum.
+#include "../../host/vulkan_log_filter.h"
 
 #include "present_frag.h"
 #include "present_vert.h"

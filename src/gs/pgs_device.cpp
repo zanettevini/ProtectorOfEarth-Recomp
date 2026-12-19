@@ -27,13 +27,15 @@
 //   forced and anti-blur on (the de-interlacing paraLLEl-GS recommends for
 //   480i games). Enhancements come later, behind options (D4).
 
-#include "../host/vulkan_log_filter.h"
 #include "gs/pgs_device.h"
 
 #include "context.hpp"
 #include "device.hpp"
 #include "gs_interface.hpp"
 #include "thread_id.hpp"
+// After every header that can reach ps2_runtime.h: Granite's logging.hpp
+// includes <windows.h>, whose EXCEPTION_* macros break ps2_runtime.h's enum.
+#include "../host/vulkan_log_filter.h"
 
 #include <algorithm>
 #include <chrono>

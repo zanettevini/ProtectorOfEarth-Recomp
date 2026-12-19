@@ -11,6 +11,11 @@
 //
 // Call filterThisThread() on a thread before it creates a Vulkan context
 // or a swapchain (the renderers' set-up, the presenter's thread).
+//
+// Include it after ps2_runtime.h and the headers that reach it: on Windows
+// Granite's logging.hpp includes <windows.h>, whose EXCEPTION_BREAKPOINT
+// (and similar) macros break the enum in ps2_runtime.h ("expected
+// identifier"; it broke the Windows build of 188248c).
 
 #pragma once
 

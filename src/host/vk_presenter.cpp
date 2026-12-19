@@ -34,7 +34,6 @@
 //   BEN10_PRESENTER=sdl   no presenter: SDL's 2D renderer draws the pixels
 //   BEN10_VSYNC=0         present without waiting for the display (may tear)
 
-#include "vulkan_log_filter.h"
 #include "host/vk_presenter.h"
 
 #include "settings/live_settings.h"
@@ -46,6 +45,9 @@
 #include "device.hpp"
 #include "thread_id.hpp"
 #include "wsi.hpp"
+// After every header that can reach ps2_runtime.h: Granite's logging.hpp
+// includes <windows.h>, whose EXCEPTION_* macros break ps2_runtime.h's enum.
+#include "vulkan_log_filter.h"
 
 #include "blit_frag.h"
 #include "blit_vert.h"
