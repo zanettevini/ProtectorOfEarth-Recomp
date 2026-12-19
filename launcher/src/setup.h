@@ -70,6 +70,11 @@ public:
         bool canInstallTools = false; // winget found (Windows)
         bool sourceReady = false;     // source/ at the wanted version
         bool built = false;           // the game is built from that source
+        // Not built from that source, but the game's executable from an
+        // earlier build is there (an update downloaded, then not built or
+        // its build failed): PLAY starts that earlier build.
+        bool previousBuild = false;
+        bool wasBuilt = false;        // built here before (the button says BUILD, not INSTALL)
         bool running = false;         // the game runs
         std::string channel;          // "release" or "development"
         std::string wantedRef;        // tag or branch the source should be at

@@ -53,6 +53,11 @@ in the download.
 - "Build again" deletes the old build completely on Windows: it used to
   stop at git's read-only files and leave broken copies of the fetched
   libraries, so the next build failed ("not a git repository").
+- The launcher's PLAY button stays while an update waits to be built (or
+  its build failed): it starts the build you had, and "Finish update"
+  builds the new one. The button says BUILD instead of INSTALL when the
+  game was built before. On the development channel only changes to the
+  game count as updates (not documents, the launcher or its art).
 - The launcher has its own icon (a green planet with a ring) in Explorer,
   the taskbar and its window.
 - **A new launcher window**: a side rail (Home, Settings, Report a bug),

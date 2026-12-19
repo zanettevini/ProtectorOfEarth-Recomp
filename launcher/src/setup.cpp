@@ -706,12 +706,16 @@ void Setup::detect()
             wantedCommit = head;
     }
     const bool sourceReady = !head.empty() && head == wantedCommit;
-    const bool built = sourceReady && m_builtCommit == head && fs::exists(pathFromUtf8(executablePath()));
+    std::error_code exeError;
+    const bool haveExe = fs::is_regular_file(pathFromUtf8(executablePath()), exeError);
+    const bool built = sourceReady && m_builtCommit == head && haveExe;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_snap.discReady = discReady;
         m_snap.sourceReady = sourceReady;
         m_snap.built = built;
+        m_snap.previousBuild = !built && discReady && !m_builtCommit.empty() && haveExe;
+        m_snap.wasBuilt = !m_builtCommit.empty();
         m_snap.freeGb = freeGbAt(m_root);
     }
     log(std::string("   disc files: ") + (discReady ? "ready" : "missing") + "; source " +
@@ -833,14 +837,22 @@ void Setup::checkUpdates()
         const std::string src = utf8(pathFromUtf8(m_root) / "source");
         runCommand({{git, "-C", src, "fetch", "--quiet", "origin", "main"}, {}, {}}, [](const std::string &) {});
         std::string count;
-        runCommand({{git, "-C", src, "rev-list", "--count", "HEAD..origin/main"}, {}, {}},
+        // Only commits that change what the game is built from: documents,
+        // the launcher and its icon tool (the launcher updates on its own),
+        // the bug report relay, the art, the tests and GitHub's workflows
+        // are left out, so a README change is not offered as an update.
+        runCommand({{git, "-C", src, "rev-list", "--count", "HEAD..origin/main", "--", ".", ":(exclude)docs",
+                     ":(exclude)*.md", ":(exclude)launcher", ":(exclude)assets", ":(exclude)tests",
+                     ":(exclude)tools/report-relay", ":(exclude)tools/launcher_icon", ":(exclude).github", ":(exclude)LICENSE"},
+                    {},
+                    {}},
                    [&](const std::string &l)
                    {
                        if (count.empty())
                            count = trim(l);
                    });
         if (!count.empty() && count != "0")
-            note = count + " new change" + (count == "1" ? "" : "s") + " on the development channel.";
+            note = count + " new change" + (count == "1" ? "" : "s") + " to the game on the development channel.";
     }
     std::lock_guard<std::mutex> lock(m_mutex);
     m_snap.updateNote = note;

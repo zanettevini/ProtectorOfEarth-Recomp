@@ -311,22 +311,37 @@ struct Window
                                   !s.running, fonts))
                 setup.play();
         }
-        else if (ui::primaryButton("INSTALL", ImVec2(u(240.0f), rowH), canInstall, false, fonts))
+        else if (ui::primaryButton(s.wasBuilt ? "BUILD" : "INSTALL", ImVec2(u(240.0f), rowH), canInstall, false, fonts))
         {
             setup.installAll();
             showLog = true;
         }
 
-        // The button on the right, if any.
-        const char *right = nullptr;
-        int rightAction = 0;
+        // The buttons on the right (at most two): Cancel while working;
+        // Details after an error; Finish update while an update waits to be
+        // built; Update now when a newer version is out.
+        struct RightButton
+        {
+            const char *label;
+            int action; // 1 cancel, 2 details, 3 releases page, 4 update
+        };
+        std::vector<RightButton> rights;
         if (s.busy)
-            right = "Cancel", rightAction = 1;
-        else if (!s.error.empty())
-            right = showLog ? "Hide details" : "Details", rightAction = 2;
-        else if (ready && !s.updateNote.empty())
-            right = s.updateIsLauncher ? "Releases page" : "Update now", rightAction = s.updateIsLauncher ? 3 : 4;
-        const float rightW = right ? ImGui::CalcTextSize(right).x + ImGui::GetStyle().FramePadding.x * 2.0f + u(8.0f) : 0.0f;
+            rights.push_back({"Cancel", 1});
+        else
+        {
+            if (!s.error.empty())
+                rights.push_back({showLog ? "Hide details" : "Details", 2});
+            if (ready && s.previousBuild)
+                rights.push_back({"Finish update", 4});
+            else if (ready && !s.updateNote.empty() && s.error.empty())
+                rights.push_back({s.updateIsLauncher ? "Releases page" : "Update now", s.updateIsLauncher ? 3 : 4});
+        }
+        const float gapR = ImGui::GetStyle().ItemSpacing.x;
+        float rightW = 0.0f;
+        for (const RightButton &r : rights)
+            rightW += ImGui::CalcTextSize(r.label).x + ImGui::GetStyle().FramePadding.x * 2.0f + u(8.0f) + (rightW > 0.0f ? gapR : 0.0f);
+        const bool right = !rights.empty();
 
         // The text between them.
         const float textX = start.x + u(240.0f) + u(18.0f);
@@ -350,6 +365,8 @@ struct Window
             first = versionLine(s);
             if (s.running)
                 second = "The game is running.", secondCol = ui::kAccent;
+            else if (s.previousBuild)
+                second = "An update is downloaded but not built yet: PLAY starts the build you had.", secondCol = ui::kAmber;
             else if (!s.updateNote.empty())
                 second = s.updateNote, secondCol = ui::kAmber;
             else
@@ -357,9 +374,12 @@ struct Window
         }
         else
         {
-            first = !s.discReady && s.discPath.empty() ? "Choose your disc image to begin" : "Ready to install";
+            first = !s.discReady && s.discPath.empty() ? "Choose your disc image to begin"
+                    : s.wasBuilt                        ? "The game needs to be built again"
+                                                        : "Ready to install";
             second = !s.discReady && s.discPath.empty() ? "Step 1 below: your game disc as a .iso image."
-                                                        : "Every missing step below, in order.";
+                     : s.wasBuilt                        ? "BUILD builds this version (the last build was removed or failed)."
+                                                         : "Every missing step below, in order.";
         }
         ImGui::PushClipRect(ImVec2(textX, start.y), ImVec2(textX + std::max(0.0f, textW), start.y + rowH), true);
         const float lineH = ImGui::GetTextLineHeight();
@@ -387,18 +407,25 @@ struct Window
         {
             ImGui::SetCursorScreenPos(ImVec2(start.x + width - rightW, start.y + (rowH - ImGui::GetFrameHeight() * 1.25f) * 0.5f));
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, ImGui::GetStyle().FramePadding.y * 1.6f));
-            if (ui::button(right, true, rightW))
+            for (size_t i = 0; i < rights.size(); ++i)
             {
-                if (rightAction == 1)
-                    setup.cancel();
-                else if (rightAction == 2)
-                    showLog = !showLog;
-                else if (rightAction == 3)
-                    launcher::openWithSystem(launcher::kReleasesUrl);
-                else if (rightAction == 4)
+                if (i > 0)
+                    ImGui::SameLine(0.0f, gapR);
+                const RightButton &r = rights[i];
+                const float w = ImGui::CalcTextSize(r.label).x + ImGui::GetStyle().FramePadding.x * 2.0f + u(8.0f);
+                if (ui::button(r.label, true, w))
                 {
-                    setup.update();
-                    showLog = true;
+                    if (r.action == 1)
+                        setup.cancel();
+                    else if (r.action == 2)
+                        showLog = !showLog;
+                    else if (r.action == 3)
+                        launcher::openWithSystem(launcher::kReleasesUrl);
+                    else if (r.action == 4)
+                    {
+                        setup.update();
+                        showLog = true;
+                    }
                 }
             }
             ImGui::PopStyleVar();
@@ -862,7 +889,7 @@ struct Window
 #ifdef LAUNCHER_PREVIEW
     // Builds with -DLAUNCHER_PREVIEW=ON show made-up states for screenshots
     // of the window without an install: BEN10_LAUNCHER_PREVIEW = ready, busy,
-    // error or setup; BEN10_LAUNCHER_PAGE = settings or report.
+    // error, setup or pending; BEN10_LAUNCHER_PAGE = settings or report.
     static const char *previewMode()
     {
         const char *m = std::getenv("BEN10_LAUNCHER_PREVIEW");
@@ -887,6 +914,12 @@ struct Window
         {
             s.task = "Building the game (1834 of 2410)";
             s.progress = 0.76f;
+        }
+        if (m == "pending") // an update downloaded, its build failed
+        {
+            s.built = false;
+            s.previousBuild = s.wasBuilt = true;
+            s.error = "Compiling the game failed. The log says why; it is also in logs/setup.log.";
         }
         if (m == "error")
             s.error = "The build failed: see the details. The log is in logs\\setup.log.";
@@ -954,7 +987,9 @@ struct Window
 #ifdef LAUNCHER_PREVIEW
         preview(s);
 #endif
-        const bool ready = s.discReady && s.toolsReady && s.sourceReady && s.built;
+        // Ready to play: built, or an earlier build while an update waits
+        // to be built (PLAY starts the earlier one).
+        const bool ready = s.discReady && s.toolsReady && ((s.sourceReady && s.built) || s.previousBuild);
         // The sessions again after a game session ended or the folder changed.
         if ((wasRunning && !s.running) || sessionsRoot != s.root)
         {
@@ -1061,7 +1096,7 @@ int runWithoutWindow(int argc, char **argv)
     if (play)
     {
         const Setup::Snapshot s = setup.snapshot();
-        if (!(s.discReady && s.toolsReady && s.sourceReady && s.built))
+        if (!(s.discReady && s.toolsReady && ((s.sourceReady && s.built) || s.previousBuild)))
         {
             std::printf("error: the game is not installed yet: start the launcher and press Install\n");
             return 1;
