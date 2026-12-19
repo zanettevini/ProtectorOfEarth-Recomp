@@ -50,6 +50,9 @@ in the download.
 - A more readable log: one section per level with a summary of how it
   ran (frame rate, slow motion, time at 30 fps), one line per message,
   and less noise from the memory card and Vulkan.
+- "Build again" deletes the old build completely on Windows: it used to
+  stop at git's read-only files and leave broken copies of the fetched
+  libraries, so the next build failed ("not a git repository").
 - **A new launcher window**: a side rail (Home, Settings, Report a bug),
   a banner with a starfield, a big PLAY button (INSTALL before the first
   build) with the version, the running task and Update now beside it, and

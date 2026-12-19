@@ -91,6 +91,62 @@ std::string envOr(const char *name, const std::string &fallback)
     return v && *v ? std::string(v) : fallback;
 }
 
+// Deletes a folder and everything in it, without following links or
+// junctions, and says why when something could not be deleted.
+// std::filesystem::remove_all was used before, but on Windows it stops at
+// the first read-only file, and git marks its object files read-only: a
+// "Build again" removed the start of each .git folder under _deps (HEAD,
+// config, index) and stopped at objects/, so the next configure failed
+// with "fatal: not a git repository" in a fetched dependency. Here
+// read-only flags are cleared first, and a junction (the source's game/
+// links to the player's game folder and saves) is removed as a link,
+// never entered.
+bool removeTree(const fs::path &p, std::string &why)
+{
+#ifdef _WIN32
+    const DWORD attrs = GetFileAttributesW(p.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+        return true; // already gone
+    if (attrs & FILE_ATTRIBUTE_READONLY)
+        SetFileAttributesW(p.c_str(), attrs & ~DWORD(FILE_ATTRIBUTE_READONLY));
+    const bool dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool link = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if (dir && !link)
+    {
+        std::error_code ec;
+        std::vector<fs::path> children;
+        for (fs::directory_iterator it(p, ec), end; !ec && it != end; it.increment(ec))
+            children.push_back(it->path());
+        for (const fs::path &c : children)
+            if (!removeTree(c, why))
+                return false;
+    }
+    if (dir ? RemoveDirectoryW(p.c_str()) : DeleteFileW(p.c_str()))
+        return true;
+    why = "could not delete " + utf8(p) + " (Windows error " + std::to_string(GetLastError()) + ")";
+    return false;
+#else
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(p, ec);
+    if (ec || st.type() == fs::file_type::not_found)
+        return true;
+    if (st.type() == fs::file_type::directory)
+    {
+        fs::permissions(p, fs::perms::owner_all, fs::perm_options::add, ec);
+        std::vector<fs::path> children;
+        for (fs::directory_iterator it(p, ec), end; !ec && it != end; it.increment(ec))
+            children.push_back(it->path());
+        for (const fs::path &c : children)
+            if (!removeTree(c, why))
+                return false;
+    }
+    if (fs::remove(p, ec) || !fs::exists(fs::symlink_status(p)))
+        return true;
+    why = "could not delete " + utf8(p) + " (" + ec.message() + ")";
+    return false;
+#endif
+}
+
 // The SHA-1 of a file on disk ("" if it cannot be read).
 std::string fileSha1(const fs::path &p)
 {
@@ -1044,7 +1100,12 @@ bool Setup::stepSource()
         {
             // A clone needs an empty folder: keep what is there aside.
             fs::path aside = root / "source.old";
-            fs::remove_all(aside, ec);
+            std::string why;
+            if (!removeTree(aside, why))
+            {
+                fail("Could not clear the old source folder: " + why + ". Close the programs using it and try again.");
+                return false;
+            }
             fs::rename(src, aside, ec);
         }
         // The submodules come below, once the reference is chosen.
@@ -1153,7 +1214,13 @@ bool Setup::stepBuild(bool clean)
     if (clean)
     {
         setTask("Removing the old build");
-        fs::remove_all(pathFromUtf8(b), ec);
+        std::string why;
+        if (!removeTree(pathFromUtf8(b), why))
+        {
+            fail("Removing the old build failed: " + why + ". Close the game and any window or program using that "
+                 "folder, then try again.");
+            return false;
+        }
     }
     // How many compilers at once: the cores, but about 3 GB of memory each.
     const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
