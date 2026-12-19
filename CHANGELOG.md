@@ -41,7 +41,9 @@ in the download.
   Rushmore) spent much of the game thread on setting up each VU0 call
   (findings/61).
 - **Fast VU Math** (off by default) now also speeds up the animated
-  characters' VU0 work (findings/61 s.7).
+  characters' VU0 work, and covers more VU1 programs (findings/61 s.7,
+  s.9).
+- Less copying for each animated object's VU0 call (findings/61 s.10).
 - The 60 fps option falls back to 30 sooner when the PC cannot keep up
   (about 0.75 s instead of 2 s of slow motion), and tries 60 again only
   when there is room for it.

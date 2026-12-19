@@ -46,6 +46,9 @@
 //   cmake --build --preset linux-debug --target ben10_vu1_replay
 //   out/build/linux-debug/ben10_vu1_replay user/vu1_captures [--sum] [--reps N] [--native]
 //   out/build/linux-debug/ben10_vu1_replay user/vu0_captures --vu0 [--sum] [--reps N] [--native]
+//   --vu0 --native --direct: the runtime's direct VU0 runner (patch 0118)
+//   against the unit path, from EE contexts, call after call (exit 1 if a
+//   run differs).
 //   Profiling: valgrind --tool=callgrind out/build/.../ben10_vu1_replay ...
 //
 // The data files are the game's: they stay in user/ and are never versioned.
@@ -55,6 +58,7 @@
 #if defined(BEN10_HAVE_VU1_NATIVE)
 #include "vu/vu1_native.h"
 #include "vu/core/vu_core_runner.h"
+#include "runtime/ps2_vu0_state.h"
 #endif
 
 #include <algorithm>
@@ -119,7 +123,7 @@ int main(int argc, char **argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <capture folder> [--vu0] [--sum] [--reps N] [--core | --native [--no-blocks]]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <capture folder> [--vu0] [--sum] [--reps N] [--core | --native [--no-blocks] [--direct]]\n", argv[0]);
         return 2;
     }
     const std::string folder = argv[1];
@@ -127,6 +131,7 @@ int main(int argc, char **argv)
     int reps = 1;
     bool vu0Mode = false;
     bool native = false;
+    bool direct = false; // --vu0 --native --direct: the direct runner against the interpreter path
     for (int i = 2; i < argc; ++i)
         if (std::strcmp(argv[i], "--vu0") == 0)
             vu0Mode = true;
@@ -138,6 +143,8 @@ int main(int argc, char **argv)
     {
         if (std::strcmp(argv[i], "--sum") == 0)
             printSums = true;
+        else if (std::strcmp(argv[i], "--direct") == 0)
+            direct = true;
         else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc)
             reps = std::max(1, std::atoi(argv[++i]));
         else if (std::strcmp(argv[i], "--core") == 0)
@@ -211,6 +218,51 @@ int main(int argc, char **argv)
     GS gs;
     gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
     VU1Interpreter vu(vu0Mode ? VU1Interpreter::Unit::VU0 : VU1Interpreter::Unit::VU1);
+
+#if defined(BEN10_HAVE_VU1_NATIVE)
+    // --direct (findings/61 s.10): each VU0 workload as the runtime runs a
+    // VCALLMS, from an EE context holding the saved registers, both ways:
+    // through the unit (context into its state, execute, back: the path
+    // before patch 0118) and through the direct runner, on one context
+    // each, every call one after another as in the game. The contexts and
+    // data memories must end equal.
+    if (direct)
+    {
+        if (!vu0Mode || !native)
+        {
+            std::fprintf(stderr, "--direct needs --vu0 --native\n");
+            return 2;
+        }
+        auto *viaUnit = new R5900Context();
+        auto *viaDirect = new R5900Context();
+        size_t differ = 0, runs = 0;
+        for (int rep = 0; rep < reps; ++rep)
+            for (size_t i = 0; i < workloads.size(); ++i)
+            {
+                std::memset(static_cast<void *>(viaUnit), 0, sizeof(R5900Context));
+                ps2_vu0::stateToContext(workloads[i].state, viaUnit);
+                std::memcpy(static_cast<void *>(viaDirect), viaUnit, sizeof(R5900Context));
+                std::vector<uint8_t> code1 = workloads[i].code, data1 = workloads[i].data;
+                std::vector<uint8_t> code2 = workloads[i].code, data2 = workloads[i].data;
+                VU1State state{};
+                ps2_vu0::contextToState(viaUnit, state);
+                vu.state() = state;
+                vu.execute(code1.data(), 4096u, data1.data(), 4096u, gs, nullptr, workloads[i].startPC, 0u, viaUnit->vu0_itop, 4096u);
+                ps2_vu0::stateToContext(vu.state(), viaUnit);
+                ben10::vu::runVu0Program(viaDirect, code2.data(), 4096u, data2.data(), 4096u, gs, nullptr, workloads[i].startPC, 4096u);
+                VU1State a{}, b{};
+                ps2_vu0::contextToState(viaUnit, a);
+                ps2_vu0::contextToState(viaDirect, b);
+                const bool same = stateSum(a, 0u, data1) == stateSum(b, 0u, data2) && data1 == data2;
+                differ += same ? 0u : 1u;
+                ++runs;
+                if (!same && differ <= 5u)
+                    std::printf("workload %03zu: the direct runner differs\n", i);
+            }
+        std::printf("direct runner: %zu of %zu runs differ from the unit path\n", differ, runs);
+        return differ == 0u ? 0 : 1;
+    }
+#endif
 
     uint64_t totalCycles = 0;
     uint64_t lastCycles = 0;

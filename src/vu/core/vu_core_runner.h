@@ -9,11 +9,15 @@
 // per unit: it copies the registers in, runs the program with its own
 // pipeline model and the translated code, and copies them back. The Core's
 // pipeline state (cycle count, queued results, flag entries, XGKICK)
-// persists between runs, as the interpreter's own does.
+// persists between runs, as the interpreter's own does. VU0 calls from the
+// EE (VCALLMS) skip the interpreter's registers: the direct runner moves
+// the EE's copy of them into the model and back (patch 0118).
 
 #pragma once
 
 #include "vu/core/vu_core.h"
+
+struct R5900Context; // ps2_runtime.h
 
 namespace ben10::vu
 {
@@ -23,4 +27,10 @@ namespace ben10::vu
 
     // The model behind a unit, if it has run on one (nullptr otherwise).
     const Core *coreOf(const VU1Interpreter &vu);
+
+    // A VU0 microprogram straight on the EE context, as the runtime's VU0
+    // calls run once installRunner(..., true) has set the direct runner
+    // (patch 0118); also for tools (ben10_vu1_replay --vu0 --direct).
+    void runVu0Program(R5900Context *ctx, uint8_t *code, uint32_t codeSize, uint8_t *data, uint32_t dataSize, GS &gs,
+                       PS2Memory *memory, uint32_t startPC, uint32_t maxCycles);
 }

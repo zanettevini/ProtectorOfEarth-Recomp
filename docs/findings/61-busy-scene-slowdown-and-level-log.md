@@ -249,3 +249,56 @@ only when the code changes.
   port runs out of order; a session with the dump answers it. The impact
   is at most one cut-short VU1 program per video.
 
+
+## 9. XTOP and XITOP in lean bodies
+
+82 translated VU1 blocks had no lean body only because they read TOP or
+ITOP (XTOP/XITOP). These instructions are a plain read of a value fixed
+for the whole run, written to an integer register like the integer ALU
+ops. `NativeLean::top` and `itop` return them (10 bits, as the lower
+executor does), and `kLowerXtop`/`kLowerXitop` emit them in lean bodies.
+That gives 21 more blocks a lean body; the rest stay out for other
+reasons (mostly that they are not loops).
+
+The replay checksums still match the reference everywhere (VU0, level
+and fight captures; exact, lean and fast). The new lean bodies are not
+hot in the fight captures, though: lean entries went from 7,758 to
+7,759. The fights' VU1 time is in one block, b3650_421, which already
+had a lean body.
+
+Lean bodies for every long straight-line block, VU1 included, were also
+tried. They gave no measurable change on the fight captures (0.04%
+fewer instructions) and a larger build, so straight-line lean bodies
+stay limited to blocks VU0 code runs. XGKICK in lean bodies (47 blocks)
+was not attempted: the hot blocks do not need it.
+
+## 10. VU0 calls straight on the EE context (patch 0118)
+
+Before, each VCALLMS went:
+
+1. from the EE context into the runtime's interpreter state;
+2. into the port's VU model (a full copy);
+3. through the run;
+4. back into the interpreter state (a full copy);
+5. back into the context.
+
+Patch 0118 moves the two context conversions into
+`runtime/ps2_vu0_state.h` and adds `ps2_vu0::runner()`. The port's
+runner (`vu_core_runner.cpp`, installed with the VU0 model) converts
+the context straight into the model's state and back, so the two full
+copies are gone. `coreOf(runtime.vu0())` returns the runner's model, so
+the coverage report (`BEN10_FPS_LOG`) counts its calls.
+
+Checks:
+
+- `ben10_vu1_replay user/vu0_captures --vu0 --native --direct` runs every
+  captured call both ways, from EE contexts, one after another, and
+  compares the contexts and memories: 0 of 180 differ (3 repetitions),
+  exact and fast.
+- The check is not blind: starting the direct runner one pair late made
+  19 of 60 differ.
+- ctest: 130 of 130.
+- In the game on Linux (Hoover Dam, Fast VU Math on), about 107,000 VU0
+  calls per 10 s went through the runner. The VU0 lean bodies entered
+  on 99% of them and never gave up. The skinned characters of the
+  in-engine cutscene drew correctly.

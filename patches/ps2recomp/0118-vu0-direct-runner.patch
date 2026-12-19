@@ -1,0 +1,233 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] PS2Runtime: a port's VU model can run VU0 calls on the EE context
+
+Why:
+  For each VU0 microprogram call (VCALLMS), executeVU0Microprogram copied
+  the EE's VU0 registers into the interpreter's state. An external runner
+  (the port's VU model, patch 0075) then copied that state into its own,
+  ran the program, and copied it back; the runtime then copied it into
+  the context. That is four passes over the register file. The game makes
+  hundreds of calls a frame in busy scenes, one per animated object, and
+  these copies were about 3% of the EE thread at Mount Rushmore
+  (findings/61).
+
+The fix:
+  - copyVu0ContextToState and copyVu0StateToContext move, unchanged, into
+    a new header, runtime/ps2_vu0_state.h, as ps2_vu0::contextToState and
+    ps2_vu0::stateToContext.
+  - The same header holds ps2_vu0::runner(), a function pointer. When it
+    is set, executeVU0Microprogram hands the call to it with the context,
+    the VU0 memories, the start address and the cycle budget, and does
+    nothing else. When it is null (the default), nothing changes.
+  - Only ps2_runtime.cpp and the code that sets the runner include the
+    header.
+
+How it was tested: ben10_vu1_replay --vu0 --native --direct runs every
+captured VU0 call both ways, from EE contexts and one after another; the
+contexts and memories end equal. ctest (findings/61 s.10).
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -7,6 +7,7 @@
+ #include "ps2_runtime_macros.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/ee_scheduler.h"
++#include "runtime/ps2_vu0_state.h"
+ #include "ThreadNaming.h"
+ #include "Kernel/Stubs/Audio.h"
+ #include "Kernel/Stubs/GS.h"
+@@ -216,71 +217,6 @@
+         ctx->vu0_vpu_stat2 = 0;
+     }
+ 
+-    void copyVu0ContextToState(const R5900Context *ctx, VU1State &state)
+-    {
+-        std::memset(&state, 0, sizeof(state));
+-
+-        for (uint32_t i = 0; i < 32u; ++i)
+-        {
+-            _mm_storeu_ps(state.vf[i], ctx->vu0_vf[i]);
+-        }
+-        for (uint32_t i = 0; i < 16u; ++i)
+-        {
+-            state.vi[i] = static_cast<int16_t>(ctx->vi[i]);
+-        }
+-
+-        _mm_storeu_ps(state.acc, ctx->vu0_acc);
+-        state.q = ctx->vu0_q;
+-        state.p = ctx->vu0_p;
+-        state.i = ctx->vu0_i;
+-        alignas(16) uint32_t rWords[4]{};
+-        _mm_storeu_si128(reinterpret_cast<__m128i *>(rWords), _mm_castps_si128(ctx->vu0_r));
+-        state.r = 0x3F800000u | (rWords[0] & 0x007FFFFFu);
+-        state.pc = ctx->vu0_pc;
+-        state.mac = ctx->vu0_mac_flags;
+-        state.clip = ctx->vu0_clip_flags;
+-        state.status = ctx->vu0_status;
+-        state.itop = ctx->vu0_itop;
+-        state.dBitEnabled = (ctx->vu0_fbrst & (1u << 2)) != 0u;
+-        state.tBitEnabled = (ctx->vu0_fbrst & (1u << 3)) != 0u;
+-
+-        state.vf[0][0] = 0.0f;
+-        state.vf[0][1] = 0.0f;
+-        state.vf[0][2] = 0.0f;
+-        state.vf[0][3] = 1.0f;
+-        state.vi[0] = 0;
+-    }
+-
+-    void copyVu0StateToContext(const VU1State &state, R5900Context *ctx)
+-    {
+-        for (uint32_t i = 0; i < 32u; ++i)
+-        {
+-            ctx->vu0_vf[i] = _mm_loadu_ps(state.vf[i]);
+-        }
+-        for (uint32_t i = 0; i < 16u; ++i)
+-        {
+-            ctx->vi[i] = static_cast<uint16_t>(state.vi[i]);
+-        }
+-
+-        ctx->vu0_acc = _mm_loadu_ps(state.acc);
+-        ctx->vu0_q = state.q;
+-        ctx->vu0_p = state.p;
+-        ctx->vu0_i = state.i;
+-        ctx->vu0_r = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(state.r)));
+-        ctx->vu0_mac_flags = state.mac;
+-        ctx->vu0_clip_flags = state.clip;
+-        ctx->vu0_clip_flags2 = state.clip;
+-        ctx->vu0_status = static_cast<uint16_t>(state.status);
+-        ctx->vu0_itop = state.itop;
+-        ctx->vu0_pc = state.pc;
+-        ctx->vu0_tpc = state.pc;
+-        ctx->vu0_vpu_stat = (ctx->vu0_vpu_stat & 0xFF00u) | (state.stoppedByD ? (1u << 1) : 0u) | (state.stoppedByT ? (1u << 2) : 0u);
+-        ctx->vu0_vpu_stat2 = 0;
+-
+-        ctx->vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
+-        ctx->vi[0] = 0;
+-    }
+-
+     void raiseCop0Exception(R5900Context *ctx, uint32_t exceptionCode, bool tlbRefill = false)
+     {
+         if (ctx->in_delay_slot)
+@@ -1574,7 +1510,16 @@
+         return;
+     }
+ 
+-    // No m_vu0.reset() here: copyVu0ContextToState clears the whole state
++    // A port's own VU model can run the program straight on the context
++    // (runtime/ps2_vu0_state.h): no copy into the interpreter's state and
++    // back for each of the hundreds of calls a frame.
++    if (const ps2_vu0::Runner direct = ps2_vu0::runner())
++    {
++        direct(ctx, vu0Code, PS2_VU0_CODE_SIZE, vu0Data, PS2_VU0_DATA_SIZE, m_gs, &m_memory, startPC, 4096);
++        return;
++    }
++
++    // No m_vu0.reset() here: ps2_vu0::contextToState clears the whole state
+     // and sets every register from the EE's copy, and execute() clears the
+     // pipelines, so a reset only repeated that work. It cleared the
+     // interpreter's and the VU model's pipeline tables and states on every
+@@ -1582,12 +1527,12 @@
+     // thread in busy scenes. The cycle count is no longer set back to 0;
+     // after the pipeline clear every register is ready at any cycle, so the
+     // run times the same.
+-    copyVu0ContextToState(ctx, m_vu0.state());
++    ps2_vu0::contextToState(ctx, m_vu0.state());
+     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
+                   vu0Data, PS2_VU0_DATA_SIZE,
+                   m_gs, &m_memory,
+                   startPC, 0u, ctx->vu0_itop, 4096);
+-    copyVu0StateToContext(m_vu0.state(), ctx);
++    ps2_vu0::stateToContext(m_vu0.state(), ctx);
+ }
+ 
+ void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_vu0_state.h
+@@ -0,0 +1,88 @@
++#pragma once
++
++#include "ps2_runtime.h"
++
++#include <cstring>
++
++// VU0 microprograms (VCALLMS/VCALLMSR) run on the EE's copy of the VU0
++// registers (R5900Context::vu0_*). These two functions move them into a
++// VU state and back; PS2Runtime::executeVU0Microprogram uses them, and so
++// can a runner that executes the program itself (runner(), below).
++namespace ps2_vu0
++{
++    inline void contextToState(const R5900Context *ctx, VU1State &state)
++    {
++        std::memset(&state, 0, sizeof(state));
++
++        for (uint32_t i = 0; i < 32u; ++i)
++        {
++            _mm_storeu_ps(state.vf[i], ctx->vu0_vf[i]);
++        }
++        for (uint32_t i = 0; i < 16u; ++i)
++        {
++            state.vi[i] = static_cast<int16_t>(ctx->vi[i]);
++        }
++
++        _mm_storeu_ps(state.acc, ctx->vu0_acc);
++        state.q = ctx->vu0_q;
++        state.p = ctx->vu0_p;
++        state.i = ctx->vu0_i;
++        alignas(16) uint32_t rWords[4]{};
++        _mm_storeu_si128(reinterpret_cast<__m128i *>(rWords), _mm_castps_si128(ctx->vu0_r));
++        state.r = 0x3F800000u | (rWords[0] & 0x007FFFFFu);
++        state.pc = ctx->vu0_pc;
++        state.mac = ctx->vu0_mac_flags;
++        state.clip = ctx->vu0_clip_flags;
++        state.status = ctx->vu0_status;
++        state.itop = ctx->vu0_itop;
++        state.dBitEnabled = (ctx->vu0_fbrst & (1u << 2)) != 0u;
++        state.tBitEnabled = (ctx->vu0_fbrst & (1u << 3)) != 0u;
++
++        state.vf[0][0] = 0.0f;
++        state.vf[0][1] = 0.0f;
++        state.vf[0][2] = 0.0f;
++        state.vf[0][3] = 1.0f;
++        state.vi[0] = 0;
++    }
++
++    inline void stateToContext(const VU1State &state, R5900Context *ctx)
++    {
++        for (uint32_t i = 0; i < 32u; ++i)
++        {
++            ctx->vu0_vf[i] = _mm_loadu_ps(state.vf[i]);
++        }
++        for (uint32_t i = 0; i < 16u; ++i)
++        {
++            ctx->vi[i] = static_cast<uint16_t>(state.vi[i]);
++        }
++
++        ctx->vu0_acc = _mm_loadu_ps(state.acc);
++        ctx->vu0_q = state.q;
++        ctx->vu0_p = state.p;
++        ctx->vu0_i = state.i;
++        ctx->vu0_r = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(state.r)));
++        ctx->vu0_mac_flags = state.mac;
++        ctx->vu0_clip_flags = state.clip;
++        ctx->vu0_clip_flags2 = state.clip;
++        ctx->vu0_status = static_cast<uint16_t>(state.status);
++        ctx->vu0_itop = state.itop;
++        ctx->vu0_pc = state.pc;
++        ctx->vu0_tpc = state.pc;
++        ctx->vu0_vpu_stat = (ctx->vu0_vpu_stat & 0xFF00u) | (state.stoppedByD ? (1u << 1) : 0u) | (state.stoppedByT ? (1u << 2) : 0u);
++        ctx->vu0_vpu_stat2 = 0;
++
++        ctx->vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
++        ctx->vi[0] = 0;
++    }
++
++    // A runner that executes a VU0 microprogram straight from and to the EE
++    // context, skipping the interpreter's own state (set by a port with its
++    // own VU model; null: the interpreter path). Called on the EE thread.
++    using Runner = void (*)(R5900Context *ctx, uint8_t *code, uint32_t codeSize, uint8_t *data, uint32_t dataSize, GS &gs,
++                            PS2Memory *memory, uint32_t startPC, uint32_t maxCycles);
++    inline Runner &runner()
++    {
++        static Runner current = nullptr;
++        return current;
++    }
++}

@@ -244,6 +244,8 @@ struct NativeLean
         kLowerWaitq,
         kLowerMtir,
         kLowerMfir,
+        kLowerXtop,  // VI[it] = TOP (the VIF1 double-buffer address), findings/61 s.9
+        kLowerXitop, // VI[it] = ITOP
     };
     // From the opcode tables of execLowerT (vu/core/vu_core_lower_inl.h).
     static constexpr LowerKind lowerKind(uint32_t w)
@@ -286,6 +288,8 @@ struct NativeLean
                 case 0x3B: return kLowerWaitq;
                 case 0x3C: return kLowerMtir;
                 case 0x3D: return kLowerMfir;
+                case 0x68: return kLowerXtop;
+                case 0x69: return kLowerXitop;
                 default: return kLowerNone;
                 }
             default: return kLowerNone;
@@ -311,6 +315,10 @@ struct NativeLean
     static BEN10_VU_FORCEINLINE float &iReg(Core &vu) { return vu.m_state.i; }
     static BEN10_VU_FORCEINLINE float &qReg(Core &vu) { return vu.m_state.q; }
     static BEN10_VU_FORCEINLINE uint64_t cycle(const Core &vu) { return vu.m_cycle; }
+    // XTOP and XITOP: the VIF1 TOP and ITOP the run started with, 10 bits
+    // (the lower executor's rule). They do not change during a run.
+    static BEN10_VU_FORCEINLINE int32_t top(const Core &vu) { return static_cast<int32_t>(vu.m_state.top & 0x3FFu); }
+    static BEN10_VU_FORCEINLINE int32_t itop(const Core &vu) { return static_cast<int32_t>(vu.m_state.itop & 0x3FFu); }
 
     // Lean bodies off by default: with every exact check kept they measured
     // no faster than the exact bodies (findings/56 s.3). BEN10_VU1_LEAN=1

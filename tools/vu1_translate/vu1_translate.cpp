@@ -586,7 +586,8 @@ int main(int argc, char **argv)
     // IOR), MOVE/MR32/MTIR/MFIR, DIV/SQRT/RSQRT/WAITQ, the MAC and clip
     // flag reads (FMEQ/FMAND/FMOR, FCEQ/FCAND/FCOR/FCGET) and the I-bit
     // immediate; not XGKICK, the EFU, FCSET or the status flag
-    // instructions, ILWR/ISWR, LQD/SQD, the random unit, MFP or XTOP/XITOP.
+    // instructions, ILWR/ISWR, LQD/SQD, the random unit or MFP. XTOP/XITOP
+    // (reads of TOP and ITOP) are supported since findings/61 s.9.
     // For each eligible block the static schedule: the cycle offset of each
     // body pair from the first, from the hazards between body pairs (a
     // read waits until the latest write of the lane is due; the FDIV unit
@@ -618,14 +619,13 @@ int main(int argc, char **argv)
                     switch (funct2)
                     {
                     case 0x30: case 0x31: case 0x34: case 0x35: case 0x38: case 0x39: case 0x3A: case 0x3B:
-                    case 0x3C: case 0x3D:
+                    case 0x3C: case 0x3D: case 0x68: case 0x69:
                         return nullptr;
                     case 0x6C: return "XGKICK";
                     case 0x36: case 0x37: return "LQD/SQD";
                     case 0x3E: case 0x3F: return "ILWR/ISWR";
                     case 0x40: case 0x41: case 0x42: case 0x43: return "random unit";
                     case 0x64: return "MFP";
-                    case 0x68: case 0x69: return "XTOP/XITOP";
                     case 0x7B: return "WAITP";
                     default: return funct2 >= 0x70u ? "EFU" : "other special";
                     }
@@ -1155,6 +1155,8 @@ int main(int argc, char **argv)
                       << "));\n";
                 break;
             case NL::kLowerMtir: viW(vit(l), "NativeLean::mtir(" + V(fs(l)) + ", " + std::to_string((l >> 21) & 0x3u) + "u)"); break;
+            case NL::kLowerXtop: viW(vit(l), "NativeLean::top(vu)"); break;
+            case NL::kLowerXitop: viW(vit(l), "NativeLean::itop(vu)"); break;
             case NL::kLowerMfir:
                 if (ft(l) != 0u)
                     c << "                NativeLean::write<" << ((l >> 21) & 0xFu) << "u>(" << V(ft(l)) << ", NativeLean::mfir(" << I(vis(l))
