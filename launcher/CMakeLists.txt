@@ -52,6 +52,7 @@ add_executable(ben10_launcher WIN32
     src/process.cpp
     src/iso9660.cpp
     src/report.cpp
+    src/log_seal.cpp
     "${IMGUI_DIR}/imgui.cpp"
     "${IMGUI_DIR}/imgui_draw.cpp"
     "${IMGUI_DIR}/imgui_tables.cpp"
@@ -75,7 +76,7 @@ target_compile_definitions(ben10_launcher PRIVATE LAUNCHER_VERSION="${LAUNCHER_V
     LAUNCHER_REPORT_URL="${LAUNCHER_REPORT_URL}")
 target_link_libraries(ben10_launcher PRIVATE SDL3::SDL3-static)
 if(WIN32)
-    target_link_libraries(ben10_launcher PRIVATE shell32)
+    target_link_libraries(ben10_launcher PRIVATE shell32 bcrypt)
     if(MINGW)
         # No MinGW runtime DLLs next to the launcher.
         target_link_options(ben10_launcher PRIVATE -static -static-libgcc -static-libstdc++)

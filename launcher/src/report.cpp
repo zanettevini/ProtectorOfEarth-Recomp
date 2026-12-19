@@ -224,6 +224,7 @@ std::vector<Session> listSessions(const std::string &logsFolder)
 {
     std::vector<Session> sessions;
     std::error_code ec;
+    const std::string root = utf8(pathFromUtf8(logsFolder).parent_path()); // the install folder (seal.key)
     for (const auto &e : fs::directory_iterator(pathFromUtf8(logsFolder), ec))
     {
         const std::string name = utf8(e.path().filename());
@@ -247,6 +248,7 @@ std::vector<Session> listSessions(const std::string &logsFolder)
                 s.seconds = -1;
         }
         s.sortKey = name.substr(5, 15);
+        s.seal = checkSeal(root, s.path);
         readLog(s);
         sessions.push_back(std::move(s));
     }
@@ -258,6 +260,7 @@ std::vector<Session> listSessions(const std::string &logsFolder)
         s.path = utf8(setupLog);
         s.fileName = "setup.log";
         s.setupLog = true;
+        s.seal = checkSeal(root, s.path);
         s.bytes = fs::file_size(setupLog, ec);
         const auto changed = fs::last_write_time(setupLog, ec);
         const auto sys = std::chrono::system_clock::now() +
@@ -277,6 +280,21 @@ std::vector<Session> listSessions(const std::string &logsFolder)
     }
     std::sort(sessions.begin(), sessions.end(), [](const Session &a, const Session &b) { return a.sortKey > b.sortKey; });
     return sessions;
+}
+
+std::string sealProblem(const Session &s)
+{
+    switch (s.seal)
+    {
+    case SealState::Valid:
+        return {};
+    case SealState::Changed:
+        return "this log was changed after the session ended, so it cannot be sent";
+    case SealState::Missing:
+        break;
+    }
+    return "this log was not sealed when the session ended (an older launcher, or the launcher was stopped "
+           "before the game), so it cannot be sent";
 }
 
 std::string levelsText(const Session &s, size_t max)
@@ -403,6 +421,19 @@ void ReportSender::run(ReportInput in)
         m_state = state;
     };
 
+    // 0. The log must be as the game (or the launcher) left it: checked
+    // again here, it may have changed since the window listed it.
+    {
+        Session now = in.session;
+        now.seal = checkSeal(utf8(pathFromUtf8(in.session.path).parent_path().parent_path()), in.session.path);
+        if (now.seal != SealState::Valid)
+        {
+            const std::string why = sealProblem(now);
+            finish(State::Refused, std::string(1, char(std::toupper(static_cast<unsigned char>(why[0])))) + why.substr(1) + ".");
+            return;
+        }
+    }
+
     // 1. The report's files, in reports/report-<time>/.
     std::error_code ec;
     fs::path dir = pathFromUtf8(in.reportsFolder) / ("report-" + nowStamp());
@@ -435,6 +466,7 @@ void ReportSender::run(ReportInput in)
         {"os", systemVersion()},
         {"levels", levels},
         {"problems", problems.empty() ? "none found" : problems},
+        {"sealed", "yes"}, // the seal was checked above (the relay requires it)
     };
     bool written = writeFile(dir / "log.txt", log);
     if (settings)

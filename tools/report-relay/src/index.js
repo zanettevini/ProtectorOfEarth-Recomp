@@ -16,6 +16,7 @@
 //   os               the operating system
 //   levels           the levels the session went through ("MAP > HOOVER DAM")
 //   problems         short notes the launcher found in the log (freezes ...)
+//   sealed           "yes": the launcher found the log's seal valid
 //   log              the session's log, text (required)
 //   settings         ben10_poe.ini, text (optional)
 // The launcher has already replaced the player's user folder in the texts
@@ -59,6 +60,49 @@ function field(form, name, max) {
   return text.length > max ? text.slice(0, max - 1) + "…" : text;
 }
 
+// What the relay lets through (decision D21): a report carries text only,
+// so nothing that runs (a program, a script disguised as a log, an
+// archive) can reach the channel this way. The launcher also sends only
+// logs whose seal shows them unchanged since the game wrote them
+// (launcher/src/log_seal.h), but the launcher runs on the player's
+// computer, so the relay checks for itself:
+//   - the log and the settings must be UTF-8 text with no control
+//     characters but tab, line ends and escape (a program's bytes are
+//     not: they hold zero bytes and invalid sequences);
+//   - the session must be named as the launcher names logs
+//     (game-YYYYMMDD-HHMMSS.log or setup.log), and the log must start as
+//     the game's ("[version] Protector of Earth Recomp ...", in its first
+//     lines) or the launcher's setup log ("[launcher] Protector of Earth
+//     Recomp launcher ...") do;
+//   - the settings must read as an ini file (blank, "# comment" or
+//     "key = value" lines), or they are left out;
+//   - the files' names in Discord are the relay's own (.txt or .log.gz),
+//     never the sender's.
+const GAME_LOG = /^game-\d{8}-\d{6}\.log$/;
+
+function asText(bytes) {
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+  // C0 controls except tab (09), line feed (0A), carriage return (0D) and
+  // escape (1B), and DEL.
+  return /[\u0000-\u0008\u000B\u000C\u000E-\u001A\u001C-\u001F\u007F]/.test(text) ? null : text;
+}
+
+function looksLikeLog(text, session) {
+  const firstLines = text.slice(0, 16384).split("\n").slice(0, 20);
+  if (session === "setup.log") return firstLines[0].startsWith("[launcher] Protector of Earth Recomp launcher ");
+  if (!GAME_LOG.test(session)) return false;
+  return firstLines.some((line) => line.startsWith("[version] Protector of Earth Recomp "));
+}
+
+function looksLikeIni(text) {
+  return text.split(/\r?\n/).every((line) => /^\s*($|[#;]|[A-Za-z0-9_.]+\s*=)/.test(line));
+}
+
 async function gzip(bytes) {
   const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"));
   return new Uint8Array(await new Response(stream).arrayBuffer());
@@ -68,7 +112,7 @@ async function gzip(bytes) {
 // gzip; a log still too large keeps its start and its end.
 async function logAttachment(file, session) {
   const bytes = new Uint8Array(await file.arrayBuffer());
-  const name = /^[\w.-]{1,80}$/.test(session) ? session : "game.log";
+  const name = GAME_LOG.test(session) || session === "setup.log" ? session : "game.log";
   if (bytes.length <= MAX_PLAIN_ATTACHMENT) return { name: name.replace(/\.log$/, "") + ".txt", bytes, note: "" };
   let packed = await gzip(bytes);
   let note = "";
@@ -114,15 +158,24 @@ async function handleReport(request, env) {
   const log = form.get("log");
   if (!(log instanceof File) || log.size === 0) return reply(400, { ok: false, error: "the log is missing" });
 
-  const id = reportId();
+  if (field(form, "sealed", 10) !== "yes")
+    return reply(400, { ok: false, error: "the log was not checked by the launcher" });
   const session = field(form, "session", 80);
+  const logText = asText(new Uint8Array(await log.arrayBuffer()));
+  if (logText === null) return reply(422, { ok: false, error: "the log is not plain text" });
+  if (!looksLikeLog(logText, session)) return reply(422, { ok: false, error: "the file is not a game or setup log" });
+
+  const id = reportId();
   const contact = field(form, "contact", 200);
   const settings = form.get("settings");
 
   const attachment = await logAttachment(log, session);
   const files = [attachment];
-  if (settings instanceof File && settings.size > 0 && settings.size < 256 * 1024)
-    files.push({ name: "ben10_poe.ini.txt", bytes: new Uint8Array(await settings.arrayBuffer()), note: "" });
+  if (settings instanceof File && settings.size > 0 && settings.size < 256 * 1024) {
+    const bytes = new Uint8Array(await settings.arrayBuffer());
+    const text = asText(bytes);
+    if (text !== null && looksLikeIni(text)) files.push({ name: "ben10_poe.ini.txt", bytes, note: "" });
+  }
 
   const embedField = (name, value) => ({ name, value: (value || "-").slice(0, 1024), inline: false });
   const message = {

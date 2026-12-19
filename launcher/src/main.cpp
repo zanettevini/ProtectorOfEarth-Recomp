@@ -161,6 +161,8 @@ struct ReportWindow
     bool includeSettings = true;
     launcher::ReportSender sender;
 
+    bool haveSessionChosen() const { return chosen >= 0 && chosen < int(sessions.size()); }
+
     void open(Setup &setup)
     {
         sessions = launcher::listSessions(setup.logsFolder());
@@ -219,7 +221,14 @@ struct ReportWindow
                 ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
                 ImGui::TextUnformatted(ss.version.empty() ? ss.fileName.c_str() : ss.version.c_str());
                 ImGui::PopStyleColor();
-                if (!ss.problems.empty())
+                if (ss.seal != launcher::SealState::Valid)
+                {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ss.seal == launcher::SealState::Changed ? kRed : kGrey, "%s",
+                                       ss.seal == launcher::SealState::Changed ? "changed after the session: cannot be sent"
+                                                                               : "not sealed: cannot be sent");
+                }
+                else if (!ss.problems.empty())
                 {
                     std::string p = "seen in the log:";
                     for (const std::string &x : ss.problems)
@@ -268,15 +277,27 @@ struct ReportWindow
             ImGui::TextWrapped("%s The report is saved in a folder: you can send its files by hand.", sender.error().c_str());
             ImGui::PopStyleColor();
             break;
+        case State::Refused:
+            ImGui::PushStyleColor(ImGuiCol_Text, kRed);
+            ImGui::TextWrapped("%s", sender.error().c_str());
+            ImGui::PopStyleColor();
+            break;
         case State::Idle:
             break;
+        }
+        const std::string sealWhy = haveSessionChosen() ? launcher::sealProblem(sessions[size_t(chosen)]) : std::string();
+        if (!sealWhy.empty() && state == State::Idle)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, kRed);
+            ImGui::TextWrapped("The chosen session: %s. Only logs the game wrote, unchanged, can be sent.", sealWhy.c_str());
+            ImGui::PopStyleColor();
         }
 
         const bool haveSession = !sessions.empty() && chosen >= 0 && chosen < int(sessions.size());
         size_t letters = 0;
         for (char c : text)
             letters += std::isspace(static_cast<unsigned char>(c)) ? 0u : 1u;
-        const bool canSend = haveSession && letters >= 10 && !sending && state != State::Sent;
+        const bool canSend = haveSession && sealWhy.empty() && letters >= 10 && !sending && state != State::Sent;
         if (bigButton(relay ? "Send" : "Save the report", canSend, 200.0f))
         {
             launcher::ReportInput in;
@@ -290,7 +311,7 @@ struct ReportWindow
             in.launcherVersion = std::string(LAUNCHER_VERSION) + ", " + s.channel + " channel";
             sender.start(in);
         }
-        if (haveSession && letters < 10 && !sending)
+        if (haveSession && sealWhy.empty() && letters < 10 && !sending)
         {
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
@@ -328,7 +349,8 @@ struct ReportWindow
 // Without the window: ben10_launcher --setup <disc.iso> [--channel development]
 // does what the Install button does, printing the log, and exits with 0 when
 // the game is built; --check only detects; --play starts the game (for a
-// shortcut); --update does what "Update now" does. For scripts and tests.
+// shortcut) and waits for it, to seal its log; --update does what "Update
+// now" does. For scripts and tests.
 int runWithoutWindow(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -399,6 +421,10 @@ int runWithoutWindow(int argc, char **argv)
             return 1;
         }
         const bool started = setup.play();
+        drain();
+        // Waits for the game, to seal its log when it ends (log_seal.h).
+        while (started && setup.snapshot().running)
+            SDL_Delay(1000);
         drain();
         return started ? 0 : 1;
     }
@@ -485,6 +511,7 @@ int main(int argc, char **argv)
     bool showLog = false;
 
     bool done = false;
+    bool waitForGame = false;
     while (!done)
     {
         SDL_Event e;
@@ -495,8 +522,25 @@ int main(int argc, char **argv)
             {
                 ImGui_ImplSDL3_ProcessEvent(&e);
                 if (e.type == SDL_EVENT_QUIT || (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(window)))
-                    done = true;
+                {
+                    // Closed while the game runs: the launcher stays, without
+                    // its window, until the game ends, to seal the session's
+                    // log for bug reports (log_seal.h); then it quits.
+                    if (setup.sessionToSeal() && setup.snapshot().running)
+                    {
+                        SDL_HideWindow(window);
+                        waitForGame = true;
+                    }
+                    else
+                        done = true;
+                }
             } while (SDL_PollEvent(&e));
+        }
+        if (waitForGame)
+        {
+            if (!setup.snapshot().running) // the snapshot seals the log
+                done = true;
+            continue;
         }
         {
             std::lock_guard<std::mutex> lock(g_pickedMutex);

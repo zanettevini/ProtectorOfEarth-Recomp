@@ -12,6 +12,7 @@ machine from their own disc and starts it.
 | `src/process.h`, `process.cpp` | runs git, winget, CMake and the game (Windows and POSIX) |
 | `src/sha1.h` | SHA-1 of the executable, to recognise the supported disc (USA 1.01) |
 | `src/report.h`, `report.cpp` | "Report a bug": the game's sessions from `logs/` (when, how long, version, levels, problems seen in the log), and a report sent with curl to the bug report relay (`tools/report-relay`), which posts it to the project's private Discord channel |
+| `src/log_seal.h`, `log_seal.cpp`, `sha256.h` | the seal on each finished log (HMAC-SHA-256 with a per-install key, `seal.key`): written when a game session ends (the launcher stays without its window until the game closes) and with `setup.log`; a log without a valid seal is not sent |
 | `REPORT_URL.txt` | the relay's address, built in (the first `https://` line); without one, reports are only saved in `reports/` |
 | `README.txt` | the player's instructions, zipped with the release |
 | `cmake/mingw-w64.cmake` | a toolchain file to build the Windows launcher on Linux |

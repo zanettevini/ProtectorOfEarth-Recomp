@@ -12,6 +12,7 @@
 //                    link to ../game (the recompiler reads game/SLUS_216.61)
 //   logs/            one log per game session
 //   reports/         the bug reports the player made, as sent (report.h)
+//   seal.key         the key of the logs' seals (log_seal.h)
 //   ben10_poe.ini    the game's settings (BEN10_SETTINGS)
 //   launcher.ini     what the launcher remembers (disc image, channel, build)
 //
@@ -100,6 +101,9 @@ public:
     // Windows' 260-character path limit: deeper install folders can break
     // the build (dependencies hold paths of about 200 characters).
     static constexpr size_t kLongRootWarning = 50;
+    // The game's log of the session that runs, sealed when the game ends
+    // (log_seal.h). Empty when no session runs.
+    bool sessionToSeal();
     std::string savesFolder() const;
     std::string logsFolder() const;
     std::string reportsFolder() const; // bug reports as sent (report.h)
@@ -132,6 +136,8 @@ private:
     std::string buildFolder() const;
     std::string executablePath() const;
     void loadState();
+    std::mutex m_sealMutex;
+    std::string m_gameLog; // the running session's log, to seal when it ends
     void saveState();
 
     // Written only by the worker (setRootFolder), while busy; the window's

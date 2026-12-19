@@ -1,6 +1,7 @@
 // setup.cpp: see setup.h.
 
 #include "setup.h"
+#include "log_seal.h"
 
 #include "iso9660.h"
 #include "sha1.h"
@@ -267,6 +268,19 @@ int Setup::run(const Command &cmd, const std::function<void(const std::string &)
 Setup::Snapshot Setup::snapshot()
 {
     const bool running = m_game.alive();
+    if (!running)
+    {
+        // The session ended (also after a crash): its log is sealed, so a
+        // bug report can tell it was not changed afterwards (log_seal.h).
+        std::string log;
+        {
+            std::lock_guard<std::mutex> lock(m_sealMutex);
+            log.swap(m_gameLog);
+        }
+        if (!log.empty())
+            this->log(sealLog(m_root, log) ? "== The game ended; its log is sealed for bug reports"
+                                           : "note: could not seal the game's log " + log);
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
     m_snap.running = running;
     return m_snap;
@@ -1272,9 +1286,16 @@ void Setup::installAll()
                      std::lock_guard<std::mutex> lock(m_mutex);
                      lines = m_log;
                  }
-                 std::ofstream f(pathFromUtf8(m_root) / "logs" / "setup.log");
-                 for (const std::string &l : lines)
-                     f << l << "\n";
+                 const fs::path file = pathFromUtf8(m_root) / "logs" / "setup.log";
+                 {
+                     std::ofstream f(file);
+                     // The first line tells the bug report relay what this
+                     // file is (tools/report-relay).
+                     f << "[launcher] Protector of Earth Recomp launcher " << LAUNCHER_VERSION << " setup log\n";
+                     for (const std::string &l : lines)
+                         f << l << "\n";
+                 }
+                 sealLog(m_root, utf8(file)); // for bug reports (log_seal.h)
              };
              if (!s.discReady)
              {
@@ -1405,6 +1426,12 @@ const char *const kFirstSettings =
     "# Wait for the display's refresh (on by default; 0: lower latency, may tear).\n"
     "# vsync = 0\n";
 
+bool Setup::sessionToSeal()
+{
+    std::lock_guard<std::mutex> lock(m_sealMutex);
+    return !m_gameLog.empty();
+}
+
 bool Setup::play()
 {
     if (m_game.alive())
@@ -1422,12 +1449,15 @@ bool Setup::play()
     std::error_code ec;
     std::vector<fs::path> old;
     for (const auto &e : fs::directory_iterator(root / "logs", ec))
-        if (e.path().filename().string().rfind("game-", 0) == 0)
+        if (e.path().filename().string().rfind("game-", 0) == 0 && e.path().extension() == ".log")
             old.push_back(e.path());
     std::sort(old.begin(), old.end());
     while (old.size() >= 10)
     {
+        fs::path seal = old.front();
+        seal += ".seal";
         fs::remove(old.front(), ec);
+        fs::remove(seal, ec);
         old.erase(old.begin());
     }
     char stamp[32];
@@ -1441,6 +1471,10 @@ bool Setup::play()
     {
         fail(m_game.error());
         return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_sealMutex);
+        m_gameLog = logFile;
     }
     log("== The game started; its log: " + logFile);
     return true;

@@ -420,7 +420,24 @@ Each decision: what, why, alternatives, and status
   leaves the computer, the player's user folder in the texts becomes
   `%USERPROFILE%`. The window says what is sent. Nothing from the game
   disc is sent. Each report stays in the install folder's `reports/`.
+- **Only unchanged logs, only text** (2026-12-19, the maintainer: no use
+  of reports to send malware):
+  - The launcher seals each log when the game's session ends (and
+    `setup.log` when it writes it): HMAC-SHA-256 with a key made once per
+    install. A log without a valid seal (changed afterwards, or never
+    sealed) is not sent.
+  - The relay accepts only UTF-8 text without control characters, from a
+    session named as the launcher names logs, that starts as a game or
+    setup log does. Settings that do not read as an ini file are dropped.
+    The files' names in Discord are the relay's own.
+  - The seal stops edits after the fact and stray files. It cannot stop
+    someone who rewrites the seal with their own install's key: the
+    launcher is open source and runs on their computer. The relay's text
+    check does not depend on the launcher, and it is what keeps programs
+    out.
 - **Instead of**: public GitHub issues filled in by the player (needs a
   GitHub account and a manual upload, and logs become public); a Discord
   webhook in the launcher itself (the launcher is open source: anyone
-  could flood or delete the webhook).
+  could flood or delete the webhook); a signing key built into release
+  launchers (it can be read out of the program, so it would only look
+  safer).

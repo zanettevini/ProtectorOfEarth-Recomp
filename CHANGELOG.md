@@ -49,7 +49,8 @@ in the download.
 - **Report a bug** in the launcher: choose a game session (its levels and
   any freeze or error seen in its log are listed), say what happened, and
   the report reaches the project privately with that session's log (your
-  user folder's name removed). A copy stays in `reports/`.
+  user folder's name removed). Only logs as the game wrote them can be
+  sent, and only as text. A copy stays in `reports/`.
 
 ### Known issues
 

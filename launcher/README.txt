@@ -61,6 +61,9 @@ that session's log, your settings and your Windows version. Your user
 folder in them is replaced by %USERPROFILE%, and nothing from the game
 disc is sent. A copy of each report stays in the "reports" folder. If
 sending fails, send that folder's files by hand.
+Only logs as the game wrote them can be sent: when a session ends the
+launcher seals its log (closing the launcher while you play only hides
+it until the game closes). A log changed afterwards cannot be sent.
 If the setup itself failed, send logs\setup.log with a description here:
 https://github.com/zanettevini/ProtectorOfEarth-Recomp/issues
 

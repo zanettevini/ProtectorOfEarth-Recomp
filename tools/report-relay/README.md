@@ -12,7 +12,14 @@ passing it on:
 
 - the launcher's header;
 - a description of at least 10 characters;
-- a log;
+- a log that is UTF-8 text with no control characters (a program's bytes
+  never pass), from a session named as the launcher names logs, starting
+  as a game log (`[version] Protector of Earth Recomp ...`) or the
+  launcher's `setup.log` does; the launcher's own check, a seal showing
+  the log unchanged since the game wrote it (`launcher/src/log_seal.h`),
+  is reported as `sealed=yes`;
+- settings that read as an ini file, or they are left out; the files'
+  names in Discord are the relay's own;
 - at most 25 MB;
 - at most 3 reports a minute from one address;
 - the player's text cannot ping anyone (`allowed_mentions` is empty).
@@ -68,6 +75,9 @@ requests into `Request` objects for `fetch()`, with a second server
 standing in for Discord, is enough. The relay was tested that way:
 
 - reports without the header or with a short description are refused;
+- a program's bytes, invalid UTF-8, a script posing as a log, a wrong
+  session name or a missing `sealed=yes` are refused; a settings file
+  that is not an ini file is left out;
 - a small log arrives as `.txt`, with the settings file;
 - a 9 MB log arrives gzip-compressed;
 - a 20 MB log that does not compress is cut to its start and end and
