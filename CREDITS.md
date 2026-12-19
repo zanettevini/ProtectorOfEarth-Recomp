@@ -16,6 +16,11 @@ affiliated with or endorsed by any of them. The screenshots in
 game's own content as run by this port; that content is their work, not
 this project's.
 
+## Art
+
+The launcher's icon (`assets/icons/`) and the starfield in its window
+(drawn by `launcher/src/ui.cpp` at run time) are the project's own work.
+
 ## Software the port is built on
 
 | Project | Used for | License |

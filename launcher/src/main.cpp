@@ -55,6 +55,11 @@
 #define LAUNCHER_REPORT_URL "" // REPORT_URL.txt (CMakeLists.txt)
 #endif
 
+// The window's icon: 128 x 128 RGBA (assets/icons/launcher-128.rgba, built
+// in by launcher/cmake/embed_files.cmake).
+extern const unsigned char kWindowIcon128[];
+extern const unsigned int kWindowIcon128_size;
+
 namespace
 {
 using launcher::Setup;
@@ -1117,6 +1122,14 @@ int main(int argc, char **argv)
         return 1;
     }
     SDL_SetWindowMinimumSize(window, int(960 * scale), int(600 * scale));
+    // The planet icon for the title bar and the taskbar (Windows also has it
+    // in the .exe, launcher.rc; Linux only gets it this way).
+    if (kWindowIcon128_size == 128u * 128u * 4u)
+        if (SDL_Surface *icon = SDL_CreateSurfaceFrom(128, 128, SDL_PIXELFORMAT_RGBA32, const_cast<unsigned char *>(kWindowIcon128), 128 * 4))
+        {
+            SDL_SetWindowIcon(window, icon);
+            SDL_DestroySurface(icon);
+        }
 #ifdef _WIN32
     // Windows' own title bar, dark (Windows 10 20H1 and later) and in the
     // rail's colour (Windows 11; older versions ignore the attribute).

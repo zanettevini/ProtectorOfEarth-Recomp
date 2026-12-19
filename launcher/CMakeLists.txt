@@ -52,7 +52,8 @@ set(LAUNCHER_FONTS "${CMAKE_CURRENT_SOURCE_DIR}/../assets/fonts")
 launcher_embed_files("${CMAKE_CURRENT_BINARY_DIR}/embedded_fonts.cpp"
     kFontInterRegular   "${LAUNCHER_FONTS}/inter/Inter-Regular.ttf"
     kFontInterSemiBold  "${LAUNCHER_FONTS}/inter/Inter-SemiBold.ttf"
-    kFontSpaceGrotesk   "${LAUNCHER_FONTS}/space-grotesk/SpaceGrotesk-Bold.ttf")
+    kFontSpaceGrotesk   "${LAUNCHER_FONTS}/space-grotesk/SpaceGrotesk-Bold.ttf"
+    kWindowIcon128      "${CMAKE_CURRENT_SOURCE_DIR}/../assets/icons/launcher-128.rgba")
 add_executable(ben10_launcher WIN32
     src/main.cpp
     src/ui.cpp
@@ -91,6 +92,10 @@ if(LAUNCHER_PREVIEW)
 endif()
 target_link_libraries(ben10_launcher PRIVATE SDL3::SDL3-static)
 if(WIN32)
+    # The .exe's icon (launcher.rc, assets/icons/launcher.ico).
+    enable_language(RC)
+    target_sources(ben10_launcher PRIVATE launcher.rc)
+    set_property(SOURCE launcher.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../assets/icons/launcher.ico")
     target_link_libraries(ben10_launcher PRIVATE shell32 bcrypt dwmapi)
     if(MINGW)
         # No MinGW runtime DLLs next to the launcher.

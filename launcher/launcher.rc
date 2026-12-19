@@ -1,0 +1,6 @@
+// launcher.rc: the Windows resources of ben10_launcher.exe.
+// The icon Explorer, the taskbar and shortcuts show: a green planet with a
+// ring, the project's own drawing (assets/icons/launcher-planet.svg, made
+// into launcher.ico by tools/launcher_icon/make_icon.py). SDL3 also uses
+// the first icon resource for the window's class.
+1 ICON "../assets/icons/launcher.ico"

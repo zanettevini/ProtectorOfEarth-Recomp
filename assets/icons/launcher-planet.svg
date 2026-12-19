@@ -1,0 +1,39 @@
+<!-- launcher-planet.svg: the launcher's icon, the project's own drawing (tools/launcher_icon/make_icon.py makes launcher.ico and launcher-128.rgba from it). -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1a10"/><stop offset="1" stop-color="#040705"/>
+    </linearGradient>
+    <radialGradient id="haze" cx="0.62" cy="0.38" r="0.6">
+      <stop offset="0" stop-color="#5fd83a" stop-opacity="0.30"/><stop offset="1" stop-color="#5fd83a" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="planet" cx="0.34" cy="0.30" r="0.85">
+      <stop offset="0" stop-color="#9cf06e"/><stop offset="0.35" stop-color="#4fb82e"/><stop offset="0.75" stop-color="#1d5a1a"/><stop offset="1" stop-color="#0a220c"/>
+    </radialGradient>
+    <clipPath id="ball"><circle cx="128" cy="128" r="70"/></clipPath>
+    <clipPath id="front"><rect x="0" y="128" width="256" height="128"/></clipPath>
+    <clipPath id="back"><rect x="0" y="0" width="256" height="128"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#haze)"/>
+  <rect x="8.5" y="8.5" width="239" height="239" rx="51.5" fill="none" stroke="#5fd83a" stroke-opacity="0.35"/>
+  <!-- stars -->
+  <g fill="#e9ffe0">
+    <circle cx="52" cy="58" r="2.6" fill-opacity="0.9"/><circle cx="200" cy="46" r="2" fill-opacity="0.7"/>
+    <circle cx="214" cy="196" r="2.4" fill-opacity="0.8"/><circle cx="44" cy="188" r="1.8" fill-opacity="0.6"/>
+    <circle cx="86" cy="34" r="1.5" fill-opacity="0.5"/><circle cx="228" cy="118" r="1.5" fill-opacity="0.5"/>
+  </g>
+  <g transform="rotate(-18 128 128)">
+    <!-- ring, back half -->
+    <ellipse cx="128" cy="128" rx="112" ry="28" fill="none" stroke="#5fd83a" stroke-opacity="0.55" stroke-width="9" clip-path="url(#back)"/>
+    <!-- planet -->
+    <circle cx="128" cy="128" r="70" fill="url(#planet)"/>
+    <g clip-path="url(#ball)" fill="none" stroke="#0e3a12" stroke-opacity="0.45" stroke-width="10" stroke-linecap="round">
+      <path d="M56 100 C96 88 150 112 200 96"/>
+      <path d="M56 140 C100 128 156 152 200 136"/>
+    </g>
+    <circle cx="128" cy="128" r="70" fill="none" stroke="#b8ff8e" stroke-opacity="0.35" stroke-width="2"/>
+    <!-- ring, front half -->
+    <ellipse cx="128" cy="128" rx="112" ry="28" fill="none" stroke="#7df04f" stroke-width="9" clip-path="url(#front)"/>
+  </g>
+</svg>

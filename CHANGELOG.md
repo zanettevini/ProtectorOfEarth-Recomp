@@ -53,6 +53,8 @@ in the download.
 - "Build again" deletes the old build completely on Windows: it used to
   stop at git's read-only files and leave broken copies of the fetched
   libraries, so the next build failed ("not a git repository").
+- The launcher has its own icon (a green planet with a ring) in Explorer,
+  the taskbar and its window.
 - **A new launcher window**: a side rail (Home, Settings, Report a bug),
   a banner with a starfield, a big PLAY button (INSTALL before the first
   build) with the version, the running task and Update now beside it, and

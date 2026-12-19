@@ -8,7 +8,8 @@ machine from their own disc and starts it.
 |---|---|
 | `src/main.cpp` | the window (SDL3's 2D renderer, Dear ImGui): a side rail with three pages, Home (a banner, PLAY or INSTALL with the version and the running task beside it, then three cards or the setup steps), Settings and Report a bug; and `--setup`/`--check`/`--play` without a window |
 | `src/ui.h`, `ui.cpp` | the window's look: the dark palette with a green accent, the built-in fonts (`assets/fonts`: Inter and Space Grotesk, SIL Open Font License), the banner's starfield computed at run time from a fixed seed, the rail's icons drawn as lines, the buttons and cards |
-| `cmake/embed_files.cmake` | builds the fonts into the executable (one file, nothing next to it) |
+| `cmake/embed_files.cmake` | builds the fonts and the window's icon into the executable (one file, nothing next to it) |
+| `launcher.rc` | the .exe's icon on Windows (`assets/icons/launcher.ico`, the project's own drawing; `tools/launcher_icon/make_icon.py` makes it from the SVG) |
 | `src/setup.h`, `setup.cpp` | the work, on a worker thread: the disc, the build tools, the source, the build, the game; the install folder's layout is in `setup.h` |
 | `src/iso9660.h`, `iso9660.cpp` | reads the disc image's files without mounting it |
 | `src/process.h`, `process.cpp` | runs git, winget, CMake and the game (Windows and POSIX) |
