@@ -7,12 +7,6 @@ name = "poe-report-relay"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 
-# 3 reports a minute per address (the key is the sender's IP). namespace_id
-# is any number unique within the Cloudflare account.
-[[ratelimits]]
-name = "REPORT_LIMITER"
-namespace_id = "4701"
-
-  [ratelimits.simple]
-  limit = 3
-  period = 60
+# The limit of 3 reports a minute per address is in src/index.js
+# (allowed()): with Workers' Rate Limiting binding the live Worker failed
+# every report (src/index.js says more).

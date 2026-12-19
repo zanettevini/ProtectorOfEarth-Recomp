@@ -21,13 +21,16 @@ passing it on:
 - settings that read as an ini file, or they are left out; the files'
   names in Discord are the relay's own;
 - at most 25 MB;
-- at most 3 reports a minute from one address;
+- at most 3 reports a minute from one address (counted in the Worker's
+  memory, so roughly; with the Rate Limiting binding used first, the live
+  Worker failed every report with "Callback returned incorrect type;
+  expected 'Promise'");
 - the player's text cannot ping anyone (`allowed_mentions` is empty).
 
 | File | What |
 |---|---|
 | `src/index.js` | the Worker: checks a report and posts it to Discord as an embed (description, levels, problems seen in the log, versions, system, contact) with the log and the settings as files; a log over 7 MB goes gzip-compressed |
-| `wrangler.toml` | the Worker's settings for Wrangler, Cloudflare's command-line tool: name, entry point, rate limit |
+| `wrangler.toml` | the Worker's settings for Wrangler, Cloudflare's command-line tool: name, entry point |
 
 ## Setting it up (once)
 
@@ -65,7 +68,10 @@ and a Discord server where you can manage channels.
    Earlier launchers save reports in the install folder's `reports/`.
 
 Changing the webhook later takes only step 4 again; launchers need no
-change. The Worker's own log (failed posts to Discord) is in Cloudflare's
+change. A new `src/index.js` goes live with `npx wrangler deploy` again
+(the secret stays). `npx wrangler tail` shows each report's steps live
+("report: received", "checked", "posting to Discord", "Discord
+answered ...") and any exception. The Worker's own log (failed posts to Discord) is in Cloudflare's
 dashboard, under *Workers & Pages*, the Worker, *Logs*.
 
 ## Testing it without Cloudflare

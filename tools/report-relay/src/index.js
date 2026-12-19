@@ -26,8 +26,8 @@
 // "error": "..."} with an HTTP error code. The id is also in the Discord
 // message, so a player can name their report.
 //
-// Limits: 25 MB a request; 3 reports a minute per address (the
-// REPORT_LIMITER binding, wrangler.toml). Discord takes files of 8 MB on a
+// Limits: 25 MB a request; 3 reports a minute per address (allowed()
+// below). Discord takes files of 8 MB on a
 // server without boosts, so a log over 7 MB is sent gzip-compressed, and a
 // compressed log still over 7.5 MB keeps its start and end (at most the
 // first 2 MB and the last 12 MB, less until it fits).
@@ -136,16 +136,41 @@ async function logAttachment(file, session) {
   return { name: name + ".gz", bytes: packed, note };
 }
 
+// At most 3 reports a minute from one address. The counts live in this
+// Worker instance's memory: Cloudflare runs several instances, so this is a
+// rough limit, enough against a launcher (or a script) sending in a loop.
+// (Workers' Rate Limiting binding was used first. The live Worker failed
+// every report with "Callback returned incorrect type; expected
+// 'Promise'", an exception thrown outside this code's try/catch, while the
+// same code ran fine under `wrangler dev`; the binding is the one part
+// that behaves differently there, so it was taken out.)
+const RATE_LIMIT = 3;
+const RATE_PERIOD_MS = 60 * 1000;
+const recent = new Map(); // address -> times of its last reports (ms)
+
+function allowed(address) {
+  const now = Date.now();
+  const times = (recent.get(address) || []).filter((t) => now - t < RATE_PERIOD_MS);
+  if (times.length >= RATE_LIMIT) {
+    recent.set(address, times);
+    return false;
+  }
+  times.push(now);
+  recent.set(address, times);
+  // Forget idle addresses now and then, so the map stays small.
+  if (recent.size > 1000)
+    for (const [key, value] of recent) if (value.every((t) => now - t >= RATE_PERIOD_MS)) recent.delete(key);
+  return true;
+}
+
 async function handleReport(request, env) {
   if (request.headers.get("x-poe-report") !== "1") return reply(400, { ok: false, error: "not a launcher report" });
   const length = Number(request.headers.get("content-length") || "0");
   if (length > MAX_REQUEST_BYTES) return reply(413, { ok: false, error: "the report is larger than 25 MB" });
 
   const address = request.headers.get("cf-connecting-ip") || "unknown";
-  if (env.REPORT_LIMITER) {
-    const { success } = await env.REPORT_LIMITER.limit({ key: address });
-    if (!success) return reply(429, { ok: false, error: "too many reports: wait a minute and try again" });
-  }
+  if (!allowed(address)) return reply(429, { ok: false, error: "too many reports: wait a minute and try again" });
+  console.log("report: received");
 
   let form;
   try {
@@ -169,6 +194,7 @@ async function handleReport(request, env) {
   const contact = field(form, "contact", 200);
   const settings = form.get("settings");
 
+  console.log(`report: checked (${session}, ${log.size} bytes)`);
   const attachment = await logAttachment(log, session);
   const files = [attachment];
   if (settings instanceof File && settings.size > 0 && settings.size < 256 * 1024) {
@@ -206,7 +232,9 @@ async function handleReport(request, env) {
   out.append("payload_json", JSON.stringify(message));
   files.forEach((f, i) => out.append(`files[${i}]`, new Blob([f.bytes]), f.name));
 
+  console.log(`report ${id}: posting to Discord`);
   const sent = await fetch(env.DISCORD_WEBHOOK_URL, { method: "POST", body: out });
+  console.log(`report ${id}: Discord answered ${sent.status}`);
   if (!sent.ok) {
     console.log(`Discord answered ${sent.status}: ${(await sent.text()).slice(0, 500)}`);
     return reply(502, { ok: false, error: `Discord refused the report (${sent.status})` });
