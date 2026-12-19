@@ -1,3 +1,4 @@
 # The address the launcher's "Report a bug" posts to: the bug report relay
 # (tools/report-relay), ending in /report. Built into the launcher; with no
 # address here, reports are only saved in the install folder's reports/.
+https://poe-report-relay.protectorrecomp.workers.dev/report

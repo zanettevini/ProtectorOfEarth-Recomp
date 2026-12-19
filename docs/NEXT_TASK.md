@@ -19,10 +19,9 @@ B27/B29/B30 and the playthrough logs (B30, the Hoover Dam HUD and pause
 menu, is fixed on Linux by patch 0114: DMA chains are no longer cut at
 4096 tags, findings/60; B29, the scenery that vanished in Crater Lake and
 the third level, is open: check first whether a chain was cut there); then VERSION.txt to 0.1.0, the tag
-v0.1.0, the draft release checked and published. Before the release: the
-bug report relay published by the maintainer (`tools/report-relay/README.md`)
-and its address in `launcher/REPORT_URL.txt` (D21), then one report sent
-from the Windows launcher. **Now (Windows,
+v0.1.0, the draft release checked and published. Before the release: one
+report sent from the Windows launcher (the bug report relay is published,
+its address is in `launcher/REPORT_URL.txt`, D21). **Now (Windows,
 findings/61):** Mount Rushmore again with the same profile
 (`BEN10_PROFILE`) to measure the VU0 call changes (rounding through
 MXCSR, patch 0115) and to check the new 60/30 switch (patch 0116); the
