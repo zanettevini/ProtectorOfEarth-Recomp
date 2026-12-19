@@ -3,9 +3,18 @@
 // Protector of Earth Recomp is built on the player's own machine from their
 // own disc: no release carries the game's code. This window walks a player
 // through it (choose the disc image, install the build tools, download and
-// build the source) and then starts the game, updates it and opens its
-// saves and logs. The work itself is in setup.cpp, on a worker thread; this
-// file only draws (SDL3's 2D renderer and Dear ImGui) and forwards clicks.
+// build the source) and then starts the game, updates it, opens its saves and
+// logs and sends bug reports. The work itself is in setup.cpp, on a worker
+// thread; this file only draws (SDL3's 2D renderer and Dear ImGui) and
+// forwards clicks.
+//
+// The window (the design canvas's "option B"): a side rail on the left with
+// three pages, Home, Settings and Report a bug. Home has a banner (a starfield
+// computed at run time, ui.cpp), the PLAY button (INSTALL before the game is
+// built) with the version and the running task beside it, and three cards:
+// this version, the last session, the folders. Before the install the cards
+// are the setup steps and the install folder. The colours, fonts and widgets
+// are in ui.h.
 //
 // The game's own options stay inside the game (PC Settings in its menus);
 // the launcher has none of them.
@@ -13,6 +22,7 @@
 #include "process.h"
 #include "report.h"
 #include "setup.h"
+#include "ui.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -23,13 +33,16 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dwmapi.h>
 #endif
 #include <mutex>
 #include <string>
@@ -69,162 +82,671 @@ void SDLCALL onFolderPicked(void *, const char *const *files, int)
     }
 }
 
-const ImVec4 kGreen(0.36f, 0.85f, 0.42f, 1.0f);
-const ImVec4 kRed(0.95f, 0.38f, 0.35f, 1.0f);
-const ImVec4 kGrey(0.62f, 0.64f, 0.68f, 1.0f);
-const ImVec4 kAccent(0.42f, 0.85f, 0.25f, 1.0f); // Omnitrix green
+const char *const kDot = " \xC2\xB7 "; // " · " (U+00B7, in the built-in fonts)
 
-// A status dot and a line of text.
-void statusLine(bool ok, const char *title, const std::string &detail)
+enum class Page
 {
-    ImDrawList *dl = ImGui::GetWindowDrawList();
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    const float r = ImGui::GetTextLineHeight() * 0.32f;
-    dl->AddCircleFilled(ImVec2(p.x + r + 2.0f, p.y + ImGui::GetTextLineHeight() * 0.5f), r,
-                        ImGui::GetColorU32(ok ? kGreen : kRed));
-    ImGui::Dummy(ImVec2(r * 2.0f + 8.0f, 0.0f));
-    ImGui::SameLine();
-    ImGui::TextUnformatted(title);
-    if (!detail.empty())
+    Home,
+    Settings,
+    Report,
+};
+
+// "Version 0.1.0 · Release" / "Development · main".
+std::string versionLine(const Setup::Snapshot &s)
+{
+    if (s.channel == "release")
     {
-        ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
-        ImGui::TextWrapped("%s", detail.c_str());
-        ImGui::PopStyleColor();
+        std::string v = s.wantedRef;
+        if (!v.empty() && v[0] == 'v')
+            v.erase(0, 1);
+        return v.empty() ? std::string("Release") : "Version " + v + kDot + "Release";
     }
+    return std::string("Development") + kDot + (s.wantedRef.empty() ? std::string("main") : s.wantedRef);
 }
 
-bool bigButton(const char *label, bool enabled, float width = 0.0f)
+// Everything the window keeps between frames.
+struct Window
 {
-    ImGui::BeginDisabled(!enabled);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.16f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.27f, 0.68f, 0.21f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.17f, 0.45f, 0.13f, 1.0f));
-    const bool pressed = ImGui::Button(label, ImVec2(width, ImGui::GetFrameHeight() * 1.8f));
-    ImGui::PopStyleColor(3);
-    ImGui::EndDisabled();
-    return pressed;
-}
+    Setup &setup;
+    SDL_Window *window = nullptr;
+    SDL_Renderer *renderer = nullptr;
+    ui::Fonts fonts;
+    float k = 1.0f; // layout units -> pixels (the display's content scale)
 
-void applyStyle()
-{
-    ImGuiStyle &s = ImGui::GetStyle();
-    ImGui::StyleColorsDark(&s);
-    s.WindowRounding = 0.0f;
-    s.FrameRounding = 6.0f;
-    s.ChildRounding = 8.0f;
-    s.GrabRounding = 6.0f;
-    s.FramePadding = ImVec2(12.0f, 7.0f);
-    s.ItemSpacing = ImVec2(10.0f, 9.0f);
-    ImVec4 *c = s.Colors;
-    c[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.08f, 0.09f, 1.0f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.11f, 0.12f, 0.14f, 1.0f);
-    c[ImGuiCol_Button] = ImVec4(0.20f, 0.22f, 0.25f, 1.0f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.28f, 0.31f, 0.35f, 1.0f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.16f, 0.18f, 0.20f, 1.0f);
-    c[ImGuiCol_PlotHistogram] = kAccent;
-    c[ImGuiCol_Header] = ImVec4(0.18f, 0.20f, 0.22f, 1.0f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.24f, 0.27f, 0.30f, 1.0f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.15f, 0.16f, 0.18f, 1.0f);
-}
+    Page page = Page::Home;
 
-// A font the system has (the default ImGui font is small and has no
-// accented letters for folder names).
-void loadFont(float size)
-{
-    ImGuiIO &io = ImGui::GetIO();
-    const char *candidates[] = {
-#ifdef _WIN32
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf",
-#else
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-#endif
-    };
-    for (const char *f : candidates)
-        if (std::filesystem::exists(f) && io.Fonts->AddFontFromFileTTF(f, size))
-            return;
-    ImFontConfig cfg;
-    cfg.SizePixels = size;
-    io.Fonts->AddFontDefault(&cfg);
-}
-// "Report a bug" (report.h): the player picks a session, says what
-// happened, and the report goes to the project's relay.
-struct ReportWindow
-{
+    // The setup's log ("Details").
+    std::vector<std::string> logLines;
+    size_t logIndex = 0;
+    bool showLog = false;
+
+    // The game sessions (logs folder), for the "Last session" card and the
+    // report page; read again when a game session ends or the folder changes.
     std::vector<launcher::Session> sessions;
+    bool wasRunning = false;
+    std::string sessionsRoot;
+
+    // The banner's starfield, made again when the banner's size changes.
+    SDL_Texture *sky = nullptr;
+    int skyW = 0, skyH = 0;
+
+    // Report a bug.
     int chosen = 0;
     std::string text;
     std::string contact;
     bool includeSettings = true;
     launcher::ReportSender sender;
 
-    bool haveSessionChosen() const { return chosen >= 0 && chosen < int(sessions.size()); }
+    explicit Window(Setup &s) : setup(s) {}
 
-    void open(Setup &setup)
+    float u(float units) const { return units * k; }
+
+    void readSessions()
     {
         sessions = launcher::listSessions(setup.logsFolder());
-        chosen = 0;
-        sender.reset();
-        ImGui::OpenPopup("Report a bug");
+#ifdef LAUNCHER_PREVIEW
+        previewSessions();
+#endif
     }
 
-    void draw(Setup &setup, const Setup::Snapshot &s)
+    const launcher::Session *lastGameSession() const
     {
-        const ImGuiViewport *vp = ImGui::GetMainViewport();
-        ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x * 0.9f, vp->WorkSize.y * 0.9f));
-        ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
-                                ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        if (!ImGui::BeginPopupModal("Report a bug", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize))
-            return;
+        for (const launcher::Session &x : sessions)
+            if (!x.setupLog)
+                return &x;
+        return nullptr;
+    }
+
+    void openReport(int index)
+    {
+        readSessions();
+        chosen = std::clamp(index, 0, std::max(0, int(sessions.size()) - 1));
+        sender.reset();
+        page = Page::Report;
+    }
+
+    // ---- Pieces ------------------------------------------------------------
+
+    // A page title in the title font.
+    void pageTitle(const char *title)
+    {
+        ImGui::PushFont(fonts.title, 30.0f);
+        ImGui::TextUnformatted(title);
+        ImGui::PopFont();
+    }
+
+    // A thin progress bar: `progress` 0..1, or < 0 for "working".
+    void progressBar(float progress, float width)
+    {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float h = u(6.0f);
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + h), ui::rgb(30, 37, 33), h * 0.5f);
+        const ImU32 fill = ImGui::GetColorU32(ui::kAccent);
+        if (progress >= 0.0f)
+            dl->AddRectFilled(p, ImVec2(p.x + width * std::clamp(progress, 0.02f, 1.0f), p.y + h), fill, h * 0.5f);
+        else
+        {
+            // A segment sliding along.
+            const float t = float(SDL_GetTicks() % 1600) / 1600.0f;
+            const float a = std::max(0.0f, t * 1.3f - 0.3f) * width, b = std::min(1.0f, t * 1.3f) * width;
+            dl->AddRectFilled(ImVec2(p.x + a, p.y), ImVec2(p.x + b, p.y + h), fill, h * 0.5f);
+        }
+        ImGui::Dummy(ImVec2(width, h));
+    }
+
+    // A status dot, a title and a detail (the setup steps).
+    void stepLine(bool ok, const char *title, const std::string &detail)
+    {
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float r = u(5.0f);
+        const ImVec2 c(p.x + r + u(1.0f), p.y + ImGui::GetFrameHeight() * 0.5f);
+        if (ok)
+            dl->AddCircleFilled(c, r, ImGui::GetColorU32(ui::kAccent));
+        else
+            dl->AddCircle(c, r, ImGui::GetColorU32(ui::kMuted), 0, u(1.5f));
+        ImGui::Dummy(ImVec2(r * 2.0f + u(8.0f), ImGui::GetFrameHeight()));
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushFont(fonts.strong, 0.0f);
+        ImGui::TextUnformatted(title);
+        ImGui::PopFont();
+        if (!detail.empty())
+        {
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Text, ok ? ui::kMuted : ui::kText);
+            ImGui::TextUnformatted(detail.c_str());
+            ImGui::PopStyleColor();
+        }
+    }
+
+    // A button at the right end of the current line.
+    bool rightButton(const char *label, bool enabled, float width)
+    {
+        ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - width);
+        return ui::button(label, enabled, width);
+    }
+
+    // ---- The side rail -------------------------------------------------------
+    void rail(const ImVec2 origin, float height)
+    {
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        const float w = u(76.0f);
+        dl->AddRectFilled(origin, ImVec2(origin.x + w, origin.y + height), ImGui::GetColorU32(ui::kRailBg));
+        dl->AddLine(ImVec2(origin.x + w - 1.0f, origin.y), ImVec2(origin.x + w - 1.0f, origin.y + height),
+                    ui::rgb(26, 31, 28));
+        const float size = u(48.0f);
+        const float x = origin.x + (w - size) * 0.5f;
+        ImGui::SetCursorScreenPos(ImVec2(x, origin.y + u(24.0f)));
+        if (ui::railButton("##home", "Home", page == Page::Home, size, ui::iconHome))
+            page = Page::Home;
+        ImGui::SetCursorScreenPos(ImVec2(x, origin.y + u(80.0f)));
+        if (ui::railButton("##settings", "Settings", page == Page::Settings, size, ui::iconSettings))
+            page = Page::Settings;
+        ImGui::SetCursorScreenPos(ImVec2(x, origin.y + height - u(24.0f) - size));
+        if (ui::railButton("##report", "Report a bug", page == Page::Report, size, ui::iconBug) && page != Page::Report)
+            openReport(0);
+    }
+
+    // ---- Home ------------------------------------------------------------------
+
+    // The banner: the starfield, a line above the title, the title and a line
+    // below it.
+    void banner(float height, bool ready)
+    {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float width = ImGui::GetContentRegionAvail().x;
+        const ImVec2 end(p.x + width, p.y + height);
+        const ImVec2 fb = ImGui::GetIO().DisplayFramebufferScale;
+        const int pw = int(std::lround(width * fb.x)), ph = int(std::lround(height * fb.y));
+        if (pw != skyW || ph != skyH)
+        {
+            if (sky)
+                SDL_DestroyTexture(sky);
+            sky = ui::makeStarfield(renderer, pw, ph);
+            skyW = pw;
+            skyH = ph;
+        }
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        const float round = u(14.0f);
+        if (sky)
+            dl->AddImageRounded(ImTextureRef(ImTextureID(intptr_t(sky))), p, end, ImVec2(0, 0), ImVec2(1, 1),
+                                IM_COL32_WHITE, round);
+        else
+            dl->AddRectFilled(p, end, ui::rgb(5, 10, 7), round);
+        dl->AddRect(p, end, ImGui::GetColorU32(ui::kBorder), round);
+
+        const std::string eyebrowText = std::string("NATIVE PC PORT") + kDot + "PLAYSTATION 2";
+        const char *title = "Protector of Earth";
+        const char *line = ready ? "Recompiled from your own disc and built on this PC."
+                                 : "Built on this PC from your own disc: the first time takes 20 to 60 minutes "
+                                   "and about 20 GB.";
+        const float eyebrowSize = u(12.5f), titleSize = u(ready ? 54.0f : 46.0f), lineSize = u(15.0f);
+        const float pad = u(40.0f);
+        float y = end.y - pad - lineSize;
+        dl->AddText(fonts.body, lineSize, ImVec2(p.x + pad, y), ImGui::GetColorU32(ui::rgbv(190, 200, 194)), line);
+        y -= titleSize * 1.12f;
+        dl->AddText(fonts.title, titleSize, ImVec2(p.x + pad - u(2.0f), y), ImGui::GetColorU32(ui::kText), title);
+        y -= eyebrowSize + u(8.0f);
+        dl->AddText(fonts.strong, eyebrowSize, ImVec2(p.x + pad, y), ImGui::GetColorU32(ui::kAccent), eyebrowText.c_str());
+        ImGui::Dummy(ImVec2(width, height));
+    }
+
+    // PLAY or INSTALL, what is happening beside it, and a button on the right.
+    void actionRow(const Setup::Snapshot &s, bool ready)
+    {
+        const float rowH = u(58.0f);
+        const ImVec2 start = ImGui::GetCursorScreenPos();
+        const float width = ImGui::GetContentRegionAvail().x;
+        const bool canInstall = !s.busy && (s.discReady || !s.discPath.empty());
+        if (ready)
+        {
+            if (ui::primaryButton(s.running ? "RUNNING" : "PLAY", ImVec2(u(240.0f), rowH), !s.running && !s.busy,
+                                  !s.running, fonts))
+                setup.play();
+        }
+        else if (ui::primaryButton("INSTALL", ImVec2(u(240.0f), rowH), canInstall, false, fonts))
+        {
+            setup.installAll();
+            showLog = true;
+        }
+
+        // The button on the right, if any.
+        const char *right = nullptr;
+        int rightAction = 0;
+        if (s.busy)
+            right = "Cancel", rightAction = 1;
+        else if (!s.error.empty())
+            right = showLog ? "Hide details" : "Details", rightAction = 2;
+        else if (ready && !s.updateNote.empty())
+            right = s.updateIsLauncher ? "Releases page" : "Update now", rightAction = s.updateIsLauncher ? 3 : 4;
+        const float rightW = right ? ImGui::CalcTextSize(right).x + ImGui::GetStyle().FramePadding.x * 2.0f + u(8.0f) : 0.0f;
+
+        // The text between them.
+        const float textX = start.x + u(240.0f) + u(18.0f);
+        const float textW = width - u(240.0f) - u(18.0f) - (right ? rightW + u(18.0f) : 0.0f);
+        std::string first, second;
+        ImVec4 secondCol = ui::kMuted;
+        bool bar = false;
+        if (s.busy)
+        {
+            first = s.task.empty() ? "Working..." : s.task;
+            bar = true;
+        }
+        else if (!s.error.empty())
+        {
+            first = "Something went wrong";
+            second = s.error;
+            secondCol = ui::kRed;
+        }
+        else if (ready)
+        {
+            first = versionLine(s);
+            if (s.running)
+                second = "The game is running.", secondCol = ui::kAccent;
+            else if (!s.updateNote.empty())
+                second = s.updateNote, secondCol = ui::kAmber;
+            else
+                second = std::string("Launcher ") + LAUNCHER_VERSION;
+        }
+        else
+        {
+            first = !s.discReady && s.discPath.empty() ? "Choose your disc image to begin" : "Ready to install";
+            second = !s.discReady && s.discPath.empty() ? "Step 1 below: your game disc as a .iso image."
+                                                        : "Every missing step below, in order.";
+        }
+        ImGui::PushClipRect(ImVec2(textX, start.y), ImVec2(textX + std::max(0.0f, textW), start.y + rowH), true);
+        const float lineH = ImGui::GetTextLineHeight();
+        const float blockH = lineH + u(4.0f) + (bar ? u(6.0f) : lineH);
+        ImGui::SetCursorScreenPos(ImVec2(textX, start.y + (rowH - blockH) * 0.5f));
+        ImGui::PushFont(fonts.strong, 0.0f);
+        ImGui::TextUnformatted(first.c_str());
+        ImGui::PopFont();
+        ImGui::SetCursorScreenPos(ImVec2(textX, ImGui::GetCursorScreenPos().y - ImGui::GetStyle().ItemSpacing.y + u(4.0f)));
+        if (bar)
+            progressBar(s.progress, std::min(textW, u(420.0f)));
+        else
+        {
+            ImGui::PushFont(nullptr, 13.5f);
+            ImGui::PushStyleColor(ImGuiCol_Text, secondCol);
+            ImGui::TextUnformatted(second.c_str());
+            if (!second.empty() && ImGui::CalcTextSize(second.c_str()).x > textW && ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", second.c_str());
+            ImGui::PopStyleColor();
+            ImGui::PopFont();
+        }
+        ImGui::PopClipRect();
+
+        if (right)
+        {
+            ImGui::SetCursorScreenPos(ImVec2(start.x + width - rightW, start.y + (rowH - ImGui::GetFrameHeight() * 1.25f) * 0.5f));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, ImGui::GetStyle().FramePadding.y * 1.6f));
+            if (ui::button(right, true, rightW))
+            {
+                if (rightAction == 1)
+                    setup.cancel();
+                else if (rightAction == 2)
+                    showLog = !showLog;
+                else if (rightAction == 3)
+                    launcher::openWithSystem(launcher::kReleasesUrl);
+                else if (rightAction == 4)
+                {
+                    setup.update();
+                    showLog = true;
+                }
+            }
+            ImGui::PopStyleVar();
+        }
+        ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + rowH));
+        ImGui::Dummy(ImVec2(width, 0.0f));
+    }
+
+    // The setup's log, over the cards ("Details").
+    void detailsCard(ImVec2 size)
+    {
+        ui::beginCard("##details", size, k);
+        ui::cardLabel("DETAILS", fonts);
+        const float bw = u(90.0f);
+        ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - bw * 2.0f - ImGui::GetStyle().ItemSpacing.x);
+        if (ui::button("Copy", true, bw))
+        {
+            std::string all;
+            for (const std::string &l : logLines)
+                all += l + "\n";
+            SDL_SetClipboardText(all.c_str());
+        }
+        ImGui::SameLine();
+        if (ui::button("Hide", true, bw))
+            showLog = false;
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::rgbv(10, 13, 11));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(u(10.0f), u(8.0f)));
+        ImGui::BeginChild("##log", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                          ImGuiWindowFlags_HorizontalScrollbar);
+        ImGui::PushFont(nullptr, 13.5f);
+        ImGuiListClipper clip;
+        clip.Begin(int(logLines.size()));
+        while (clip.Step())
+            for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i)
+            {
+                const std::string &l = logLines[size_t(i)];
+                const bool bad = l.rfind("FAILED", 0) == 0 || l.find(": error") != std::string::npos ||
+                                 l.find("error:") != std::string::npos;
+                const bool step = l.rfind("==", 0) == 0;
+                ImGui::PushStyleColor(ImGuiCol_Text, bad ? ui::kRed : step ? ui::kAccent : ui::kMuted);
+                ImGui::TextUnformatted(l.c_str());
+                ImGui::PopStyleColor();
+            }
+        ImGui::PopFont();
+        // Follow new lines while the view is at the bottom.
+        if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4.0f)
+            ImGui::SetScrollHereY(1.0f);
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+        ui::endCard();
+    }
+
+    // The three cards under PLAY.
+    void readyCards(const Setup::Snapshot &s, float height)
+    {
+        const float gap = u(18.0f);
+        const float w = (ImGui::GetContentRegionAvail().x - gap * 2.0f) / 3.0f;
+
+        ui::beginCard("##version", ImVec2(w, height), k);
+        ui::cardLabel("THIS VERSION", fonts);
+        ImGui::PushFont(fonts.strong, 0.0f);
+        ImGui::TextUnformatted(versionLine(s).c_str());
+        ImGui::PopFont();
+        ui::mutedText(std::string("Launcher ") + LAUNCHER_VERSION + kDot +
+                      (s.channel == "release" ? "Release channel" : "Development channel"));
+        ui::mutedText("Graphics, controls and frame rate are in the game: PC Settings, in its menus.");
+        ui::endCard();
+
+        ImGui::SameLine(0.0f, gap);
+        ui::beginCard("##session", ImVec2(w, height), k);
+        ui::cardLabel("LAST SESSION", fonts);
+        if (const launcher::Session *last = lastGameSession())
+        {
+            ImGui::PushFont(fonts.strong, 0.0f);
+            ImGui::TextUnformatted((last->started + kDot + launcher::durationText(last->seconds)).c_str());
+            ImGui::PopFont();
+            const std::string levels = launcher::levelsText(*last, 5);
+            ui::mutedText(levels.empty() ? std::string("No level opened") : levels);
+            if (!last->problems.empty())
+            {
+                std::string p = "Seen in the log:";
+                for (const std::string &x : last->problems)
+                    p += " " + x;
+                ui::colouredText(ui::kRed, p);
+                if (ui::button("Report it"))
+                    openReport(int(last - sessions.data()));
+            }
+        }
+        else
+            ui::mutedText("No game session yet. Each time the game runs it writes a log; the last one shows here.");
+        ui::endCard();
+
+        ImGui::SameLine(0.0f, gap);
+        ui::beginCard("##folders", ImVec2(w, height), k);
+        ui::cardLabel("FOLDERS", fonts);
+        const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (ui::button("Saves", true, bw))
+            launcher::openWithSystem(setup.savesFolder());
+        ImGui::SameLine();
+        if (ui::button("Logs", true, bw))
+            launcher::openWithSystem(setup.logsFolder());
+        ui::mutedText("Your saves, and each session's log.");
+        ui::endCard();
+    }
+
+    // Before the install: the steps, and the install folder.
+    void setupCards(const Setup::Snapshot &s, float height)
+    {
+        const float gap = u(18.0f);
+        const float avail = ImGui::GetContentRegionAvail().x;
+        const float left = std::floor((avail - gap) * 0.6f);
+        const float bw = u(150.0f);
+
+        ui::beginCard("##steps", ImVec2(left, height), k, true);
+        ui::cardLabel("SETUP", fonts);
+        stepLine(s.discReady, "Your game disc",
+                 s.discReady ? "ready" : s.discPath.empty() ? "USA (SLUS-21661), as a .iso" : s.discPath);
+        if (rightButton("Choose .iso...", !s.busy, bw))
+        {
+            const SDL_DialogFileFilter filter{"PS2 disc image (*.iso)", "iso"};
+            SDL_ShowOpenFileDialog(onIsoPicked, nullptr, window, &filter, 1, nullptr, false);
+        }
+        stepLine(s.toolsReady, "Build tools", s.toolsReady ? "installed" : "to install");
+        if (!s.toolsReady && s.canInstallTools && rightButton("Install them", !s.busy, bw))
+        {
+            setup.installTools();
+            showLog = true;
+        }
+        if (!s.toolsReady)
+        {
+            ImGui::Indent(u(26.0f));
+            ImGui::PushFont(nullptr, 13.5f);
+            for (const launcher::Tool &t : s.tools)
+                ui::colouredText(t.path.empty() ? ui::kRed : ui::kMuted, t.name + ": " + t.detail);
+            ImGui::PopFont();
+            ImGui::Unindent(u(26.0f));
+        }
+        stepLine(s.sourceReady, "The source",
+                 (s.sourceReady ? "" : "to download: ") + (s.wantedRef.empty() ? std::string("the newest release") : s.wantedRef));
+        stepLine(s.built, "The game", s.built ? "built" : "to build");
+        ui::endCard();
+
+        ImGui::SameLine(0.0f, gap);
+        ui::beginCard("##folder", ImVec2(avail - left - gap, height), k, true);
+        installFolder(s, true);
+        ui::endCard();
+    }
+
+    // The install folder, its free space and a button to choose another
+    // (Home before the install; Settings after).
+    void installFolder(const Setup::Snapshot &s, bool beforeInstall)
+    {
+        ui::cardLabel("INSTALL FOLDER", fonts);
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::kText);
+        ImGui::TextWrapped("%s", s.root.c_str());
+        ImGui::PopStyleColor();
+        if (ui::button("Change...", !s.busy && !s.running))
+            SDL_ShowOpenFolderDialog(onFolderPicked, nullptr, window, s.root.c_str(), false);
+        ImGui::SameLine();
+        std::error_code ec;
+        if (ui::button("Open", std::filesystem::exists(launcher::pathFromUtf8(s.root), ec)))
+            launcher::openWithSystem(s.root);
+        if (s.freeGb >= 0.0)
+        {
+            const bool low = beforeInstall && s.freeGb < 20.0;
+            char t[96];
+            std::snprintf(t, sizeof t, "%.0f GB free there%s", s.freeGb, low ? ": the first install needs about 20 GB" : "");
+            ui::colouredText(low ? ui::kRed : ui::kMuted, t);
+        }
+#ifdef _WIN32
+        if (s.root.size() > Setup::kLongRootWarning)
+            ui::colouredText(ui::kRed, "This path is long: the build can fail on Windows' path length limit. A short "
+                                       "folder such as C:\\Games\\Ben10 is safer.");
+#endif
+        ui::mutedText(beforeInstall ? "The game, its source and its build go here; the launcher can stay anywhere."
+                                    : "Choosing another folder moves nothing: the launcher uses what is there. To "
+                                      "move this install, move its folder and choose it here.");
+    }
+
+    void home(const Setup::Snapshot &s, bool ready)
+    {
+        const float availH = ImGui::GetContentRegionAvail().y;
+        const float gap = u(18.0f), row = u(58.0f);
+        const float cards = ready ? u(176.0f) : std::max(u(260.0f), availH * 0.5f);
+        const float bannerH = std::max(u(170.0f), availH - row - cards - gap * 2.0f);
+        banner(bannerH, ready);
+        ImGui::Dummy(ImVec2(0.0f, gap - ImGui::GetStyle().ItemSpacing.y * 2.0f));
+        actionRow(s, ready);
+        ImGui::Dummy(ImVec2(0.0f, gap - ImGui::GetStyle().ItemSpacing.y * 2.0f));
+        const float rest = ImGui::GetContentRegionAvail().y;
+        if (showLog)
+            detailsCard(ImVec2(0.0f, rest));
+        else if (ready)
+            readyCards(s, rest);
+        else
+            setupCards(s, rest);
+    }
+
+    // ---- Settings ------------------------------------------------------------
+
+    void settings(const Setup::Snapshot &s)
+    {
+        pageTitle("Settings");
+        ImGui::Dummy(ImVec2(0.0f, u(4.0f)));
+        const float gap = u(18.0f);
+        const float noteH = u(52.0f);
+        const float w = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
+        const float h = std::max(u(170.0f), (ImGui::GetContentRegionAvail().y - noteH - gap * 2.0f - u(30.0f)) * 0.5f);
+
+        ui::beginCard("##folder", ImVec2(w, h), k, true);
+        installFolder(s, false);
+        ui::endCard();
+
+        ImGui::SameLine(0.0f, gap);
+        ui::beginCard("##channel", ImVec2(w, h), k, true);
+        ui::cardLabel("CHANNEL", fonts);
+        ui::mutedText("Release is tested. Development has the newest changes and can break more often.");
+        int channel = s.channel == "release" ? 0 : 1;
+        const char *const labels[] = {"Release", "Development"};
+        if (ui::segmented("##channel", channel, labels, 2, !s.busy && !s.running))
+            setup.setChannel(channel == 0 ? "release" : "development");
+        ui::endCard();
+
+        ImGui::Dummy(ImVec2(0.0f, gap - ImGui::GetStyle().ItemSpacing.y * 2.0f));
+        ui::beginCard("##updates", ImVec2(w, h), k, true);
+        ui::cardLabel("UPDATES", fonts);
+        if (!s.updateNote.empty())
+            ui::colouredText(ui::kAmber, s.updateNote);
+        else
+            ui::mutedText("No newer version found for " + versionLine(s) + ". The launcher checks when it starts.");
+        if (ui::button("Check now", !s.busy))
+            setup.refresh();
+        ImGui::SameLine();
+        if (ui::button("Build again", !s.busy && !s.running))
+        {
+            setup.rebuild();
+            showLog = true;
+            page = Page::Home;
+        }
+        ImGui::SameLine();
+        if (ui::button("Show details"))
+        {
+            showLog = true;
+            page = Page::Home;
+        }
+        ui::endCard();
+
+        ImGui::SameLine(0.0f, gap);
+        ui::beginCard("##folders", ImVec2(w, h), k, true);
+        ui::cardLabel("FOLDERS", fonts);
+        ui::mutedText("Your saves, each session's log, and the bug reports you sent.");
+        if (ui::button("Saves"))
+            launcher::openWithSystem(setup.savesFolder());
+        ImGui::SameLine();
+        if (ui::button("Logs"))
+            launcher::openWithSystem(setup.logsFolder());
+        ImGui::SameLine();
+        if (ui::button("Reports"))
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(launcher::pathFromUtf8(setup.reportsFolder()), ec);
+            launcher::openWithSystem(setup.reportsFolder());
+        }
+        ui::endCard();
+
+        // The game's own options are in the game.
+        ImGui::Dummy(ImVec2(0.0f, gap - ImGui::GetStyle().ItemSpacing.y * 2.0f));
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float nw = ImGui::GetContentRegionAvail().x;
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p, ImVec2(p.x + nw, p.y + noteH), tint(kAccentRGB(0.06f)), u(10.0f));
+        dl->AddRect(p, ImVec2(p.x + nw, p.y + noteH), tint(kAccentRGB(0.28f)), u(10.0f));
+        ImGui::SetCursorScreenPos(ImVec2(p.x + u(20.0f), p.y + (noteH - ImGui::GetTextLineHeight()) * 0.5f));
+        ImGui::TextUnformatted("Graphics, controls and frame rate are set in the game itself:");
+        ImGui::SameLine(0.0f, u(4.0f));
+        ImGui::PushFont(fonts.strong, 0.0f);
+        ImGui::TextUnformatted("PC Settings");
+        ImGui::PopFont();
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::TextUnformatted(", in the pause and options menus.");
+        ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + noteH + u(12.0f)));
+        ImGui::PushFont(nullptr, 13.0f);
+        ui::mutedText(std::string("Launcher ") + LAUNCHER_VERSION);
+        ImGui::PopFont();
+    }
+
+    // Helper for the green tints: the accent's r, g, b and an alpha.
+    struct Tint
+    {
+        int r, g, b;
+        float a;
+    };
+    static Tint kAccentRGB(float a) { return {ui::kAccentR, ui::kAccentG, ui::kAccentB, a}; }
+    static ImU32 tint(const Tint &t) { return ui::rgb(t.r, t.g, t.b, t.a); }
+
+    // ---- Report a bug (report.h) ------------------------------------------------
+    // The player picks a session, says what happened, and the report goes to
+    // the project's relay.
+
+    bool haveSessionChosen() const { return chosen >= 0 && chosen < int(sessions.size()); }
+
+    void report(const Setup::Snapshot &s)
+    {
         using State = launcher::ReportSender::State;
         const State state = sender.state();
         const bool sending = state == State::Sending;
         const bool relay = std::string(LAUNCHER_REPORT_URL).size() > 0;
 
-        ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
-        ImGui::TextWrapped("Choose the session where the problem happened and tell what you saw. %s",
-                           relay ? "The report goes to the project's private Discord channel."
-                                 : "This launcher has no report server built in: the report is saved in a folder "
-                                   "for you to send by hand.");
-        ImGui::PopStyleColor();
+        pageTitle("Report a bug");
+        ui::mutedText(std::string("Choose the session where the problem happened and tell what you saw. ") +
+                      (relay ? "The report goes to the project's private Discord channel."
+                             : "This launcher has no report server built in: the report is saved in a folder for "
+                               "you to send by hand."));
+        ImGui::Dummy(ImVec2(0.0f, u(2.0f)));
 
         // The form scrolls; the status line and the buttons stay below it.
-        const float footer = ImGui::GetFrameHeight() * 1.8f + ImGui::GetTextLineHeightWithSpacing() * 2.6f +
-                             ImGui::GetStyle().ItemSpacing.y * 2.0f;
-        ImGui::BeginChild("##form", ImVec2(0, -footer));
+        const float footer = u(46.0f) + ImGui::GetTextLineHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 2.0f;
+        ui::beginCard("##form", ImVec2(0, -footer), k, true);
         if (sessions.empty())
-        {
-            ImGui::Spacing();
-            ImGui::TextWrapped("No game session yet: each time the game is played, it writes a log here. Play until "
-                               "the problem happens, close the game, then come back.");
-        }
+            ui::mutedText("No game session yet: each time the game is played, it writes a log here. Play until the "
+                          "problem happens, close the game, then come back.");
         else
         {
-            ImGui::TextUnformatted("1. The session");
-            const float listHeight = ImGui::GetTextLineHeightWithSpacing() * 2.3f * float(std::min<size_t>(sessions.size(), 5));
-            ImGui::BeginChild("##sessions", ImVec2(0, listHeight + ImGui::GetStyle().WindowPadding.y * 2.0f), ImGuiChildFlags_Borders);
+            ui::cardLabel("1. THE SESSION", fonts);
+            const float rowH = ImGui::GetTextLineHeightWithSpacing() * 2.1f;
+            const float listH = rowH * float(std::min<size_t>(sessions.size(), 4)) + u(12.0f);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::rgbv(10, 13, 11));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(u(6.0f), u(6.0f)));
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, u(8.0f));
+            ImGui::BeginChild("##sessions", ImVec2(0, listH), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
             for (int i = 0; i < int(sessions.size()); ++i)
             {
                 const launcher::Session &ss = sessions[size_t(i)];
                 ImGui::PushID(i);
-                const std::string title = ss.setupLog ? ss.started + "   " + launcher::levelsText(ss)
-                                                      : ss.started + "   " + launcher::durationText(ss.seconds) + "   " + launcher::levelsText(ss);
-                if (ImGui::Selectable("##pick", chosen == i, ImGuiSelectableFlags_None,
-                                      ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 2.0f)))
+                const std::string title = ss.setupLog ? ss.started + kDot + "Install and build log"
+                                                      : ss.started + kDot + launcher::durationText(ss.seconds) + kDot +
+                                                            launcher::levelsText(ss);
+                if (ImGui::Selectable("##pick", chosen == i, ImGuiSelectableFlags_None, ImVec2(0, rowH - ImGui::GetStyle().ItemSpacing.y)))
                     chosen = i;
-                ImGui::SameLine(ImGui::GetStyle().ItemSpacing.x);
+                ImGui::SameLine(u(12.0f));
                 ImGui::BeginGroup();
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + u(3.0f));
+                ImGui::PushFont(fonts.strong, 0.0f);
                 ImGui::TextUnformatted(title.c_str());
-                ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
-                ImGui::TextUnformatted(ss.version.empty() ? ss.fileName.c_str() : ss.version.c_str());
-                ImGui::PopStyleColor();
+                ImGui::PopFont();
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() - u(8.0f));
+                ImGui::PushFont(nullptr, 13.0f);
+                ImGui::TextColored(ui::kMuted, "%s", ss.version.empty() ? ss.fileName.c_str() : ss.version.c_str());
                 if (ss.seal != launcher::SealState::Valid)
                 {
                     ImGui::SameLine();
-                    ImGui::TextColored(ss.seal == launcher::SealState::Changed ? kRed : kGrey, "%s",
+                    ImGui::TextColored(ss.seal == launcher::SealState::Changed ? ui::kRed : ui::kMuted, "%s",
                                        ss.seal == launcher::SealState::Changed ? "changed after the session: cannot be sent"
                                                                                : "not sealed: cannot be sent");
                 }
@@ -234,71 +756,68 @@ struct ReportWindow
                     for (const std::string &x : ss.problems)
                         p += " " + x;
                     ImGui::SameLine();
-                    ImGui::TextColored(kRed, "%s", p.c_str());
+                    ImGui::TextColored(ui::kRed, "%s", p.c_str());
                 }
+                ImGui::PopFont();
                 ImGui::EndGroup();
                 ImGui::PopID();
             }
             ImGui::EndChild();
-
-            ImGui::TextUnformatted("2. What happened");
-            ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
-            ImGui::TextWrapped("What you were doing, what you expected and what happened instead. The level and the "
-                               "moment help (\"the boss fight at Hoover Dam, after the second phase\").");
+            ImGui::PopStyleVar(2);
             ImGui::PopStyleColor();
+
+            ImGui::Dummy(ImVec2(0.0f, u(4.0f)));
+            ui::cardLabel("2. WHAT HAPPENED", fonts);
+            ui::mutedText("What you were doing, what you expected and what happened instead. The level and the "
+                          "moment help (\"the boss fight at the dam, after the second phase\").");
             ImGui::BeginDisabled(sending);
             ImGui::InputTextMultiline("##text", &text, ImVec2(-1.0f, ImGui::GetTextLineHeight() * 5.5f));
             ImGui::SetNextItemWidth(-1.0f);
             ImGui::InputTextWithHint("##contact", "Contact (optional): your Discord name or e-mail, for an answer", &contact);
             ImGui::Checkbox("Include my settings (ben10_poe.ini)", &includeSettings);
             ImGui::EndDisabled();
-            ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
-            ImGui::TextWrapped("Sent: this session's log, your text, %sthe game's, the launcher's and Windows' versions. "
-                               "Your user folder in them is replaced by %%USERPROFILE%%. Nothing from the game disc.",
-                               includeSettings ? "your settings, " : "");
-            ImGui::PopStyleColor();
+            ImGui::PushFont(nullptr, 13.5f);
+            ui::mutedText(std::string("Sent: this session's log, your text, ") + (includeSettings ? "your settings, " : "") +
+                          "the game's, the launcher's and Windows' versions. Your user folder in them is replaced by "
+                          "%USERPROFILE%. Nothing from the game disc.");
+            ImGui::PopFont();
         }
-        ImGui::EndChild();
+        ui::endCard();
 
         // Status of the last report.
         switch (state)
         {
         case State::Sending:
-            ImGui::TextColored(kAccent, "Sending...");
+            ui::colouredText(ui::kAccent, "Sending...");
             break;
         case State::Sent:
-            ImGui::TextColored(kGreen, "Sent, thank you! Report %s: mention it if you talk about this bug.", sender.id().c_str());
+            ui::colouredText(ui::kAccent, "Sent, thank you! Report " + sender.id() + ": mention it if you talk about this bug.");
             break;
         case State::Saved:
-            ImGui::TextColored(kAccent, "Saved. Send the folder's files to the project (Discord or GitHub).");
+            ui::colouredText(ui::kAmber, "Saved. Send the folder's files to the project (Discord or GitHub).");
             break;
         case State::Failed:
-            ImGui::PushStyleColor(ImGuiCol_Text, kRed);
-            ImGui::TextWrapped("%s The report is saved in a folder: you can send its files by hand.", sender.error().c_str());
-            ImGui::PopStyleColor();
+            ui::colouredText(ui::kRed, sender.error() + " The report is saved in a folder: you can send its files by hand.");
             break;
         case State::Refused:
-            ImGui::PushStyleColor(ImGuiCol_Text, kRed);
-            ImGui::TextWrapped("%s", sender.error().c_str());
-            ImGui::PopStyleColor();
+            ui::colouredText(ui::kRed, sender.error());
             break;
         case State::Idle:
             break;
         }
         const std::string sealWhy = haveSessionChosen() ? launcher::sealProblem(sessions[size_t(chosen)]) : std::string();
-        if (!sealWhy.empty() && state == State::Idle)
-        {
-            ImGui::PushStyleColor(ImGuiCol_Text, kRed);
-            ImGui::TextWrapped("The chosen session: %s. Only logs the game wrote, unchanged, can be sent.", sealWhy.c_str());
-            ImGui::PopStyleColor();
-        }
-
-        const bool haveSession = !sessions.empty() && chosen >= 0 && chosen < int(sessions.size());
         size_t letters = 0;
         for (char c : text)
             letters += std::isspace(static_cast<unsigned char>(c)) ? 0u : 1u;
-        const bool canSend = haveSession && sealWhy.empty() && letters >= 10 && !sending && state != State::Sent;
-        if (bigButton(relay ? "Send" : "Save the report", canSend, 200.0f))
+        if (!sealWhy.empty() && state == State::Idle)
+            ui::colouredText(ui::kRed, "The chosen session: " + sealWhy + ". Only logs the game wrote, unchanged, can be sent.");
+        else if (haveSessionChosen() && letters < 10 && state == State::Idle)
+            ui::mutedText("Write a few words about the problem first.");
+        else if (state == State::Idle)
+            ImGui::NewLine();
+
+        const bool canSend = haveSessionChosen() && sealWhy.empty() && letters >= 10 && !sending && state != State::Sent;
+        if (ui::primaryButton(relay ? "SEND" : "SAVE THE REPORT", ImVec2(u(220.0f), u(46.0f)), canSend, false, fonts))
         {
             launcher::ReportInput in;
             in.endpoint = LAUNCHER_REPORT_URL;
@@ -311,37 +830,159 @@ struct ReportWindow
             in.launcherVersion = std::string(LAUNCHER_VERSION) + ", " + s.channel + " channel";
             sender.start(in);
         }
-        if (haveSession && sealWhy.empty() && letters < 10 && !sending)
-        {
-            ImGui::SameLine();
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(kGrey, "Write a few words about the problem first.");
-        }
         const bool saved = state == State::Saved || state == State::Failed;
-        const float buttonWidth = 160.0f;
-        ImGui::SameLine();
-        ImGui::SetCursorPosX(ImGui::GetWindowContentRegionMax().x - (buttonWidth + ImGui::GetStyle().ItemSpacing.x) * (saved ? 3.0f : 2.0f));
-        ImGui::BeginDisabled(!haveSession);
-        if (ImGui::Button("Open this log", ImVec2(buttonWidth, 0)) && haveSession)
+        const float bw = u(150.0f);
+        const float rowY = ImGui::GetItemRectMin().y + (u(46.0f) - ImGui::GetFrameHeight()) * 0.5f;
+        float x = ImGui::GetWindowContentRegionMax().x - (bw + ImGui::GetStyle().ItemSpacing.x) * (saved ? 3.0f : 2.0f) +
+                  ImGui::GetStyle().ItemSpacing.x;
+        ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x + x, rowY));
+        if (ui::button("Open this log", haveSessionChosen(), bw) && haveSessionChosen())
             launcher::openWithSystem(sessions[size_t(chosen)].path);
-        ImGui::EndDisabled();
         if (saved)
         {
             ImGui::SameLine();
-            if (ImGui::Button("Open the folder", ImVec2(buttonWidth, 0)))
+            if (ui::button("Open the folder", true, bw))
                 launcher::openWithSystem(sender.folder());
         }
         ImGui::SameLine();
-        ImGui::BeginDisabled(sending);
-        if (ImGui::Button(state == State::Sent ? "Done" : "Close", ImVec2(buttonWidth, 0)))
+        if (ui::button(state == State::Sent ? "Done" : "Back", !sending, bw))
         {
             if (state == State::Sent)
                 text.clear();
             sender.reset();
-            ImGui::CloseCurrentPopup();
+            page = Page::Home;
         }
-        ImGui::EndDisabled();
-        ImGui::EndPopup();
+    }
+
+#ifdef LAUNCHER_PREVIEW
+    // Builds with -DLAUNCHER_PREVIEW=ON show made-up states for screenshots
+    // of the window without an install: BEN10_LAUNCHER_PREVIEW = ready, busy,
+    // error or setup; BEN10_LAUNCHER_PAGE = settings or report.
+    static const char *previewMode()
+    {
+        const char *m = std::getenv("BEN10_LAUNCHER_PREVIEW");
+        return m ? m : "";
+    }
+    void preview(Setup::Snapshot &s)
+    {
+        const std::string m = previewMode();
+        if (m.empty())
+            return;
+        s.channel = "release";
+        s.wantedRef = "v0.1.0";
+        s.root = "C:\\Users\\Player\\Games\\Protector of Earth Recomp";
+        s.freeGb = 412.0;
+        s.discReady = s.toolsReady = s.sourceReady = s.built = m != "setup";
+        s.busy = m == "busy";
+        s.error.clear();
+        s.updateNote.clear();
+        if (m == "ready")
+            s.updateNote = "Version 0.1.1 is out: Update now builds it (about 5 minutes).";
+        if (m == "busy")
+        {
+            s.task = "Building the game (1834 of 2410)";
+            s.progress = 0.76f;
+        }
+        if (m == "error")
+            s.error = "The build failed: see the details. The log is in logs\\setup.log.";
+        if (m == "setup")
+        {
+            s.discReady = true;
+            s.discPath = "D:\\Games\\PS2\\Ben 10 - Protector of Earth (USA).iso";
+            s.tools = {{"Git", "C:\\Program Files\\Git\\cmd\\git.exe", "found"},
+                       {"CMake", "", "not found: \"Install them\" installs it"},
+                       {"Ninja", "", "not found"},
+                       {"Clang", "", "not found"}};
+            s.canInstallTools = true;
+            s.toolsReady = false;
+            s.sourceReady = s.built = false;
+        }
+    }
+    void previewSessions()
+    {
+        if (std::string(previewMode()).empty() || !sessions.empty())
+            return;
+        launcher::Session a;
+        a.started = "2026-12-19 00:37";
+        a.seconds = 24 * 60 + 12;
+        a.version = "Protector of Earth Recomp 0.1.0 (a08536e)";
+        a.fileName = "game-20261219-003720.log";
+        a.levels = {"MAP", "LEVEL 4", "MAP"};
+        a.seal = launcher::SealState::Valid;
+        launcher::Session b = a;
+        b.started = "2026-12-18 21:05";
+        b.seconds = 51 * 60;
+        b.fileName = "game-20261218-210500.log";
+        b.levels = {"MAP", "LEVEL 2", "LEVEL 3"};
+        b.problems = {"freeze"};
+        launcher::Session c = a;
+        c.started = "2026-12-18 20:12";
+        c.setupLog = true;
+        c.fileName = "setup.log";
+        c.levels.clear();
+        sessions = {a, b, c};
+    }
+#endif
+
+    // ---- One frame -------------------------------------------------------------
+    void frame()
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_pickedMutex);
+            if (!g_picked.empty())
+            {
+                setup.useDisc(g_picked);
+                g_picked.clear();
+            }
+            if (!g_pickedFolder.empty())
+            {
+                setup.setRootFolder(g_pickedFolder);
+                g_pickedFolder.clear();
+            }
+        }
+        for (std::string &l : setup.logFrom(logIndex))
+            logLines.push_back(std::move(l));
+        if (logLines.size() > 20000)
+            logLines.erase(logLines.begin(), logLines.begin() + 5000);
+
+        Setup::Snapshot s = setup.snapshot();
+#ifdef LAUNCHER_PREVIEW
+        preview(s);
+#endif
+        const bool ready = s.discReady && s.toolsReady && s.sourceReady && s.built;
+        // The sessions again after a game session ended or the folder changed.
+        if ((wasRunning && !s.running) || sessionsRoot != s.root)
+        {
+            readSessions();
+            sessionsRoot = s.root;
+        }
+        wasRunning = s.running;
+
+        const ImGuiViewport *vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(vp->WorkPos);
+        ImGui::SetNextWindowSize(vp->WorkSize);
+        ImGui::Begin("##main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                            ImGuiWindowFlags_NoBringToFrontOnFocus);
+        rail(vp->WorkPos, vp->WorkSize.y);
+
+        const float left = u(76.0f) + u(28.0f);
+        ImGui::SetCursorScreenPos(ImVec2(vp->WorkPos.x + left, vp->WorkPos.y + u(24.0f)));
+        ImGui::BeginChild("##page", ImVec2(vp->WorkSize.x - left - u(28.0f), vp->WorkSize.y - u(48.0f)), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground);
+        switch (page)
+        {
+        case Page::Home:
+            home(s, ready);
+            break;
+        case Page::Settings:
+            settings(s);
+            break;
+        case Page::Report:
+            report(s);
+            break;
+        }
+        ImGui::EndChild();
+        ImGui::End();
     }
 };
 } // namespace
@@ -462,53 +1103,55 @@ int main(int argc, char **argv)
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Protector of Earth Recomp", SDL_GetError(), nullptr);
         return 1;
     }
-    const float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
-    SDL_Window *window = SDL_CreateWindow("Protector of Earth Recomp", int(960 * (scale > 0 ? scale : 1.0f)),
-                                          int(680 * (scale > 0 ? scale : 1.0f)), SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+    if (!(scale > 0.0f))
+        scale = 1.0f;
+    // 1120 x 680 units, as the design; hidden until the title bar is dark
+    // (no white flash on Windows).
+    SDL_Window *window = SDL_CreateWindow("Protector of Earth Recomp", int(1120 * scale), int(680 * scale),
+                                          SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
     SDL_Renderer *renderer = window ? SDL_CreateRenderer(window, nullptr) : nullptr;
     if (!renderer)
     {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Protector of Earth Recomp", SDL_GetError(), nullptr);
         return 1;
     }
+    SDL_SetWindowMinimumSize(window, int(960 * scale), int(600 * scale));
+#ifdef _WIN32
+    // Windows' own title bar, dark (Windows 10 20H1 and later) and in the
+    // rail's colour (Windows 11; older versions ignore the attribute).
+    if (HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr)))
+    {
+        const BOOL dark = TRUE;
+        DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
+        const COLORREF caption = RGB(7, 9, 8);
+        DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof caption);
+    }
+#endif
+    SDL_ShowWindow(window);
     SDL_SetRenderVSync(renderer, 1);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr; // nothing written next to the launcher
-    applyStyle();
-    ImGui::GetStyle().ScaleAllSizes(scale > 0 ? scale : 1.0f);
-    loadFont(18.0f * (scale > 0 ? scale : 1.0f));
-    ImFont *titleFont = nullptr;
-    {
-        // The same font, larger, for the title.
-        ImGuiIO &io = ImGui::GetIO();
-        const char *f =
-#ifdef _WIN32
-            "C:\\Windows\\Fonts\\segoeuib.ttf";
-#else
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
-#endif
-        const float size = 30.0f * (scale > 0 ? scale : 1.0f);
-        if (std::filesystem::exists(f))
-            titleFont = io.Fonts->AddFontFromFileTTF(f, size);
-        if (!titleFont)
-        {
-            ImFontConfig cfg;
-            cfg.SizePixels = size;
-            titleFont = io.Fonts->AddFontDefault(&cfg);
-        }
-    }
+    ui::applyStyle(scale);
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer3_Init(renderer);
 
     Setup setup;
-    ReportWindow report;
-    bool openReport = false;
-    std::vector<std::string> logLines;
-    size_t logIndex = 0;
-    bool scrollLog = true;
-    bool showLog = false;
+    Window w(setup);
+    w.window = window;
+    w.renderer = renderer;
+    w.k = scale;
+    w.fonts = ui::loadFonts(scale);
+#ifdef LAUNCHER_PREVIEW
+    if (const char *p = std::getenv("BEN10_LAUNCHER_PAGE"))
+        w.page = std::string(p) == "settings" ? Page::Settings : std::string(p) == "report" ? Page::Report : Page::Home;
+    if (w.page == Page::Report)
+        w.openReport(1);
+    if (const char *p = std::getenv("BEN10_LAUNCHER_PREVIEW"))
+        w.showLog = std::string(p) == "error";
+#endif
 
     bool done = false;
     bool waitForGame = false;
@@ -542,287 +1185,34 @@ int main(int argc, char **argv)
                 done = true;
             continue;
         }
-        {
-            std::lock_guard<std::mutex> lock(g_pickedMutex);
-            if (!g_picked.empty())
-            {
-                setup.useDisc(g_picked);
-                g_picked.clear();
-            }
-            if (!g_pickedFolder.empty())
-            {
-                setup.setRootFolder(g_pickedFolder);
-                g_pickedFolder.clear();
-                showLog = true;
-            }
-        }
-        for (std::string &l : setup.logFrom(logIndex))
-            logLines.push_back(std::move(l));
-        if (logLines.size() > 20000)
-            logLines.erase(logLines.begin(), logLines.begin() + 5000);
-
-        const Setup::Snapshot s = setup.snapshot();
-        const bool ready = s.discReady && s.toolsReady && s.sourceReady && s.built;
 
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
-        const ImGuiViewport *vp = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(vp->WorkPos);
-        ImGui::SetNextWindowSize(vp->WorkSize);
-        ImGui::Begin("##main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-
-        // ---- Title -------------------------------------------------------
-        if (titleFont)
-            ImGui::PushFont(titleFont, 0.0f);
-        ImGui::TextColored(kAccent, "Protector of Earth Recomp");
-        if (titleFont)
-            ImGui::PopFont();
-        ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
-        const std::string game = s.channel == "release" && !s.wantedRef.empty() ? ", game " + s.wantedRef : std::string();
-        ImGui::TextUnformatted("Ben 10: Protector of Earth (PS2), rebuilt as a native PC game from your own disc.");
-        ImGui::Text("Launcher %s, %s channel%s", LAUNCHER_VERSION, s.channel.c_str(), game.c_str());
-        ImGui::PopStyleColor();
-        if (!s.updateNote.empty())
-        {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.83f, 0.35f, 1.0f));
-            ImGui::TextWrapped("%s", s.updateNote.c_str());
-            ImGui::PopStyleColor();
-            ImGui::SameLine();
-            if (s.updateIsLauncher)
-            {
-                if (ImGui::SmallButton("Open the releases page"))
-                    launcher::openWithSystem(launcher::kReleasesUrl);
-            }
-            else if (ImGui::SmallButton("Update now"))
-            {
-                setup.update();
-                showLog = true;
-            }
-        }
-        ImGui::Separator();
-
-        const float logHeight = showLog ? vp->WorkSize.y * 0.32f : 0.0f;
-        const float footer = ImGui::GetFrameHeightWithSpacing() * (s.busy || !s.error.empty() ? 3.2f : 1.4f) + logHeight;
-        ImGui::BeginChild("##body", ImVec2(0, -footer), ImGuiChildFlags_None);
-
-        // The install folder, its free space, and a button to choose another.
-        const auto folderRow = [&](bool beforeInstall)
-        {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted("Install folder:");
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
-            ImGui::TextUnformatted(s.root.c_str());
-            ImGui::PopStyleColor();
-            ImGui::SameLine();
-            ImGui::BeginDisabled(s.busy || s.running);
-            if (ImGui::Button("Change..."))
-                SDL_ShowOpenFolderDialog(onFolderPicked, nullptr, window, s.root.c_str(), false);
-            ImGui::EndDisabled();
-            if (s.freeGb >= 0.0)
-            {
-                const bool low = beforeInstall && s.freeGb < 20.0;
-                ImGui::TextColored(low ? kRed : kGrey, "%.0f GB free there%s", s.freeGb,
-                                   low ? ": the first install needs about 20 GB" : "");
-            }
-#ifdef _WIN32
-            if (s.root.size() > Setup::kLongRootWarning)
-                ImGui::TextColored(kRed, "This folder's path is long: the build can fail on Windows' path length "
-                                         "limit. A short folder such as C:\\Games\\Ben10 is safer.");
-#endif
-            ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
-            ImGui::TextWrapped(beforeInstall
-                                   ? "The game, its source and its build go here; the launcher can stay anywhere."
-                                   : "Choosing another folder moves nothing: the launcher uses what is there (another "
-                                     "install, or a new one). To move this install, move its folder and choose it here.");
-            ImGui::PopStyleColor();
-        };
-
-        if (!ready)
-        {
-            // ---- Setup -------------------------------------------------------
-            ImGui::TextUnformatted("Setup");
-            ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
-            ImGui::TextWrapped("The game is built on this computer from your own copy of it: the first time takes about "
-                               "20 to 60 minutes and 20 GB of disk space (the build tools included).");
-            ImGui::PopStyleColor();
-            ImGui::Spacing();
-            folderRow(true);
-            ImGui::Spacing();
-
-            ImGui::BeginChild("##steps", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders);
-            statusLine(s.discReady, "1. Your game disc", s.discReady ? "ready" : s.discPath.empty() ? "Ben 10: Protector of Earth, USA (SLUS-21661), as a .iso image" : s.discPath);
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 160.0f);
-            ImGui::BeginDisabled(s.busy);
-            if (ImGui::Button("Choose .iso...", ImVec2(150.0f, 0)))
-            {
-                const SDL_DialogFileFilter filter{"PS2 disc image (*.iso)", "iso"};
-                SDL_ShowOpenFileDialog(onIsoPicked, nullptr, window, &filter, 1, nullptr, false);
-            }
-            ImGui::EndDisabled();
-
-            statusLine(s.toolsReady, "2. Build tools", s.toolsReady ? "installed" : "");
-            if (!s.toolsReady && s.canInstallTools)
-            {
-                ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 160.0f);
-                ImGui::BeginDisabled(s.busy);
-                if (ImGui::Button("Install them", ImVec2(150.0f, 0)))
-                {
-                    setup.installTools();
-                    showLog = true;
-                }
-                ImGui::EndDisabled();
-            }
-            ImGui::Indent(30.0f);
-            for (const launcher::Tool &t : s.toolsReady ? std::vector<launcher::Tool>{} : s.tools)
-            {
-                ImGui::PushStyleColor(ImGuiCol_Text, t.path.empty() ? kRed : kGrey);
-                ImGui::TextWrapped("%s: %s", t.name.c_str(), t.detail.c_str());
-                ImGui::PopStyleColor();
-            }
-            ImGui::Unindent(30.0f);
-            statusLine(s.sourceReady, "3. The source",
-                       (s.sourceReady ? "" : "to download: ") + (s.wantedRef.empty() ? std::string("the newest release") : s.wantedRef));
-            statusLine(s.built, "4. The game", s.built ? "built" : "to build");
-            ImGui::EndChild();
-            ImGui::Spacing();
-            const bool canStart = !s.busy && (s.discReady || !s.discPath.empty());
-            if (bigButton("Install", canStart, 220.0f))
-            {
-                setup.installAll();
-                showLog = true;
-            }
-            if (!s.discReady && s.discPath.empty())
-            {
-                ImGui::SameLine();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(kGrey, "Choose your disc image first.");
-            }
-        }
-        else
-        {
-            // ---- Ready -------------------------------------------------------
-            ImGui::Spacing();
-            if (bigButton(s.running ? "Running..." : "Play", !s.running && !s.busy, 260.0f))
-                setup.play();
-            ImGui::Spacing();
-            ImGui::BeginDisabled(s.busy);
-            if (ImGui::Button("Saves folder"))
-                launcher::openWithSystem(setup.savesFolder());
-            ImGui::SameLine();
-            if (ImGui::Button("Logs folder"))
-                launcher::openWithSystem(setup.logsFolder());
-            ImGui::SameLine();
-            if (ImGui::Button("Report a bug"))
-                openReport = true;
-            ImGui::SameLine();
-            if (ImGui::Button("Check for updates"))
-                setup.refresh();
-            ImGui::SameLine();
-            if (ImGui::Button("Build again"))
-            {
-                setup.rebuild();
-                showLog = true;
-            }
-            ImGui::EndDisabled();
-            ImGui::PushStyleColor(ImGuiCol_Text, kGrey);
-            ImGui::TextWrapped("The game's options are in the game: PC Settings, in the pause and options menus. Its "
-                               "saves are in the saves folder; each session's log in the logs folder. Something went "
-                               "wrong? \"Report a bug\" sends a session's log with your description.");
-            ImGui::PopStyleColor();
-        }
-
-        ImGui::Spacing();
-        if (ImGui::CollapsingHeader("Options"))
-        {
-            int channel = s.channel == "release" ? 0 : 1;
-            ImGui::BeginDisabled(s.busy);
-            ImGui::SetNextItemWidth(ImGui::CalcTextSize("Development (newest changes)").x + ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2.0f);
-            if (ImGui::Combo("Channel", &channel, "Release (tested)\0Development (newest changes)\0"))
-                setup.setChannel(channel == 0 ? "release" : "development");
-            ImGui::EndDisabled();
-            if (ready)
-            {
-                ImGui::Spacing();
-                folderRow(false);
-            }
-            else
-            {
-                // Reports of earlier sessions also while the game is not
-                // installed (a build that broke after an update).
-                ImGui::Spacing();
-                if (ImGui::Button("Report a bug"))
-                    openReport = true;
-            }
-        }
-        ImGui::EndChild();
-
-        // ---- Report a bug (a window over the rest) --------------------------------
-        if (openReport)
-        {
-            report.open(setup);
-            openReport = false;
-        }
-        report.draw(setup, s);
-
-        // ---- Footer: progress, errors, log -------------------------------------
-        if (s.busy)
-        {
-            ImGui::TextUnformatted(s.task.empty() ? "Working..." : s.task.c_str());
-            const float t = float(SDL_GetTicks() % 1500) / 1500.0f;
-            ImGui::ProgressBar(s.progress >= 0.0f ? s.progress : -t, ImVec2(-120.0f, 0.0f), s.progress >= 0.0f ? nullptr : "");
-            ImGui::SameLine();
-            if (ImGui::Button("Cancel", ImVec2(-1.0f, 0.0f)))
-                setup.cancel();
-        }
-        else if (!s.error.empty())
-        {
-            ImGui::PushStyleColor(ImGuiCol_Text, kRed);
-            ImGui::TextWrapped("%s", s.error.c_str());
-            ImGui::PopStyleColor();
-        }
-        if (ImGui::Button(showLog ? "Hide details" : "Show details"))
-            showLog = !showLog;
-        if (showLog)
-        {
-            ImGui::SameLine();
-            if (ImGui::Button("Copy"))
-            {
-                std::string all;
-                for (const std::string &l : logLines)
-                    all += l + "\n";
-                SDL_SetClipboardText(all.c_str());
-            }
-            ImGui::BeginChild("##log", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
-            ImGuiListClipper clip;
-            clip.Begin(int(logLines.size()));
-            while (clip.Step())
-                for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i)
-                {
-                    const std::string &l = logLines[size_t(i)];
-                    const bool bad = l.rfind("FAILED", 0) == 0 || l.find(": error") != std::string::npos ||
-                                     l.find("error:") != std::string::npos;
-                    const bool step = l.rfind("==", 0) == 0;
-                    ImGui::PushStyleColor(ImGuiCol_Text, bad ? kRed : step ? kAccent : kGrey);
-                    ImGui::TextUnformatted(l.c_str());
-                    ImGui::PopStyleColor();
-                }
-            // Follow new lines while the view is at the bottom.
-            if (scrollLog && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4.0f)
-                ImGui::SetScrollHereY(1.0f);
-            ImGui::EndChild();
-        }
-        ImGui::End();
-
+        w.frame();
         ImGui::Render();
         SDL_SetRenderScale(renderer, ImGui::GetIO().DisplayFramebufferScale.x, ImGui::GetIO().DisplayFramebufferScale.y);
-        SDL_SetRenderDrawColor(renderer, 18, 20, 23, 255);
+        SDL_SetRenderDrawColor(renderer, 11, 13, 12, 255);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+#ifdef LAUNCHER_PREVIEW
+        // BEN10_LAUNCHER_SHOT=<file.bmp>: the window after a few frames, then quit.
+        static int frames = 0;
+        if (const char *shot = std::getenv("BEN10_LAUNCHER_SHOT"); shot && ++frames == 12)
+        {
+            if (SDL_Surface *surface = SDL_RenderReadPixels(renderer, nullptr))
+            {
+                SDL_SaveBMP(surface, shot);
+                SDL_DestroySurface(surface);
+            }
+            done = true;
+        }
+#endif
         SDL_RenderPresent(renderer);
     }
 
+    if (w.sky)
+        SDL_DestroyTexture(w.sky);
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();

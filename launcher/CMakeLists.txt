@@ -46,8 +46,17 @@ FetchContent_Declare(launcher_imgui
 FetchContent_MakeAvailable(launcher_imgui)
 
 set(IMGUI_DIR "${launcher_imgui_SOURCE_DIR}")
+# The fonts (assets/fonts, SIL Open Font License) inside the executable.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_files.cmake")
+set(LAUNCHER_FONTS "${CMAKE_CURRENT_SOURCE_DIR}/../assets/fonts")
+launcher_embed_files("${CMAKE_CURRENT_BINARY_DIR}/embedded_fonts.cpp"
+    kFontInterRegular   "${LAUNCHER_FONTS}/inter/Inter-Regular.ttf"
+    kFontInterSemiBold  "${LAUNCHER_FONTS}/inter/Inter-SemiBold.ttf"
+    kFontSpaceGrotesk   "${LAUNCHER_FONTS}/space-grotesk/SpaceGrotesk-Bold.ttf")
 add_executable(ben10_launcher WIN32
     src/main.cpp
+    src/ui.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/embedded_fonts.cpp"
     src/setup.cpp
     src/process.cpp
     src/iso9660.cpp
@@ -74,9 +83,15 @@ endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/REPORT_URL.txt")
 target_compile_definitions(ben10_launcher PRIVATE LAUNCHER_VERSION="${LAUNCHER_VERSION}"
     LAUNCHER_REPORT_URL="${LAUNCHER_REPORT_URL}")
+# Made-up window states for screenshots without an install (main.cpp,
+# BEN10_LAUNCHER_PREVIEW): never in a release.
+option(LAUNCHER_PREVIEW "Build the launcher with its screenshot states" OFF)
+if(LAUNCHER_PREVIEW)
+    target_compile_definitions(ben10_launcher PRIVATE LAUNCHER_PREVIEW)
+endif()
 target_link_libraries(ben10_launcher PRIVATE SDL3::SDL3-static)
 if(WIN32)
-    target_link_libraries(ben10_launcher PRIVATE shell32 bcrypt)
+    target_link_libraries(ben10_launcher PRIVATE shell32 bcrypt dwmapi)
     if(MINGW)
         # No MinGW runtime DLLs next to the launcher.
         target_link_options(ben10_launcher PRIVATE -static -static-libgcc -static-libstdc++)

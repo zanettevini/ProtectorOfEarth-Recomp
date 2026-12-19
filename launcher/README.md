@@ -6,7 +6,9 @@ machine from their own disc and starts it.
 
 | File | What |
 |---|---|
-| `src/main.cpp` | the window (SDL3's 2D renderer, Dear ImGui) and `--setup`/`--check`/`--play` without a window |
+| `src/main.cpp` | the window (SDL3's 2D renderer, Dear ImGui): a side rail with three pages, Home (a banner, PLAY or INSTALL with the version and the running task beside it, then three cards or the setup steps), Settings and Report a bug; and `--setup`/`--check`/`--play` without a window |
+| `src/ui.h`, `ui.cpp` | the window's look: the dark palette with a green accent, the built-in fonts (`assets/fonts`: Inter and Space Grotesk, SIL Open Font License), the banner's starfield computed at run time from a fixed seed, the rail's icons drawn as lines, the buttons and cards |
+| `cmake/embed_files.cmake` | builds the fonts into the executable (one file, nothing next to it) |
 | `src/setup.h`, `setup.cpp` | the work, on a worker thread: the disc, the build tools, the source, the build, the game; the install folder's layout is in `setup.h` |
 | `src/iso9660.h`, `iso9660.cpp` | reads the disc image's files without mounting it |
 | `src/process.h`, `process.cpp` | runs git, winget, CMake and the game (Windows and POSIX) |
@@ -96,3 +98,10 @@ window (`--install-folder` also remembers the folder); `--update` does
 what "Update now" does; `--check` only
 detects what is there and `--play` starts the installed game (a shortcut
 can point at it).
+
+Screenshots of the window's states without an install: configure with
+`-DLAUNCHER_PREVIEW=ON` (never for a release) and start it with
+`BEN10_LAUNCHER_PREVIEW` = `ready`, `busy`, `error` or `setup` (made-up
+states and sessions), `BEN10_LAUNCHER_PAGE` = `settings` or `report`, and
+`BEN10_LAUNCHER_SHOT=<file.bmp>` to save the window after a few frames and
+quit (under `xvfb-run` on Linux).

@@ -12,6 +12,7 @@ CHANGELOG; the Windows path checked under Wine with stand-in tools
 phases; not the junction, winget or a real compiler). Also done: the
 version in the window's title and log, the fast VU math option
 (findings/57, to be measured in a fight on Windows with it on and off).
+Also done: the launcher's new window (side rail, banner, cards; `launcher/src/ui.cpp`), checked on Linux in every state with `-DLAUNCHER_PREVIEW=ON`, not yet on Windows (the dark title bar, Segoe UI for other scripts, DPI scaling).
 To do: the launcher run end to end on Windows by the maintainer (a MinGW
 build was sent for it); the Windows confirmations of
 B27/B29/B30 and the playthrough logs (B30, the Hoover Dam HUD and pause

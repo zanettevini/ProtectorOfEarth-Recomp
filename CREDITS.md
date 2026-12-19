@@ -26,6 +26,9 @@ this project's.
 | [Granite](https://github.com/Themaister/Granite) (Hans-Kristian Arntzen), with [volk](https://github.com/zeux/volk) and the [Vulkan headers](https://github.com/KhronosGroup/Vulkan-Headers) | paraLLEl-GS's Vulkan layer (same option, fetched the same way) | MIT; MIT; Apache-2.0 |
 | [SDL](https://github.com/libsdl-org/SDL) 3 (Sam Lantinga and contributors) | the window, keyboard, gamepads and sound (PS2Recomp's SDL3 host, `patches/ps2recomp/0106-host-sdl3.patch`; fetched by CMake at a pinned commit, not in the repository; docs/findings/38) | Zlib |
 | PS2Recomp's dependencies (ELFIO, toml11, fmt, libdwarf, rabbitizer...) | fetched by PS2Recomp's CMake | each project's own |
+| [Dear ImGui](https://github.com/ocornut/imgui) (Omar Cornut and contributors) | the launcher's window (fetched by CMake at a pinned commit) | MIT |
+| [Inter](https://github.com/rsms/inter) 4.1 (The Inter Project Authors) | the launcher's text (`assets/fonts/inter`, subset to Latin letters, built into the launcher) | SIL Open Font License 1.1 |
+| [Space Grotesk](https://github.com/floriankarsten/space-grotesk) (The Space Grotesk Project Authors), as packaged by [Fontsource](https://fontsource.org) | the launcher's titles (`assets/fonts/space-grotesk`, Bold, Latin subset, built into the launcher) | SIL Open Font License 1.1 |
 
 ## References (read, not copied)
 

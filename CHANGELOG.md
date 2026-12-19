@@ -50,6 +50,14 @@ in the download.
 - A more readable log: one section per level with a summary of how it
   ran (frame rate, slow motion, time at 30 fps), one line per message,
   and less noise from the memory card and Vulkan.
+- **A new launcher window**: a side rail (Home, Settings, Report a bug),
+  a banner with a starfield, a big PLAY button (INSTALL before the first
+  build) with the version, the running task and Update now beside it, and
+  cards for this version, the last session and the folders; the setup
+  steps and the install folder as cards before the install; Settings as
+  cards (install folder, channel, updates, folders); Report a bug as a
+  page; Windows' title bar dark. Its fonts (Inter, Space Grotesk; SIL Open
+  Font License) are built in.
 - **Report a bug** in the launcher: choose a game session (its levels and
   any freeze or error seen in its log are listed), say what happened, and
   the report reaches the project privately with that session's log (your
