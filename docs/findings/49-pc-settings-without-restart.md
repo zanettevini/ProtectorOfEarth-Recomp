@@ -27,6 +27,9 @@ time the file changes), in `src/diagnostics/settings_script.cpp`.
   `BEN10_NATIVE_FULL_COLOUR`): the native renderer reads both per frame
   from its options; `requestPictureOptions` hands new values over (an
   atomic), taken at the renderer's next frame.
+  Since 2026-12-18 Anti-Flicker is no longer in the menu and the merge
+  is off unless the .ini says `no_flicker_blur = 0` (the maintainer's
+  choice: on a PC screen the two-line blend only blurs the picture).
 - **Second Player** (`BEN10_PLAYER2`): the player count in
   `src/input/players.cpp` was read once; it now has a value set while the
   game runs (`setPlayerCount`). The native libpad reads it at every pad

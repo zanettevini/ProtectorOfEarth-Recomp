@@ -31,6 +31,9 @@ in the download.
   one); the install folder can be chosen; the first start uses
   widescreen, 60 fps and 3x resolution; one log per session in `logs/`.
 - The version and commit in the window's title and the log's first line.
+- A sharp picture by default: the PS2's anti-flicker blur (made for CRT
+  TVs) is off and no longer in the PC Settings menu; `no_flicker_blur = 0`
+  in `ben10_poe.ini` brings it back.
 - Long frame lists are no longer cut: in the Hoover Dam boss fight the
   HUD, the boss bar and the pause menu stayed invisible or flickered
   (findings/60).

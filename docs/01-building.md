@@ -257,7 +257,7 @@ renderer and the only one in the PC Settings menu (findings/51):
 | `BEN10_NATIVE_SCALE=screen` | the picture drawn at exactly the size it fills on the screen (1920x1080 in a 1080p screen with widescreen, 1440x1080 in 4:3), one scale across and another down, so it reaches the screen pixel for pixel; follows the window when it is resized (findings/43) |
 | `BEN10_NATIVE_SSAA=2` | anti-aliasing: drawn at 2 (or 3, 4) times the scale, averaged per pixel (4 times the GPU work at 2) |
 | `BEN10_NATIVE_MIP_BIAS=auto` | sharper textures at a higher scale (mip levels chosen as if at the PS2's pixel size) |
-| `BEN10_NATIVE_SHARP=1` | one CRT circuit instead of the game's two-line anti-flicker blend |
+| `BEN10_NATIVE_SHARP=0` | the game's two-line anti-flicker blend (both CRT circuits); unset or `1` (the default): one circuit, a sharp picture. Only in the .ini (`no_flicker_blur`), not in the PC Settings menu |
 | `BEN10_NATIVE_READBACK=async` | the picture is copied back from the GPU without waiting (shown one VBlank later) |
 | `BEN10_NATIVE_PRESENT=readback` | the picture is copied back to the CPU and uploaded to the window, as before findings/37. Default: the window's Vulkan presenter draws the renderer's image straight from the GPU when both are on the same GPU (the log says which: `[gs-native] presentation: ...`) |
 | `BEN10_NATIVE_PRESENT=gpu` | tries presentation from the GPU even when `gpu-presentation-trial.txt` (left in the working folder by a run that died while trying it) is there |

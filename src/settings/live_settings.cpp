@@ -69,8 +69,12 @@ namespace ben10::settings
                  {{"1", "Off"}, {"2", "2x2"}, {"4", "4x4"}}},
                 {"mip_bias", "BEN10_NATIVE_MIP_BIAS", "Graphics", "Sharp Textures", "At a higher resolution", "0",
                  {{"0", "Off"}, {"auto", "On"}}},
-                {"no_flicker_blur", "BEN10_NATIVE_SHARP", "Graphics", "Anti-Flicker", "The PS2's blend of two lines", "0",
-                 {{"0", "On"}, {"1", "Off"}}},
+                // Off by default and not in the menu (the maintainer's
+                // choice, 2026-12-18): the PS2's two-line blend was made to
+                // hide interlace flicker on a CRT; on a PC screen at a
+                // higher resolution it only blurs and doubles the picture.
+                // "no_flicker_blur = 0" in the .ini brings it back.
+                {"no_flicker_blur", "BEN10_NATIVE_SHARP", "Graphics", nullptr, nullptr, "", {}},
                 {"full_colour", "BEN10_NATIVE_FULL_COLOUR", "Graphics", "Full Colour", "No 16-bit dithering", "0", kOnOff},
                 {"fast_vu_math", "BEN10_VU_FAST_MATH", "Graphics", "Fast VU Math",
                  "Faster effects; may differ slightly from the PS2 (next start)", "0", kOnOff},

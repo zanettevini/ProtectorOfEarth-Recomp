@@ -42,8 +42,9 @@
 //                                 state ([gs-native-pixel] lines)
 //   BEN10_NATIVE_READBACK=async   the picture is copied back without
 //                                 waiting for the GPU (one VBlank later)
-//   BEN10_NATIVE_SHARP=1          one CRT circuit instead of the game's
-//                                 two-line anti-flicker merge
+//   BEN10_NATIVE_SHARP=0          the game's two-line anti-flicker merge
+//                                 (both CRT circuits); unset or 1: one
+//                                 circuit, the default since 2026-12-18
 //   BEN10_NATIVE_FULL_COLOUR=1    the 16-bit display buffer keeps full
 //                                 colour (no dithering)
 //   BEN10_NATIVE_PRESENT=readback the picture is copied back to the CPU
@@ -638,11 +639,22 @@ namespace ben10::native
             return value && *value && std::strcmp(value, "0") != 0;
         }
 
-        // Anti-Flicker (BEN10_NATIVE_SHARP) or Full Colour
-        // (BEN10_NATIVE_FULL_COLOUR) changed in the PC Settings menu.
+        // One CRT circuit shown (no anti-flicker merge) unless
+        // BEN10_NATIVE_SHARP is set to 0: the merge is the PS2's way to hide
+        // interlace flicker on a CRT and only blurs a PC picture, so it is
+        // off by default (live_settings.cpp).
+        bool sharpPicture()
+        {
+            const char *value = std::getenv("BEN10_NATIVE_SHARP");
+            return !(value && std::strcmp(value, "0") == 0);
+        }
+
+        // Anti-flicker (BEN10_NATIVE_SHARP) or Full Colour
+        // (BEN10_NATIVE_FULL_COLOUR) changed in the PC Settings menu or by
+        // a settings script.
         bool applyPicture(const std::string &)
         {
-            requestPictureOptions(!envFlag("BEN10_NATIVE_SHARP"), !envFlag("BEN10_NATIVE_FULL_COLOUR"));
+            requestPictureOptions(!sharpPicture(), !envFlag("BEN10_NATIVE_FULL_COLOUR"));
             return true;
         }
 
@@ -683,7 +695,7 @@ namespace ben10::native
         g_runtime = &runtime;
         RendererOptions options;
         readScale(options);
-        options.mergeCircuits = !envFlag("BEN10_NATIVE_SHARP");
+        options.mergeCircuits = !sharpPicture();
         if (const char *from = std::getenv("BEN10_NATIVE_SCALE_FROM"); from && *from)
         {
             if (std::isdigit(static_cast<unsigned char>(from[0])))
