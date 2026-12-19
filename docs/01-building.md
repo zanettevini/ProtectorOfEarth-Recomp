@@ -335,6 +335,12 @@ runtime's stdout is rewritten as one line per message;
 `BEN10_RAW_STDOUT=1` leaves it as it was. `BEN10_GAME_PRINT=1` adds the
 game's own debug messages as `[game] ...` (findings/25).
 
+A VU program that runs into a reserved instruction logs
+`[VU1 reserved lower] ...` and the unit's latest program starts;
+`BEN10_VU_RESERVED_DUMP=<folder>` also writes the unit's micro and data
+memory there for the first 4 such reports (findings/61 s.8). They are
+the game's code and data: never commit them.
+
 Every option of the in-game PC Settings screen takes effect at once,
 the renderer included (findings/49). For tests, the same changes without
 the menu: `BEN10_SETTINGS_SCRIPT=<vblank>:<VARIABLE>=<value>;...` (e.g.

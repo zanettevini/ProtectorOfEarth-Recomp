@@ -7,6 +7,7 @@
 #include "runtime/ps2_memory.h"
 #include "vu/core/vu_core_detail.h"
 #include <algorithm>
+#include <atomic>
 #include <cfenv>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <bit>
 #include <cstring>
 #include <filesystem>
@@ -1179,15 +1181,78 @@ const Core::DecodedInstructionPair &Core::getDecodedInstructionPairForPc(
     return m_decodedCodeCache[pairIndex];
 }
 
+namespace
+{
+    // The latest program starts of each unit (execute and resume), for the
+    // report of a reserved instruction (findings/61 s.8): which program ran
+    // into it. One writer per unit (VU0: the EE thread; VU1: the VIF1
+    // worker), read by that same thread.
+    struct ProgramStart
+    {
+        uint32_t pc;
+        uint64_t cycle;
+        bool resume;
+    };
+    constexpr unsigned kStartsKept = 8u;
+    ProgramStart g_starts[2][kStartsKept];
+    unsigned g_startCount[2];
+
+    void noteStart(bool vu1, uint32_t pc, uint64_t cycle, bool resume)
+    {
+        const int u = vu1 ? 1 : 0;
+        g_starts[u][g_startCount[u]++ % kStartsKept] = {pc, cycle, resume};
+    }
+}
+
 void Core::reportReservedInstruction(bool upper, uint32_t instruction)
 {
+    const bool vu1 = m_unit == Unit::VU1;
     RUNTIME_ERROR(
-        "[VU" << (m_unit == Unit::VU1 ? "1" : "0")
+        "[VU" << (vu1 ? "1" : "0")
               << " reserved " << (upper ? "upper" : "lower")
               << "] cycle=" << m_cycle
               << " pc=0x" << std::hex << m_state.pc
               << " instruction=0x" << instruction
               << std::dec << '\n');
+    // Which programs ran last: an address the game's code never holds there
+    // means the micro memory held something else (findings/61 s.8).
+    const int u = vu1 ? 1 : 0;
+    std::string starts;
+    for (unsigned i = 0; i < 4u && i < g_startCount[u]; ++i)
+    {
+        const ProgramStart &st = g_starts[u][(g_startCount[u] - 1u - i) % kStartsKept];
+        char text[96];
+        std::snprintf(text, sizeof(text), "%s%s 0x%X (cycle %llu)", i ? ", " : "", st.resume ? "resume at" : "start at", st.pc,
+                      static_cast<unsigned long long>(st.cycle));
+        starts += text;
+    }
+    std::fprintf(stderr, "[VU%d reserved] latest programs, newest first: %s\n", vu1 ? 1 : 0, starts.c_str());
+    // BEN10_VU_RESERVED_DUMP=<folder>: the unit's micro and data memory as
+    // they were, for the first 4 reports (the game's own code and data:
+    // keep them out of the repository).
+    if (const char *dir = std::getenv("BEN10_VU_RESERVED_DUMP"); dir && *dir && m_cachedVuCode)
+    {
+        static std::atomic<int> dumps{0};
+        const int n = dumps.fetch_add(1);
+        if (n < 4)
+        {
+            const std::string base = std::string(dir) + "/vu" + std::to_string(u) + "_reserved_" + std::to_string(n);
+            bool ok = false;
+            if (std::FILE *f = std::fopen((base + "_code.bin").c_str(), "wb"))
+            {
+                ok = std::fwrite(m_cachedVuCode, 1, m_cachedCodeSize, f) == m_cachedCodeSize;
+                std::fclose(f);
+            }
+            if (m_activeVuData)
+                if (std::FILE *f = std::fopen((base + "_data.bin").c_str(), "wb"))
+                {
+                    std::fwrite(m_activeVuData, 1, m_activeVuDataSize, f);
+                    std::fclose(f);
+                }
+            std::fprintf(stderr, "[VU%d reserved] %s %s_code.bin and _data.bin (BEN10_VU_RESERVED_DUMP)\n", u,
+                         ok ? "memory written to" : "could not write", base.c_str());
+        }
+    }
     m_stopRequested = true;
     m_nextEventCycle = 0u; // seen by the next cycle's step (advanceOneCycle)
 }
@@ -1198,6 +1263,7 @@ void Core::execute(uint8_t *vuCode, uint32_t codeSize,
                              uint32_t startPC, uint32_t top, uint32_t itop,
                              uint32_t maxCycles)
 {
+    noteStart(m_unit == Unit::VU1, startPC, m_cycle, false);
     resetScheduler();
     m_state.pc = startPC & microAddressMask();
     m_state.ebit = false;
@@ -1221,6 +1287,7 @@ void Core::resume(uint8_t *vuCode, uint32_t codeSize,
                             GS &gs, PS2Memory *memory,
                             uint32_t top, uint32_t itop, uint32_t maxCycles)
 {
+    noteStart(m_unit == Unit::VU1, m_state.pc, m_cycle, true);
     m_state.top = top;
     m_state.itop = itop;
     m_state.stoppedByD = false;

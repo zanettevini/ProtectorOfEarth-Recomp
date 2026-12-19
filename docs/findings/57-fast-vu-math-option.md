@@ -41,7 +41,7 @@ read).
 |---|---|---|
 | level (`vu1_captures`) | 40 | 0 |
 | fights (`vu1_captures_fight`) | 120 | 0 |
-| VU0 (`vu0_captures --vu0`) | all | 0 (VU0 has no lean bodies) |
+| VU0 (`vu0_captures --vu0`) | all | 0 (VU0 has no lean bodies; since findings/61 s.7 it has, still 0) |
 
 The fight checksums are also equal to the reference interpreter's
 (`--sum` without `--native`). On the fight captures the lean bodies ran

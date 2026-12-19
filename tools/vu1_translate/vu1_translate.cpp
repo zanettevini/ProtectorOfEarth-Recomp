@@ -797,10 +797,12 @@ int main(int argc, char **argv)
     // check), or "" when the block does not qualify. Every decision the
     // exact body takes per pair at run time is taken here (src/vu/
     // vu1_lean.h explains the scheme): the issue cycle of every body pair
-    // (entry + its index: no body pair waits for another, checked here; the
-    // wait for what came before is checked at entry), which flag result
+    // (entry + its offset in the static schedule T, with the waits for
+    // earlier body pairs in it, findings/61 s.7; the wait for what came
+    // before is checked at entry), which flag result
     // each flag read sees, which Q value each Q read sees, which flag
     // results are left for after the body.
+    constexpr size_t kLeanVu0MinPairs = 16; // body pairs of a straight-line VU0 block given a lean body
     const auto emitLean = [&](const Block &block, size_t count, const char *bid, bool selfLoop,
                               const std::vector<LeanPair> &lp) -> std::string
     {
@@ -811,10 +813,14 @@ int main(int argc, char **argv)
             ++leanNot[why];
             return std::string();
         };
-        // Loop bodies only for now: they are where the time goes
-        // (findings/54 s.1), and each lean body adds to the build.
-        if (!selfLoop)
-            return refuse("not a loop body");
+        // Loop bodies, where the VU1 time goes (findings/54 s.1), and the
+        // long straight-line blocks VU0 code can run: the game calls its
+        // VU0 programs (the skinning, findings/21 s.19) once per animated
+        // object, so their bodies run hundreds of times a frame without
+        // looping (findings/61 s.7). Each lean body adds to the build, so
+        // short blocks get none.
+        if (!selfLoop && !(block.vu0 && n >= kLeanVu0MinPairs))
+            return refuse(block.vu0 ? "short straight-line block" : "not a loop body");
         if (n < 5u || lp.size() != n)
             return refuse("fewer than 5 body pairs");
         const auto fs = [](uint32_t w) { return (w >> 11) & 0x1Fu; };
@@ -844,21 +850,36 @@ int main(int argc, char **argv)
             clipQ[i] = ui[i].kind == NL::kUpperClip;
             if (fmacQ[i] != queuesFmac(lp[i].upper))
                 return refuse("flag entry not as expected");
-            // No body pair waits for an earlier one.
+        }
+        // The static schedule (findings/61 s.7): the issue cycle of each body
+        // pair after the entry, T[i]. A pair issues one cycle after the one
+        // before it, or later when it reads a lane an earlier body pair
+        // writes that is not due yet (issue + latency), or when it is a DIV,
+        // SQRT, RSQRT or WAITQ and an earlier body FDIV is still busy. The
+        // wait for what came before the block is the entry check
+        // (readyMasked against these cycles). Tend: the cycle after the
+        // last body pair, where the block's last pair runs.
+        std::vector<uint32_t> T(n, 0u);
+        for (size_t i = 0; i < n; ++i)
+        {
+            uint32_t t = i == 0 ? 0u : T[i - 1] + 1u;
             for (const auto &[k, latency] : lp[i].extra)
-                if (k + latency > i)
-                    return refuse("a body pair waits for another");
+                if (k < i)
+                    t = std::max(t, T[k] + latency);
             if (NL::lowerIsFdiv(lk[i]) || lk[i] == NL::kLowerWaitq)
                 for (size_t k = 0; k < i; ++k)
-                    if (NL::lowerIsFdiv(lk[k]) && k + NL::fdivLatency(lk[k]) > i)
-                        return refuse("a body pair waits for the FDIV unit");
+                    if (NL::lowerIsFdiv(lk[k]))
+                        t = std::max(t, T[k] + NL::fdivLatency(lk[k]));
+            T[i] = t;
         }
+        const uint32_t Tend = T[n - 1] + 1u;
+        const auto at = [&](uint32_t cycles) { return "c0 + " + std::to_string(cycles) + "u"; };
         // Which flag result each flag read sees: the latest one of the body
         // due by its cycle (issue + 4), or the one from before the block.
-        const auto latestDue = [&](const std::vector<bool> &q, size_t at) -> long
+        const auto latestDue = [&](const std::vector<bool> &q, uint32_t cycle) -> long
         {
             long k = -1;
-            for (size_t j = 0; j < n && j + 4u <= at; ++j)
+            for (size_t j = 0; j < n && T[j] + 4u <= cycle; ++j)
                 if (q[j])
                     k = static_cast<long>(j);
             return k;
@@ -866,14 +887,14 @@ int main(int argc, char **argv)
         std::vector<bool> needMac(n, false);
         for (size_t i = 0; i < n; ++i)
             if (NL::lowerReadsMac(lk[i]))
-                if (const long k = latestDue(fmacQ, i); k >= 0)
+                if (const long k = latestDue(fmacQ, T[i]); k >= 0)
                     needMac[static_cast<size_t>(k)] = true;
-        const long lastDueFmac = latestDue(fmacQ, n);
-        const long lastDueClip = latestDue(clipQ, n);
+        const long lastDueFmac = latestDue(fmacQ, Tend);
+        const long lastDueClip = latestDue(clipQ, Tend);
         if (lastDueFmac >= 0)
             needMac[static_cast<size_t>(lastDueFmac)] = true;
         for (size_t k = 0; k < n; ++k)
-            if (fmacQ[k] && k + 4u > n)
+            if (fmacQ[k] && T[k] + 4u > Tend)
                 needMac[k] = true;
         // Registers the body touches.
         std::set<uint32_t> vfUsed, vfWritten, viUsed, viWritten;
@@ -950,7 +971,7 @@ int main(int argc, char **argv)
           << "        if (NativeLean::enabled())\n        {\n"
           << "@BODY@"
           << "            const uint64_t c0 = NativeLean::cycle(vu);\n"
-          << "            if (NativeLean::canEnter<" << n << "u>(vu)";
+          << "            if (NativeLean::canEnter<" << Tend << "u>(vu)";
         for (size_t i = 0; i < n; ++i)
         {
             const bool masks = (lp[i].u0 | lp[i].u1 | lp[i].l0 | lp[i].l1 | lp[i].acc | lp[i].vi) != 0u;
@@ -959,7 +980,7 @@ int main(int argc, char **argv)
                 char m[160];
                 std::snprintf(m, sizeof(m), ", 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu", lp[i].u0, lp[i].u1, lp[i].l0, lp[i].l1,
                               lp[i].vi, lp[i].acc);
-                c << " &&\n                NativeLean::readyMasked<k_" << bid << "_" << i << m << ">(vu) <= c0 + " << i << "u";
+                c << " &&\n                NativeLean::readyMasked<k_" << bid << "_" << i << m << ">(vu) <= " << at(T[i]);
             }
         }
         c << ")\n            {\n";
@@ -1009,10 +1030,10 @@ int main(int argc, char **argv)
                 {
                     long dq = -1;
                     for (size_t k : fdivPairs)
-                        if (k < i && k + NL::fdivLatency(lk[k]) <= i)
+                        if (k < i && T[k] + NL::fdivLatency(lk[k]) <= T[i])
                             dq = static_cast<long>(k);
                     q = dq >= 0 ? "fd" + std::to_string(dq) + ".value"
-                                : "((fdv.valid && fdv.readyCycle <= c0 + " + std::to_string(i) + "u) ? fdv.value : qState)";
+                                : "((fdv.valid && fdv.readyCycle <= " + at(T[i]) + ") ? fdv.value : qState)";
                 }
                 if (needMac[i])
                     c << "                uint32_t mac" << i << " = 0u, st" << i << "s = 0u;\n";
@@ -1070,13 +1091,13 @@ int main(int argc, char **argv)
             };
             const std::string macSrc = [&]
             {
-                const long k = latestDue(fmacQ, i);
-                return k >= 0 ? "mac" + std::to_string(k) : "NativeLean::macAt(vu, c0 + " + std::to_string(i) + "u)";
+                const long k = latestDue(fmacQ, T[i]);
+                return k >= 0 ? "mac" + std::to_string(k) : "NativeLean::macAt(vu, " + at(T[i]) + ")";
             }();
             const std::string clipSrc = [&]
             {
-                const long k = latestDue(clipQ, i);
-                return k >= 0 ? "clip" + std::to_string(k) : "NativeLean::clipAt(vu, c0 + " + std::to_string(i) + "u)";
+                const long k = latestDue(clipQ, T[i]);
+                return k >= 0 ? "clip" + std::to_string(k) : "NativeLean::clipAt(vu, " + at(T[i]) + ")";
             }();
             const std::string imm24 = H(l & 0xFFFFFFu);
             switch (lk[i])
@@ -1181,7 +1202,7 @@ int main(int argc, char **argv)
             c << "                    _mm_storeu_ps(NativeLean::acc(vu), vacc);\n";
         if (iWritten)
             c << "                    NativeLean::iReg(vu) = fi;\n";
-        c << "                    NativeLean::commitBegin(vu, c0 + " << n << "u);\n";
+        c << "                    NativeLean::commitBegin(vu, " << at(Tend) << ");\n";
         for (size_t k = 0; k < stores; ++k)
             c << "                    NativeLean::commitStore(vu, st" << k << ");\n";
         if (lastDueFmac >= 0)
@@ -1190,17 +1211,17 @@ int main(int argc, char **argv)
             c << "                    NativeLean::applyClip(vu, clip" << lastDueClip << ");\n";
         for (size_t k = 0; k < n; ++k)
         {
-            if (k + 4u <= n)
+            if (T[k] + 4u <= Tend)
                 continue;
             if (fmacQ[k])
-                c << "                    NativeLean::queueFmacFlags(vu, c0 + " << (k + 4u) << "u, mac" << k << ", st" << k << "s);\n";
+                c << "                    NativeLean::queueFmacFlags(vu, " << at(T[k] + 4u) << ", mac" << k << ", st" << k << "s);\n";
             else if (clipQ[k])
-                c << "                    NativeLean::queueClip(vu, c0 + " << (k + 4u) << "u, clip" << k << ");\n";
+                c << "                    NativeLean::queueClip(vu, " << at(T[k] + 4u) << ", clip" << k << ");\n";
         }
         if (anyClip)
             c << "                    NativeLean::setWorkingClip(vu, wc);\n";
         if (fdivPairs.empty())
-            c << "                    if (fdv.valid && fdv.readyCycle <= c0 + " << n << "u)\n"
+            c << "                    if (fdv.valid && fdv.readyCycle <= " << at(Tend) << ")\n"
               << "                        NativeLean::commitQ(vu, fdv.value, fdv.statusDi);\n";
         else
         {
@@ -1208,10 +1229,10 @@ int main(int argc, char **argv)
             c << "                    if (fdv.valid)\n                        NativeLean::commitQ(vu, fdv.value, fdv.statusDi);\n";
             for (size_t k : fdivPairs)
             {
-                if (k + NL::fdivLatency(lk[k]) <= n)
+                if (T[k] + NL::fdivLatency(lk[k]) <= Tend)
                     c << "                    NativeLean::commitQ(vu, fd" << k << ".value, fd" << k << ".statusDi);\n";
                 else
-                    c << "                    NativeLean::pendQ(vu, c0 + " << (k + NL::fdivLatency(lk[k])) << "u, fd" << k << ".value, fd" << k
+                    c << "                    NativeLean::pendQ(vu, " << at(T[k] + NL::fdivLatency(lk[k])) << ", fd" << k << ".value, fd" << k
                       << ".statusDi);\n";
             }
         }
@@ -1219,7 +1240,7 @@ int main(int argc, char **argv)
         if (branchViReg >= 0)
             c << "                    NativeLean::recordBranchVi(vu, " << branchViReg << "u, viBackup);\n";
         for (size_t i = 0; i < n; ++i)
-            c << "                    issue[" << i << "] = c0 + " << i << "u;\n";
+            c << "                    issue[" << i << "] = " << at(T[i]) << ";\n";
         c << "                    goto lean_done;\n                }\n                NativeLean::countGuard(vu, 0x" << std::hex << block.pc
           << std::dec << "u, guard);\n"
           << "            }\n            else\n                NativeLean::countRejected(vu);\n@END@        }\n#endif\n";

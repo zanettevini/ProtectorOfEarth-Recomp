@@ -1,4 +1,4 @@
-# 61. Slowdowns in busy scenes (Mount Rushmore), the 60/30 fps switch, and a log per level
+# 61. Slowdowns in busy scenes (Mount Rushmore), the 60/30 fps switch, a log per level, Fast VU Math for VU0
 
 ## 1. What was seen
 
@@ -161,6 +161,91 @@ measurement; the Windows re-run is in s.6.
 
 - Windows: Mount Rushmore again, with the same profile, to measure what
   the VU0 changes saved, and whether the 60/30 switch behaves as above.
-- The translated VU0 blocks (14.5%) could get the fast VU math path that
-  VU1 has (findings/57), as a second step.
-- `[VU1 reserved lower] pc=0x370` in the logs, to look into next.
+
+## 7. Fast VU Math for the VU0 programs
+
+The two hot VU0 blocks of s.2 (b0038_6 and b0140_17, 31 body pairs each,
+about 7% of the game thread each) had no lean body (findings/56, 57), so
+the Fast VU Math option did nothing for them. Two reasons:
+
+- lean bodies were made only for loop bodies, and these programs run
+  straight through, once per animated object;
+- the lean scheme assumed body pairs issue one cycle apart, and both
+  blocks have one static stall (pair 28 reads a result one cycle before
+  it is due).
+
+The changes (`tools/vu1_translate`):
+
+- Straight-line blocks that VU0 code can run get a lean body when they
+  have at least 16 body pairs (`kLeanVu0MinPairs`).
+- The lean body follows a static schedule, `T[i]`, the issue cycle of
+  each body pair after the entry. A pair issues one cycle after the one
+  before it, or later when it reads a lane an earlier body pair has not
+  finished writing, or when the FDIV unit is busy. Every cycle the
+  generated code used to take from the pair index now comes from `T`:
+  - the entry checks;
+  - which flag result and which Q value a pair sees;
+  - when the flag results and Q are queued after the body;
+  - the cycle the block's last pair runs at (`Tend`).
+- Result: 49 blocks have a lean body (1,213 body pairs), up from 38 with
+  the first change alone. Some loop bodies that were refused for an
+  internal wait get one too.
+
+Checks (`ben10_vu1_replay --sum`, against the reference interpreter):
+
+| Captures | Workloads | exact | lean (`BEN10_VU1_LEAN=1`) | fast (`BEN10_VU_FAST_MATH=1`) |
+|---|---|---|---|---|
+| VU0 (`vu0_captures --vu0`) | 60 | 0 differ | 0 differ | 0 differ |
+| level (`vu1_captures`) | 40 | 0 differ | 0 differ | 0 differ |
+| fights (`vu1_captures_fight`) | 120 | 0 differ | 0 differ | 0 differ |
+
+On the VU0 captures the lean bodies ran for every workload and never
+gave up.
+
+Instruction counts (`callgrind`, VU0 captures, 200 repetitions): b0038_6
+went from 16.5 M to 9.2 M instructions, and b0140_17 from 16.5 M to
+9.2 M (-44%; about 2,750 to 1,540 instructions a call). Applied to the
+s.2 profile, Fast VU Math should take about 6% off the game thread in
+busy scenes. That is an estimate, not a measurement: the option stays
+off by default.
+
+The replay itself spends most of its time elsewhere: it loads the
+captures from disk, and it looks the code up again on every run because
+its VU memory has no generation counter. The game resolves VU0 code
+only when the code changes.
+
+## 8. `[VU1 reserved lower] pc=0x370 instruction=0xfffffffb`
+
+- **What was seen**: one such line in most sessions since 2026-12-18,
+  and, in the session that lost its scenery (B29, before patch 0114),
+  many at other addresses (0x19c8, 0x1978, 0x3bb8).
+- **When**: always right after the Bink module is loaded in the middle
+  of a level. That is a video started during play: the Hoover Dam boss
+  fight about 100 s in, and a Mount Rushmore cutscene. It does not happen
+  at the boot videos or at a level's intro video.
+- **What it is**: the word 0xFFFFFFFB appears nowhere in the game's VU
+  code. Every `.vutext` chunk was checked, including the eight that load
+  at VU1 0x0 and cover 0x370, and no other section of the ELF has it as
+  the lower word of a pair. So at that moment VU1 micro memory held
+  something other than the game's program, and a program ran into it.
+  The VU model stops a program at a reserved instruction (the
+  interpreter's rule). PCSX2 treats an unknown lower opcode as a no-op
+  and runs on. So at most one VU1 program's drawing is cut short, in the
+  frame the video starts, behind the video.
+- **The B29 lines**: those came from DMA chains cut at 4096 tags, whose
+  lost microprogram uploads left old code in micro memory (findings/60
+  s.5). Patch 0114 fixed that, and the maintainer confirmed on Windows
+  that the scenery no longer vanishes.
+- **Not reproduced on Linux**: the Hoover Dam video needs about 100 s of
+  real fighting, and the CPU GS runs at about a fifth of full speed on
+  the test machine.
+- **The report now says more**: the line is followed by the unit's
+  latest program starts (`start at 0x...` or `resume at 0x...`, with
+  their cycles). With `BEN10_VU_RESERVED_DUMP=<folder>`, the micro and
+  data memory are written, for the first 4 reports: they show what was
+  loaded there, and the program addresses show which program ran into
+  it. These files are the game's code and data: never commit them.
+- **Open**: what loads the data, Bink (if it uses VU1) or a transfer the
+  port runs out of order; a session with the dump answers it. The impact
+  is at most one cut-short VU1 program per video.
+
