@@ -129,3 +129,31 @@ edges of opaque triangles out by about half a target pixel (on the CPU,
 where `Recorder::Submit` turns each primitive into its own three
 vertices), so gaps narrower than a target pixel close; blended draws keep
 their exact edges (an overlap would show as a brighter seam).
+
+## 6. Check 1 done: the game's data; gaps closed above 1x
+
+With Fast VU Math off the sky's line at "Screen" stays (the maintainer,
+2026-12-19), so the gaps are in the game's vertex positions, not in the
+VU math. The same run kept the results screen's black bar with
+widescreen off, so the game's 16:9 path is not its cause either (s.4).
+
+The fix (`pushEdgesOut` in `src/gs/native/native_renderer.cpp`, applied in
+`emit`): above 1x, every edge of an opaque triangle is pushed out by half
+a target pixel, so gaps up to one target pixel wide close. Each vertex
+moves along the miter of its two edges in target pixels (limited to 3 at
+sharp corners); colours, depth and texture coordinates stay with the
+vertex. Not for blended draws (ABE: an overlap would show as a seam),
+sprites (2D, already edge-aligned, findings/43), or colour drawn into a
+depth buffer. At 1x nothing changes. Option: "Close Gaps"
+(`close_gaps`, `BEN10_NATIVE_CLOSE_GAPS`, on; 0 turns it off, next start),
+in the PC Settings Graphics page and the launcher's Experimental tab.
+
+Side effects: opaque objects are half a target pixel larger at their
+outlines (a sixth of a PS2 pixel at 3x), and the texture of each triangle
+stretches by that much.
+
+Tested: the arithmetic on two triangles with a 0.05 pixel gap at 3x (both
+windings; the gap closes, each edge moves 1/6 PS2 pixel); the game on
+Linux at 3x to the boot screens. A 3D level was not reached here; the
+lines are to be checked on Windows at the Grand Canyon sky and the Oil
+Derrick sea.

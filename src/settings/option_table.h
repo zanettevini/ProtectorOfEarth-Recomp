@@ -108,6 +108,11 @@ namespace ben10::option_table
          kMenu | kGame},
         {"full_colour", "BEN10_NATIVE_FULL_COLOUR", "Graphics", "Full Colour", "No 16-bit dithering", "0", BEN10_CHOICES(kOnOff),
          kMenu | kGame},
+        // findings/65 s.6: closes sub-pixel gaps between polygons above 1x
+        // (no effect at 1x, so the original's picture is unchanged there).
+        {"close_gaps", "BEN10_NATIVE_CLOSE_GAPS", "Graphics", "Close Gaps",
+         "No thin lines between polygons above 1x (next start)", "1", BEN10_CHOICES(kOnOffDefaultOn),
+         kMenu | kExperimental},
         // On by default (decision D22, the maintainer's choice).
         {"fast_vu_math", "BEN10_VU_FAST_MATH", "Graphics", "Fast VU Math",
          "Faster effects; may differ slightly from the PS2 (next start)", "1", BEN10_CHOICES(kOnOffDefaultOn),

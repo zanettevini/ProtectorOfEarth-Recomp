@@ -112,6 +112,102 @@ namespace ben10::native
         constexpr uint32_t FLAG_DITHER = 1u << 17;
         constexpr uint32_t FLAG_SPRITE = 1u << 18; // prim_constants.glsl
 
+        // Closing the gaps between polygons above 1x (findings/65 s.6).
+        //
+        // The game's meshes have sub-pixel gaps between neighbouring
+        // polygons whose shared edges do not have exactly the same vertices
+        // (the sky in Grand Canyon, the sea in Oil Derrick). At 640x448 no
+        // gap holds a PS2 sample point, so the PS2 never shows them; at a
+        // larger scale target pixels land in them and the background shows
+        // through as thin dark lines. Above 1x every edge of an opaque
+        // triangle is pushed out by half a target pixel, which closes gaps
+        // up to one target pixel wide. The vertices move along the miter of
+        // their two edges; colours, depth and texture coordinates stay with
+        // the vertex (the texture stretches by half a pixel over the
+        // triangle, too little to see, and nothing is sampled outside the
+        // range the game gave). Blended draws keep their exact edges: an
+        // overlap there would draw a lighter or darker seam. Sprites (2D)
+        // keep theirs too. BEN10_NATIVE_CLOSE_GAPS=0 turns it off.
+        bool closeGapsEnabled()
+        {
+            static const bool enabled = []
+            {
+                const char *value = std::getenv("BEN10_NATIVE_CLOSE_GAPS");
+                return !(value && value[0] == '0');
+            }();
+            return enabled;
+        }
+
+        // Pushes the edges of each triangle of `v` (a triangle list, PS2
+        // pixels) out by `amount` target pixels, `sx` and `sy` target
+        // pixels per PS2 pixel.
+        template <typename V>
+        void pushEdgesOut(V *v, uint32_t count, float sx, float sy, float amount)
+        {
+            for (uint32_t t = 0; t + 2u < count; t += 3u)
+            {
+                // Target-pixel positions.
+                float px[3], py[3];
+                for (uint32_t i = 0; i < 3u; ++i)
+                {
+                    px[i] = v[t + i].x * sx;
+                    py[i] = v[t + i].y * sy;
+                }
+                const float area2 = (px[1] - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (py[1] - py[0]);
+                if (!(std::fabs(area2) > 1e-4f))
+                    continue; // degenerate: nothing to cover
+                const float orient = area2 > 0.0f ? 1.0f : -1.0f;
+                // Outward unit normal of edge i (from vertex i to i+1).
+                float nx[3], ny[3];
+                bool ok = true;
+                for (uint32_t i = 0; i < 3u; ++i)
+                {
+                    const uint32_t j = (i + 1u) % 3u;
+                    const float ex = px[j] - px[i];
+                    const float ey = py[j] - py[i];
+                    const float len = std::sqrt(ex * ex + ey * ey);
+                    if (!(len > 1e-6f))
+                    {
+                        ok = false;
+                        break;
+                    }
+                    // With a positive signed area the inside lies to the
+                    // left of each edge (-ey, ex), so the outside is
+                    // (ey, -ex); orient flips both for the other winding.
+                    nx[i] = orient * ey / len;
+                    ny[i] = orient * -ex / len;
+                }
+                if (!ok)
+                    continue;
+                for (uint32_t i = 0; i < 3u; ++i)
+                {
+                    // Vertex i joins edge (i-1) and edge i.
+                    const uint32_t prev = (i + 2u) % 3u;
+                    const float ax = nx[prev], ay = ny[prev];
+                    const float bx = nx[i], by = ny[i];
+                    const float dot = ax * bx + ay * by;
+                    // The miter (a + b) / (1 + a.b) moves both edges by
+                    // exactly 1; it grows without bound at sharp corners,
+                    // so it is limited to 3 (a sliver's tip moves less).
+                    float mx = ax + bx, my = ay + by;
+                    const float denom = 1.0f + dot;
+                    if (denom > 1e-3f)
+                    {
+                        mx /= denom;
+                        my /= denom;
+                    }
+                    const float mlen = std::sqrt(mx * mx + my * my);
+                    if (mlen > 3.0f)
+                    {
+                        mx *= 3.0f / mlen;
+                        my *= 3.0f / mlen;
+                    }
+                    v[t + i].x = (px[i] + amount * mx) / sx;
+                    v[t + i].y = (py[i] + amount * my) / sy;
+                }
+            }
+        }
+
         bool isDepthPsm(uint32_t psm) { return psm == 0x30u || psm == 0x31u || psm == 0x32u || psm == 0x3Au; }
         bool isIndexedPsm(uint32_t psm)
         {
@@ -1703,10 +1799,12 @@ namespace ben10::native
             // replaces each vertex's depth by its colour read as a depth
             // value of format `zpsm` (colour drawn at a depth buffer's
             // address).
-            void emit(const Vertex *vertices, uint32_t count, bool depthFromColour, uint32_t zpsm)
+            void emit(const Vertex *vertices, uint32_t count, bool depthFromColour, uint32_t zpsm, bool closeGaps = false)
             {
                 auto *dst = static_cast<Vertex *>(m_cmd->allocate_vertex_data(0, count * sizeof(Vertex), sizeof(Vertex)));
                 std::memcpy(dst, vertices, count * sizeof(Vertex));
+                if (closeGaps)
+                    pushEdgesOut(dst, count, m_scaleX, m_scaleY, 0.5f);
                 if (depthFromColour)
                 {
                     for (uint32_t i = 0; i < count; ++i)
@@ -1949,17 +2047,20 @@ namespace ben10::native
                 // Alpha test (TEST ATE/ATST/AREF/AFAIL): one draw, or two
                 // when failing pixels still write something.
                 const bool ate = test & 1u;
+                // findings/65 s.6: opaque triangles above 1x.
+                const bool closeGaps = closeGapsEnabled() && !k.abe && !k.sprite &&
+                                       (m_scaleX > 1.001f || m_scaleY > 1.001f);
                 const uint32_t afail = (test >> 12) & 3u;
                 if (!ate || ((test >> 1) & 7u) == 1u)
                 {
                     pushFlags(0u, 0.0f);
-                    emit(vertices, c.count, false, 0u);
+                    emit(vertices, c.count, false, 0u, closeGaps);
                     return;
                 }
                 const uint32_t atstFlags = FLAG_ATE | ((test >> 1) & 7u);
                 const float aref = static_cast<float>((test >> 4) & 0xFFu);
                 pushFlags(atstFlags, aref);
-                emit(vertices, c.count, false, 0u);
+                emit(vertices, c.count, false, 0u, closeGaps);
                 if (afail == 0u)
                     return; // KEEP: failing pixels write nothing
                 // The failing pixels: FB_ONLY writes colour without depth,
@@ -1975,7 +2076,7 @@ namespace ben10::native
                     m_cmd->set_color_write_mask(mask & 7u);
                 }
                 pushFlags(atstFlags | FLAG_ATST_INVERT, aref);
-                emit(vertices, c.count, false, 0u);
+                emit(vertices, c.count, false, 0u, closeGaps);
             }
 
             void prepareDraw(const DrawKey &k, Surface *target, uint32_t rowOffset, bool textured, bool)
