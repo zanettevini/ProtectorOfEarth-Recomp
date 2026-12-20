@@ -123,7 +123,7 @@ namespace ben10::native
         // as thin dark lines.
         //
         // Above 1x, the outline of each draw's mesh is pushed out by a little
-        // over half a target pixel. An edge is part of the outline when no
+        // target pixel (closeGapsAmount). An edge is part of the outline when no
         // other triangle of the draw has the same two vertices; the edges a
         // mesh shares inside (a quad's diagonal, a strip's inner edges) stay
         // where they are, so a translucent mesh is never drawn twice over
@@ -145,16 +145,16 @@ namespace ben10::native
             return enabled;
         }
 
-        // How far the outlines move, in target pixels: 0.6, or
-        // BEN10_NATIVE_CLOSE_GAPS_PX (0.1-3) to try wider gaps (findings/65
-        // s.10: 0.6 left the wide top of each gap in the Grand Canyon sky).
+        // How far the outlines move, in target pixels: 1.0, or
+        // BEN10_NATIVE_CLOSE_GAPS_PX (0.1-3). 0.6 left the wide top of each
+        // gap in the Grand Canyon sky; 1.0 closed it (findings/65 s.10-11).
         float closeGapsAmount()
         {
             static const float amount = []
             {
                 const char *value = std::getenv("BEN10_NATIVE_CLOSE_GAPS_PX");
                 float parsed = value ? static_cast<float>(std::atof(value)) : 0.0f;
-                return (parsed >= 0.1f && parsed <= 3.0f) ? parsed : 0.6f;
+                return (parsed >= 0.1f && parsed <= 3.0f) ? parsed : 1.0f;
             }();
             return amount;
         }

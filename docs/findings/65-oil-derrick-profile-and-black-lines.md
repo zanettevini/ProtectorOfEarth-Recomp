@@ -245,3 +245,10 @@ target pixels by which each side moves (1.2 together).
 how far the outlines move, to find what closes it; outlines grow by the
 same amount, so the smallest that works is wanted. Close Gaps stays off
 by default for the first release.
+
+## 11. 1.0 target pixel closes it
+
+With `BEN10_NATIVE_CLOSE_GAPS_PX = 1.0` the sky's line in Grand Canyon is
+gone at "Screen" and the level ran at 57.0 frames/s, game speed 99%
+(the maintainer, 2026-12-20). 1.0 is now the default distance. Still to
+see: the sea in Oil Derrick, and whether outlines look thicker anywhere.
