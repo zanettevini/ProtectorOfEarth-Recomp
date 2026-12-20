@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased): the first preview
+## 0.1.0 (2026-12-20): the first preview
 
 The first release, as a setup kit (decision D20): the launcher builds the
 port on the player's computer from their own disc. No game code or data is
@@ -8,8 +8,8 @@ in the download.
 
 ### What works
 
-- The game from its boot movies and menus into the levels: the first
-  levels played to the end on Windows; it has not been played through to
+- The game from its boot movies and menus into the levels: many levels
+  and boss fights played on Windows; it has not been played through to
   the end yet (please report how far you get).
 - **The port's own Vulkan renderer** (D19): the game's triangles drawn at
   up to several times the PS2's 640x448, with anti-aliasing, sharper
