@@ -54,6 +54,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace ben10::native
 {
@@ -112,22 +113,27 @@ namespace ben10::native
         constexpr uint32_t FLAG_DITHER = 1u << 17;
         constexpr uint32_t FLAG_SPRITE = 1u << 18; // prim_constants.glsl
 
-        // Closing the gaps between polygons above 1x (findings/65 s.6).
+        // Closing the gaps between polygons above 1x (findings/65 s.6-7).
         //
         // The game's meshes have sub-pixel gaps between neighbouring
-        // polygons whose shared edges do not have exactly the same vertices
-        // (the sky in Grand Canyon, the sea in Oil Derrick). At 640x448 no
-        // gap holds a PS2 sample point, so the PS2 never shows them; at a
-        // larger scale target pixels land in them and the background shows
-        // through as thin dark lines. Above 1x every edge of an opaque
-        // triangle is pushed out by half a target pixel, which closes gaps
-        // up to one target pixel wide. The vertices move along the miter of
-        // their two edges; colours, depth and texture coordinates stay with
-        // the vertex (the texture stretches by half a pixel over the
-        // triangle, too little to see, and nothing is sampled outside the
-        // range the game gave). Blended draws keep their exact edges: an
-        // overlap there would draw a lighter or darker seam. Sprites (2D)
-        // keep theirs too. BEN10_NATIVE_CLOSE_GAPS=0 turns it off.
+        // polygons whose edges do not have exactly the same vertices (the
+        // sky in Grand Canyon, the sea in Oil Derrick). At 640x448 no gap
+        // holds a PS2 sample point, so the PS2 never shows them; at a larger
+        // scale target pixels land in them and the background shows through
+        // as thin dark lines.
+        //
+        // Above 1x, the outline of each draw's mesh is pushed out by a little
+        // over half a target pixel. An edge is part of the outline when no
+        // other triangle of the draw has the same two vertices; the edges a
+        // mesh shares inside (a quad's diagonal, a strip's inner edges) stay
+        // where they are, so a translucent mesh is never drawn twice over
+        // itself. A gap is always between edges that are not shared, so both
+        // sides of it move and it closes. Each outline vertex moves once (all
+        // its triangles see the same new position): to where its two outline
+        // edges, each moved out, meet, limited to 3 times the amount at sharp
+        // corners. Colours, depth and texture coordinates stay with the
+        // vertex. Sprites (2D, edge-aligned, findings/43) keep their edges.
+        // BEN10_NATIVE_CLOSE_GAPS=0 turns it off.
         bool closeGapsEnabled()
         {
             static const bool enabled = []
@@ -138,75 +144,154 @@ namespace ben10::native
             return enabled;
         }
 
-        // Pushes the edges of each triangle of `v` (a triangle list, PS2
-        // pixels) out by `amount` target pixels, `sx` and `sy` target
-        // pixels per PS2 pixel.
-        template <typename V>
-        void pushEdgesOut(V *v, uint32_t count, float sx, float sy, float amount)
+        class GapCloser
         {
-            for (uint32_t t = 0; t + 2u < count; t += 3u)
+        public:
+            // `v`: a triangle list in PS2 pixels; `sx`, `sy`: target pixels
+            // per PS2 pixel; `amount`: target pixels.
+            template <typename V>
+            void apply(V *v, uint32_t count, float sx, float sy, float amount)
             {
-                // Target-pixel positions.
-                float px[3], py[3];
-                for (uint32_t i = 0; i < 3u; ++i)
+                count -= count % 3u;
+                if (count == 0u)
+                    return;
+                // 1. One id per distinct position (exact float bits).
+                m_vertexIds.clear();
+                m_ids.resize(count);
+                m_px.clear();
+                m_py.clear();
+                for (uint32_t i = 0; i < count; ++i)
                 {
-                    px[i] = v[t + i].x * sx;
-                    py[i] = v[t + i].y * sy;
+                    uint32_t bx, by;
+                    std::memcpy(&bx, &v[i].x, 4);
+                    std::memcpy(&by, &v[i].y, 4);
+                    const uint64_t key = (uint64_t(bx) << 32) | by;
+                    auto [it, added] = m_vertexIds.try_emplace(key, uint32_t(m_px.size()));
+                    if (added)
+                    {
+                        m_px.push_back(v[i].x * sx);
+                        m_py.push_back(v[i].y * sy);
+                    }
+                    m_ids[i] = it->second;
                 }
-                const float area2 = (px[1] - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (py[1] - py[0]);
-                if (!(std::fabs(area2) > 1e-4f))
-                    continue; // degenerate: nothing to cover
-                const float orient = area2 > 0.0f ? 1.0f : -1.0f;
-                // Outward unit normal of edge i (from vertex i to i+1).
-                float nx[3], ny[3];
-                bool ok = true;
-                for (uint32_t i = 0; i < 3u; ++i)
+                // 2. How many triangles use each edge (degenerate ones none).
+                m_edges.clear();
+                m_live.assign(count / 3u, 0u);
+                for (uint32_t t = 0; t < count / 3u; ++t)
                 {
-                    const uint32_t j = (i + 1u) % 3u;
-                    const float ex = px[j] - px[i];
-                    const float ey = py[j] - py[i];
-                    const float len = std::sqrt(ex * ex + ey * ey);
-                    if (!(len > 1e-6f))
-                    {
-                        ok = false;
-                        break;
-                    }
-                    // With a positive signed area the inside lies to the
-                    // left of each edge (-ey, ex), so the outside is
-                    // (ey, -ex); orient flips both for the other winding.
-                    nx[i] = orient * ey / len;
-                    ny[i] = orient * -ex / len;
+                    const uint32_t a = m_ids[t * 3u], b = m_ids[t * 3u + 1u], c = m_ids[t * 3u + 2u];
+                    const float area2 = (m_px[b] - m_px[a]) * (m_py[c] - m_py[a]) - (m_px[c] - m_px[a]) * (m_py[b] - m_py[a]);
+                    if (a == b || b == c || a == c || !(std::fabs(area2) > 1e-4f))
+                        continue;
+                    m_live[t] = area2 > 0.0f ? 1u : 2u;
+                    ++m_edges[edgeKey(a, b)];
+                    ++m_edges[edgeKey(b, c)];
+                    ++m_edges[edgeKey(c, a)];
                 }
-                if (!ok)
-                    continue;
-                for (uint32_t i = 0; i < 3u; ++i)
+                // 3. The outward normals of the outline edges, per vertex.
+                const size_t n = m_px.size();
+                m_normals.assign(n * 4u, 0.0f); // first and second normal
+                m_normalCount.assign(n, 0u);
+                m_sumX.assign(n, 0.0f);
+                m_sumY.assign(n, 0.0f);
+                for (uint32_t t = 0; t < count / 3u; ++t)
                 {
-                    // Vertex i joins edge (i-1) and edge i.
-                    const uint32_t prev = (i + 2u) % 3u;
-                    const float ax = nx[prev], ay = ny[prev];
-                    const float bx = nx[i], by = ny[i];
-                    const float dot = ax * bx + ay * by;
-                    // The miter (a + b) / (1 + a.b) moves both edges by
-                    // exactly 1; it grows without bound at sharp corners,
-                    // so it is limited to 3 (a sliver's tip moves less).
-                    float mx = ax + bx, my = ay + by;
-                    const float denom = 1.0f + dot;
-                    if (denom > 1e-3f)
+                    if (!m_live[t])
+                        continue;
+                    // With a positive signed area the inside lies to the left
+                    // of each edge (-ey, ex), the outside at (ey, -ex).
+                    const float orient = m_live[t] == 1u ? 1.0f : -1.0f;
+                    for (uint32_t e = 0; e < 3u; ++e)
                     {
-                        mx /= denom;
-                        my /= denom;
+                        const uint32_t i = m_ids[t * 3u + e], j = m_ids[t * 3u + (e + 1u) % 3u];
+                        if (m_edges[edgeKey(i, j)] != 1u)
+                            continue; // shared inside the mesh
+                        const float ex = m_px[j] - m_px[i], ey = m_py[j] - m_py[i];
+                        const float len = std::sqrt(ex * ex + ey * ey);
+                        if (!(len > 1e-6f))
+                            continue;
+                        const float nx = orient * ey / len, ny = orient * -ex / len;
+                        addNormal(i, nx, ny);
+                        addNormal(j, nx, ny);
                     }
-                    const float mlen = std::sqrt(mx * mx + my * my);
-                    if (mlen > 3.0f)
+                }
+                // 4. Each outline vertex's move.
+                m_dx.assign(n, 0.0f);
+                m_dy.assign(n, 0.0f);
+                const float limit = 3.0f * amount;
+                for (size_t k = 0; k < n; ++k)
+                {
+                    float dx = 0.0f, dy = 0.0f;
+                    if (m_normalCount[k] == 2u)
                     {
-                        mx *= 3.0f / mlen;
-                        my *= 3.0f / mlen;
+                        // Both edges moved out by `amount`: n1.d = n2.d = amount.
+                        const float n1x = m_normals[k * 4u], n1y = m_normals[k * 4u + 1u];
+                        const float n2x = m_normals[k * 4u + 2u], n2y = m_normals[k * 4u + 3u];
+                        const float det = n1x * n2y - n1y * n2x;
+                        if (std::fabs(det) > 0.05f)
+                        {
+                            dx = amount * (n2y - n1y) / det;
+                            dy = amount * (n1x - n2x) / det;
+                        }
+                        else
+                            direction(m_sumX[k], m_sumY[k], amount, dx, dy); // nearly straight
                     }
-                    v[t + i].x = (px[i] + amount * mx) / sx;
-                    v[t + i].y = (py[i] + amount * my) / sy;
+                    else if (m_normalCount[k] != 0u)
+                        direction(m_sumX[k], m_sumY[k], amount, dx, dy); // an odd vertex
+                    const float len = std::sqrt(dx * dx + dy * dy);
+                    if (len > limit)
+                    {
+                        dx *= limit / len;
+                        dy *= limit / len;
+                    }
+                    m_dx[k] = dx;
+                    m_dy[k] = dy;
+                }
+                // 5. The new positions.
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const uint32_t k = m_ids[i];
+                    if (m_dx[k] != 0.0f || m_dy[k] != 0.0f)
+                    {
+                        v[i].x = (m_px[k] + m_dx[k]) / sx;
+                        v[i].y = (m_py[k] + m_dy[k]) / sy;
+                    }
                 }
             }
-        }
+
+        private:
+            static uint64_t edgeKey(uint32_t a, uint32_t b)
+            {
+                return a < b ? (uint64_t(a) << 32) | b : (uint64_t(b) << 32) | a;
+            }
+            void addNormal(uint32_t k, float nx, float ny)
+            {
+                if (m_normalCount[k] < 2u)
+                {
+                    m_normals[k * 4u + m_normalCount[k] * 2u] = nx;
+                    m_normals[k * 4u + m_normalCount[k] * 2u + 1u] = ny;
+                }
+                ++m_normalCount[k];
+                m_sumX[k] += nx;
+                m_sumY[k] += ny;
+            }
+            static void direction(float x, float y, float amount, float &dx, float &dy)
+            {
+                const float len = std::sqrt(x * x + y * y);
+                if (len > 1e-3f)
+                {
+                    dx = amount * x / len;
+                    dy = amount * y / len;
+                }
+            }
+
+            std::unordered_map<uint64_t, uint32_t> m_vertexIds;
+            std::unordered_map<uint64_t, uint32_t> m_edges;
+            std::vector<uint32_t> m_ids;
+            std::vector<uint8_t> m_live; // 0 degenerate, 1 positive area, 2 negative
+            std::vector<float> m_px, m_py, m_normals, m_sumX, m_sumY, m_dx, m_dy;
+            std::vector<uint32_t> m_normalCount;
+        };
 
         bool isDepthPsm(uint32_t psm) { return psm == 0x30u || psm == 0x31u || psm == 0x32u || psm == 0x3Au; }
         bool isIndexedPsm(uint32_t psm)
@@ -1804,7 +1889,7 @@ namespace ben10::native
                 auto *dst = static_cast<Vertex *>(m_cmd->allocate_vertex_data(0, count * sizeof(Vertex), sizeof(Vertex)));
                 std::memcpy(dst, vertices, count * sizeof(Vertex));
                 if (closeGaps)
-                    pushEdgesOut(dst, count, m_scaleX, m_scaleY, 0.5f);
+                    m_gapCloser.apply(dst, count, m_scaleX, m_scaleY, 0.6f);
                 if (depthFromColour)
                 {
                     for (uint32_t i = 0; i < count; ++i)
@@ -2047,8 +2132,8 @@ namespace ben10::native
                 // Alpha test (TEST ATE/ATST/AREF/AFAIL): one draw, or two
                 // when failing pixels still write something.
                 const bool ate = test & 1u;
-                // findings/65 s.6: opaque triangles above 1x.
-                const bool closeGaps = closeGapsEnabled() && !k.abe && !k.sprite &&
+                // findings/65 s.7: mesh outlines above 1x, blended or not.
+                const bool closeGaps = closeGapsEnabled() && !k.sprite &&
                                        (m_scaleX > 1.001f || m_scaleY > 1.001f);
                 const uint32_t afail = (test >> 12) & 3u;
                 if (!ate || ((test >> 1) & 7u) == 1u)
@@ -2224,6 +2309,7 @@ namespace ben10::native
 
             float m_tracePixelX = -1.0f, m_tracePixelY = -1.0f; // tools: BEN10_NATIVE_PIXEL
 
+            GapCloser m_gapCloser;      // findings/65 s.7, used by emit (the render thread)
             float m_scaleX = 1.0f;      // surface pixels per PS2 pixel, across
             float m_scaleY = 1.0f;      // and down
             float m_outputScaleX = 1.0f; // presented pixels per PS2 pixel, across

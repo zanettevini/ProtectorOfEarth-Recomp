@@ -157,3 +157,38 @@ windings; the gap closes, each edge moves 1/6 PS2 pixel); the game on
 Linux at 3x to the boot screens. A 3D level was not reached here; the
 lines are to be checked on Windows at the Grand Canyon sky and the Oil
 Derrick sea.
+
+## 7. The first version did not close the sky's line; outlines only
+
+The maintainer ran build b10d2d6 with `close_gaps = 1` at "Screen"
+(2026-12-20): the sky's line in Grand Canyon stayed. The first version
+skipped blended draws (ABE), and the likely reason is that the sky is
+drawn with blending on; not traced (BEN10_NATIVE_PIXEL would show it).
+
+Blended draws could not simply be included: pushing every edge out makes
+the triangles of a mesh overlap along the edges they share inside (a
+quad's diagonal), which a translucent mesh would draw twice. The second
+version (`GapCloser` in `native_renderer.cpp`) moves only each draw's
+mesh outline:
+
+1. Vertices with exactly the same position get one id.
+2. An edge used by two triangles of the draw is inside the mesh and stays.
+   A gap is always between edges that are not shared (shared ones have the
+   same vertices), so every gap has outline edges on both sides.
+3. Each outline vertex moves once, for all its triangles, to where its two
+   outline edges meet after each has moved out by 0.6 target pixels
+   (limited to three times that at sharp corners); a vertex with more or
+   fewer outline edges moves 0.6 along the sum of their normals. Inner
+   vertices do not move, so the mesh stays closed inside.
+4. Every non-sprite draw above 1x, blended or not.
+
+Side effects: a draw's outline is 0.6 target pixels larger (objects, and
+translucent effects at their edges); where two separate meshes met with a
+gap they now overlap by up to about a target pixel, which a translucent
+pair draws twice there.
+
+Tested: two quads of two triangles each with a 0.05 PS2 pixel gap, one
+draw, 3x: the diagonals stay shared, the outline moves 0.2 PS2 pixels, the
+gap closes. The renderer compiled on Linux (`ben10_native`); the game was
+not run here this time (no game files in this environment). To check on
+Windows at the Grand Canyon sky and the Oil Derrick sea.
