@@ -122,7 +122,7 @@ namespace ben10::native
         // scale target pixels land in them and the background shows through
         // as thin dark lines.
         //
-        // Above 1x, the outline of each draw's mesh is pushed out by a little
+        // Above 1x, the outline of each draw's mesh is pushed out by about a
         // target pixel (closeGapsAmount). An edge is part of the outline when no
         // other triangle of the draw has the same two vertices; the edges a
         // mesh shares inside (a quad's diagonal, a strip's inner edges) stay
