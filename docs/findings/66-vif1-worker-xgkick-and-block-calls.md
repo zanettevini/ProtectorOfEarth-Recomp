@@ -85,3 +85,27 @@ with `BEN10_VU1_CAPTURE=<folder>` (`vu_core_runner.cpp`, before each VU1
 resume): every 257th resume (`BEN10_VU1_CAPTURE_EVERY`), the code and data
 memories and the registers with the resume's TOP/ITOP, in a ring of 240,
 so the folder keeps the last 240 when the game closes.
+
+## 5. Where a hot block's time goes (replay, before the change)
+
+The first captures from the game (30 VU1 workloads from the end of an Oil
+Derrick fight, `BEN10_VU1_CAPTURE`): `ben10_vu1_replay --sum` gives the
+same checksums with the reference interpreter and with the translated
+code (lean bodies on, 811 lean bodies run). Optimised build
+(RelWithDebInfo), `--native --reps 300` with fast VU math: 87.6 M VU
+cycles/s (the reference interpreter: 11.7 M).
+
+callgrind with per-instruction costs on block `b14F8_194` (34 body
+pairs), each instruction's cost given to the generated line it came from
+(`addr2line -i`): the lean body 84%, the block's tail (the ready cycles,
+the branch pair and the delay slot pair through the exact step, the
+checks before `goto again`) 15%, the entry checks 1%; the functions it
+calls add about 6% more. Inside the lean body most of the cost is the
+FMAC code itself (the fast mode's result clamping and flags, lane
+blends), then the per-pass loads and stores of the registers, the store
+commits and the ready-cycle updates.
+
+So keeping the loop inside the lean body (s.3) can save at most the tail
+and the per-pass loads, stores and checks: of the order of a third of a
+hot block's time, about 15% of the VIF1 worker in the fight. The
+arithmetic stays.
