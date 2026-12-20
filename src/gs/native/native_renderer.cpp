@@ -1956,10 +1956,19 @@ namespace ben10::native
             // address).
             void emit(const Vertex *vertices, uint32_t count, bool depthFromColour, uint32_t zpsm, bool closeGaps = false)
             {
+                if (closeGaps)
+                {
+                    // Worked on in ordinary memory, then copied: the vertex
+                    // buffer is GPU memory mapped write-combined, where
+                    // reads are uncached and many times slower (the gap
+                    // closer reads each vertex several times; done in place
+                    // it slowed Grand Canyon to 9 frames/s, findings/65 s.9).
+                    m_gapScratch.assign(vertices, vertices + count);
+                    m_gapCloser.apply(m_gapScratch.data(), count, m_scaleX, m_scaleY, 0.6f);
+                    vertices = m_gapScratch.data();
+                }
                 auto *dst = static_cast<Vertex *>(m_cmd->allocate_vertex_data(0, count * sizeof(Vertex), sizeof(Vertex)));
                 std::memcpy(dst, vertices, count * sizeof(Vertex));
-                if (closeGaps)
-                    m_gapCloser.apply(dst, count, m_scaleX, m_scaleY, 0.6f);
                 if (depthFromColour)
                 {
                     for (uint32_t i = 0; i < count; ++i)
@@ -2380,6 +2389,7 @@ namespace ben10::native
             float m_tracePixelX = -1.0f, m_tracePixelY = -1.0f; // tools: BEN10_NATIVE_PIXEL
 
             GapCloser m_gapCloser;      // findings/65 s.7, used by emit (the render thread)
+            std::vector<Vertex> m_gapScratch; // its working copy of a draw's vertices
             float m_scaleX = 1.0f;      // surface pixels per PS2 pixel, across
             float m_scaleY = 1.0f;      // and down
             float m_outputScaleX = 1.0f; // presented pixels per PS2 pixel, across

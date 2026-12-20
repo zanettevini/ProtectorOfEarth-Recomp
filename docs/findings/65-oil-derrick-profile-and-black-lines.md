@@ -213,3 +213,21 @@ same.
 Close Gaps is off by default now (`close_gaps = 0`) until it is seen on
 Windows to close the sky's line without the slowdown; a settings file
 that has `close_gaps = 1` keeps it on.
+
+## 9. Still slow with flat tables: the reads were from GPU memory
+
+Build bc1eba0, Grand Canyon at 6x (2026-12-20): with `close_gaps = 1`
+8.8 frames/s (game speed 23%); with `close_gaps = 0` 42.2 frames/s (game
+speed 97%). So the table change of s.8 was not the cause. `emit` ran the
+gap closer on the vertex buffer itself, which Granite maps from GPU memory
+write-combined: writes are fast, reads uncached and many times slower,
+and the gap closer reads every vertex several times. (The first version,
+which also read there, touched only the opaque draws.) It now works on a
+copy in ordinary memory (`m_gapScratch`) and copies the result into the
+buffer.
+
+The 42 frames/s with the option off is the cost of 6x (3840x2688 inside,
+four times the pixels of "Screen"); the same place ran at 58 frames/s at
+"Screen" with b10d2d6.
+
+Tested: the renderer compiled on Linux; the game was not run here.
