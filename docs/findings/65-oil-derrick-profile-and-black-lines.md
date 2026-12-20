@@ -111,3 +111,21 @@ at the same places:
    16:9 path.
 4. Renderer "CPU GS" (Experimental) on the results screen: if the bar
    goes, the native renderer.
+
+## 5. Check 2 done: it comes with the resolution (2026-12-19)
+
+The maintainer compared one spot at the start of the Grand Canyon level
+(standing still, the PC Settings Graphics page open over it), Fast VU Math
+on both times: at "Screen" (1920x1080) a thin dark line runs down the sky
+from the top edge to the horizon, slightly slanted and made of straight
+pieces, each a different edge of the sky's polygons; at 1x the same
+picture has no line. So the gaps exist in the vertex positions and the PS2
+resolution hides them (none contains a PS2 sample point); the larger
+picture samples between them. Check 1 (Fast VU Math off at "Screen", the
+same spot) still decides between the game's data and the fast VU math.
+
+If it is the game's data, a fix in the native renderer: above 1x, push the
+edges of opaque triangles out by about half a target pixel (on the CPU,
+where `Recorder::Submit` turns each primitive into its own three
+vertices), so gaps narrower than a target pixel close; blended draws keep
+their exact edges (an overlap would show as a brighter seam).
