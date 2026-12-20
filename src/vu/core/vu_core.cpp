@@ -612,6 +612,110 @@ void Core::xgkickEvent()
 }
 
 
+bool Core::drainXgkickAtOnce()
+{
+    // Called by flushPipelines when PATH1 is the only thing still running:
+    // no VU instruction runs any more, so nothing writes VU memory before
+    // the transfer ends, and reading the rest of the packet now gives the
+    // bytes the qword-by-qword steps would read. The step by step loop moves
+    // one qword per xgkickEvent: the first at max(m_cycle + 1,
+    // m_xgkickNextCycle), then one every two cycles, and stops on the cycle
+    // of the last qword. That loop was about 5% of the VIF1 worker in a busy
+    // fight (findings/66 s.1).
+    if (!m_xgkick.active || !m_activeVuData || m_activeVuDataSize < 16u)
+        return false;
+
+    const uint32_t size = m_activeVuDataSize;
+    const bool powerOfTwo = (size & (size - 1u)) == 0u;
+    // Copies `bytes` (a multiple of 16) of the packet from `offset` on,
+    // wrapping around VU memory as progressXgkick does.
+    const auto copyRange = [&](uint32_t offset, uint32_t bytes)
+    {
+        while (bytes > 0u)
+        {
+            const uint32_t sourceOffset = m_xgkick.sourceAddress + offset;
+            const uint32_t source = powerOfTwo ? (sourceOffset & (size - 1u)) : sourceOffset % size;
+            if (source + 16u > size)
+            {
+                // A qword across the end of VU memory (only when the size is
+                // not a multiple of 16): byte by byte, as progressXgkick.
+                for (uint32_t i = 0; i < 16u; ++i)
+                    m_xgkick.packet[offset + i] = m_activeVuData[(m_xgkick.sourceAddress + offset + i) % size];
+                offset += 16u;
+                bytes -= 16u;
+                continue;
+            }
+            uint32_t chunk = std::min(bytes, size - source);
+            chunk &= ~15u;
+            std::memcpy(m_xgkick.packet.data() + offset, m_activeVuData + source, chunk);
+            offset += chunk;
+            bytes -= chunk;
+        }
+    };
+
+    uint32_t copied = m_xgkick.copiedBytes;
+    uint32_t tagEnd = m_xgkick.currentTagEnd;
+    bool eop = m_xgkick.currentTagEop;
+    uint32_t total = m_xgkick.totalBytes;
+    uint64_t qwords = 0;
+    for (;;)
+    {
+        if (tagEnd == 0u)
+        {
+            // The next qword is a GIFtag.
+            if (copied > XgkickPipeline::kBufferSize - 16u)
+                return false; // reported by the step by step code
+            copyRange(copied, 16u);
+            uint64_t tagLo = 0;
+            std::memcpy(&tagLo, m_xgkick.packet.data() + copied, sizeof(tagLo));
+            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+            const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
+            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+            if (nreg == 0u)
+                nreg = 16u;
+            uint64_t tagBytes = 16u;
+            if (format == 0u)
+                tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
+            else if (format == 1u)
+                tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;
+            else
+                tagBytes += static_cast<uint64_t>(nloop) * 16u; // IMAGE, and FLG=3 like it
+            if (tagBytes > XgkickPipeline::kBufferSize - copied)
+                return false; // reported by the step by step code
+            tagEnd = copied + static_cast<uint32_t>(tagBytes);
+            eop = ((tagLo >> 15) & 1u) != 0u;
+            if (eop)
+                total = tagEnd;
+            copied += 16u;
+            ++qwords;
+        }
+        if (copied < tagEnd)
+        {
+            // The tag's data (tag sizes are whole qwords).
+            const uint32_t bytes = tagEnd - copied;
+            copyRange(copied, bytes);
+            copied = tagEnd;
+            qwords += bytes / 16u;
+        }
+        if (eop)
+            break;
+        tagEnd = 0u; // the next qword is another GIFtag
+    }
+
+    if (qwords == 0u)
+        return false; // (not reached: an active transfer has a qword left)
+    m_xgkick.copiedBytes = copied;
+    m_xgkick.currentTagEnd = tagEnd;
+    m_xgkick.currentTagEop = eop;
+    m_xgkick.totalBytes = total;
+    const uint64_t first = std::max(m_cycle + 1u, m_xgkickNextCycle);
+    m_cycle = first + 2u * (qwords - 1u);
+    m_state.cycles = m_cycle;
+    finishXgkick();
+    m_xgkickNextCycle = UINT64_MAX;
+    return true;
+}
+
 void Core::advanceTo(uint64_t targetCycle)
 {
     while (m_cycle < targetCycle)
@@ -655,6 +759,8 @@ void Core::flushPipelines()
             // Only PATH1 is still running: each cycle only counts and moves
             // XGKICK on (commitReadyPipelines has nothing to do), so step
             // just those two, without the per-cycle pipeline scans.
+            if (drainXgkickAtOnce())
+                continue;
             while (m_xgkick.active)
             {
                 ++m_cycle;

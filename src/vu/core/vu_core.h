@@ -637,6 +637,11 @@ private:
     // (findings/21 s.33; progressXgkick was called on every cycle before).
     void xgkickEvent();
     void finishXgkick();
+    // The rest of an XGKICK in one go, when nothing else is pending (the
+    // program has ended, flushPipelines): the same packet, the same final
+    // cycle as one xgkickEvent per qword. False (nothing changed) when it
+    // would hit a case the step by step code reports (findings/66 s.2).
+    bool drainXgkickAtOnce();
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
     void markPairWrites(const DecodedInstructionPair &decoded);
     // The same two for a pair known at compile time, unrolled.

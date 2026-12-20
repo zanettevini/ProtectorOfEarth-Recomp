@@ -56,6 +56,8 @@ in the download.
 - Busy fights (the Oil Derrick boss) stay at 30 fps instead of switching
   back and forth with 60; the sound no longer slows down by up to 10% or
   crackles when the frame rate drops (findings/64).
+- A VU1 program's remaining XGKICK is copied in one go when the program
+  ends, instead of one qword every other cycle (findings/66).
 - Less copying overhead in busy scenes: GIF packets and big VIF1 frame
   lists reuse their buffers instead of allocating new ones (findings/65,
   patch 0120).
