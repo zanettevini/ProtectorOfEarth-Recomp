@@ -145,6 +145,20 @@ namespace ben10::native
             return enabled;
         }
 
+        // How far the outlines move, in target pixels: 0.6, or
+        // BEN10_NATIVE_CLOSE_GAPS_PX (0.1-3) to try wider gaps (findings/65
+        // s.10: 0.6 left the wide top of each gap in the Grand Canyon sky).
+        float closeGapsAmount()
+        {
+            static const float amount = []
+            {
+                const char *value = std::getenv("BEN10_NATIVE_CLOSE_GAPS_PX");
+                float parsed = value ? static_cast<float>(std::atof(value)) : 0.0f;
+                return (parsed >= 0.1f && parsed <= 3.0f) ? parsed : 0.6f;
+            }();
+            return amount;
+        }
+
         class GapCloser
         {
         public:
@@ -1964,7 +1978,7 @@ namespace ben10::native
                     // closer reads each vertex several times; done in place
                     // it slowed Grand Canyon to 9 frames/s, findings/65 s.9).
                     m_gapScratch.assign(vertices, vertices + count);
-                    m_gapCloser.apply(m_gapScratch.data(), count, m_scaleX, m_scaleY, 0.6f);
+                    m_gapCloser.apply(m_gapScratch.data(), count, m_scaleX, m_scaleY, closeGapsAmount());
                     vertices = m_gapScratch.data();
                 }
                 auto *dst = static_cast<Vertex *>(m_cmd->allocate_vertex_data(0, count * sizeof(Vertex), sizeof(Vertex)));

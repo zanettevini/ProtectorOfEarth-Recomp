@@ -231,3 +231,17 @@ four times the pixels of "Screen"); the same place ran at 58 frames/s at
 "Screen" with b10d2d6.
 
 Tested: the renderer compiled on Linux; the game was not run here.
+
+## 10. Speed back; the sky's line only partly closed
+
+Build 9504b17, Grand Canyon at "Screen" with `close_gaps = 1`: 59.1
+frames/s, game speed 99% (2026-12-20), so s.9 removed the slowdown. The
+sky's line is now broken into dashes, one per row of the sky's polygons:
+the lower part of each row's gap is closed, the top part (dark, fading
+downwards) is not. The gap is wider at the top of each row than the 0.6
+target pixels by which each side moves (1.2 together).
+
+`BEN10_NATIVE_CLOSE_GAPS_PX` (0.1 to 3, a line in `ben10_poe.ini`) sets
+how far the outlines move, to find what closes it; outlines grow by the
+same amount, so the smallest that works is wanted. Close Gaps stays off
+by default for the first release.
