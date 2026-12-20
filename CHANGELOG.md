@@ -59,9 +59,9 @@ in the download.
 - Less copying overhead in busy scenes: GIF packets and big VIF1 frame
   lists reuse their buffers instead of allocating new ones (findings/65,
   patch 0120).
-- **Close Gaps**: no more thin dark lines between polygons above 1x (the
-  sky in Grand Canyon, the sea in Oil Derrick); on by default, in PC
-  Settings' Graphics page (findings/65).
+- **Close Gaps** (experimental, off by default): closes the thin dark
+  lines between polygons above 1x (the sky in Grand Canyon, the sea in Oil
+  Derrick); in PC Settings' Graphics page (findings/65).
 - **Skip Intro Videos**: the five logo movies at boot can be skipped (PC
   Settings, the launcher's Game tab).
 - The launcher's Settings page has three tabs: General, **Game** (the

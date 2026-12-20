@@ -133,13 +133,14 @@ namespace ben10::native
         // edges, each moved out, meet, limited to 3 times the amount at sharp
         // corners. Colours, depth and texture coordinates stay with the
         // vertex. Sprites (2D, edge-aligned, findings/43) keep their edges.
-        // BEN10_NATIVE_CLOSE_GAPS=0 turns it off.
+        // Off unless BEN10_NATIVE_CLOSE_GAPS=1 (not yet seen to close the
+        // sky's line on Windows, findings/65 s.8).
         bool closeGapsEnabled()
         {
             static const bool enabled = []
             {
                 const char *value = std::getenv("BEN10_NATIVE_CLOSE_GAPS");
-                return !(value && value[0] == '0');
+                return value && value[0] == '1';
             }();
             return enabled;
         }
@@ -156,7 +157,7 @@ namespace ben10::native
                 if (count == 0u)
                     return;
                 // 1. One id per distinct position (exact float bits).
-                m_vertexIds.clear();
+                m_vertexIds.begin(count);
                 m_ids.resize(count);
                 m_px.clear();
                 m_py.clear();
@@ -166,16 +167,17 @@ namespace ben10::native
                     std::memcpy(&bx, &v[i].x, 4);
                     std::memcpy(&by, &v[i].y, 4);
                     const uint64_t key = (uint64_t(bx) << 32) | by;
-                    auto [it, added] = m_vertexIds.try_emplace(key, uint32_t(m_px.size()));
+                    bool added = false;
+                    const uint32_t id = m_vertexIds.find(key, uint32_t(m_px.size()), added);
                     if (added)
                     {
                         m_px.push_back(v[i].x * sx);
                         m_py.push_back(v[i].y * sy);
                     }
-                    m_ids[i] = it->second;
+                    m_ids[i] = id;
                 }
                 // 2. How many triangles use each edge (degenerate ones none).
-                m_edges.clear();
+                m_edges.begin(count);
                 m_live.assign(count / 3u, 0u);
                 for (uint32_t t = 0; t < count / 3u; ++t)
                 {
@@ -184,9 +186,10 @@ namespace ben10::native
                     if (a == b || b == c || a == c || !(std::fabs(area2) > 1e-4f))
                         continue;
                     m_live[t] = area2 > 0.0f ? 1u : 2u;
-                    ++m_edges[edgeKey(a, b)];
-                    ++m_edges[edgeKey(b, c)];
-                    ++m_edges[edgeKey(c, a)];
+                    bool added = false;
+                    ++m_edges.find(edgeKey(a, b), 0u, added);
+                    ++m_edges.find(edgeKey(b, c), 0u, added);
+                    ++m_edges.find(edgeKey(c, a), 0u, added);
                 }
                 // 3. The outward normals of the outline edges, per vertex.
                 const size_t n = m_px.size();
@@ -204,7 +207,7 @@ namespace ben10::native
                     for (uint32_t e = 0; e < 3u; ++e)
                     {
                         const uint32_t i = m_ids[t * 3u + e], j = m_ids[t * 3u + (e + 1u) % 3u];
-                        if (m_edges[edgeKey(i, j)] != 1u)
+                        if (m_edges.get(edgeKey(i, j)) != 1u)
                             continue; // shared inside the mesh
                         const float ex = m_px[j] - m_px[i], ey = m_py[j] - m_py[i];
                         const float len = std::sqrt(ex * ex + ey * ey);
@@ -285,8 +288,75 @@ namespace ben10::native
                 }
             }
 
-            std::unordered_map<uint64_t, uint32_t> m_vertexIds;
-            std::unordered_map<uint64_t, uint32_t> m_edges;
+            // Open-addressing tables reused from draw to draw. A slot is in
+            // use when its stamp equals the current generation, so starting
+            // a draw costs nothing however large an earlier draw was (the
+            // first version used std::unordered_map, whose clear() walks
+            // every bucket: with thousands of draws a frame it brought the
+            // game to 10 frames/s, findings/65 s.8).
+            struct FlatTable
+            {
+                std::vector<uint64_t> keys;
+                std::vector<uint32_t> values;
+                std::vector<uint32_t> stamps;
+                uint32_t mask = 0;
+                uint32_t generation = 0;
+
+                void begin(size_t entries)
+                {
+                    size_t capacity = 64;
+                    while (capacity < entries * 2u)
+                        capacity <<= 1u;
+                    if (capacity > keys.size())
+                    {
+                        keys.assign(capacity, 0u);
+                        values.assign(capacity, 0u);
+                        stamps.assign(capacity, 0u);
+                        generation = 0;
+                    }
+                    mask = static_cast<uint32_t>(capacity - 1u);
+                    if (++generation == 0u)
+                    {
+                        std::fill(stamps.begin(), stamps.end(), 0u);
+                        generation = 1;
+                    }
+                }
+                // The value for `key`; a new key starts at `initial`.
+                // `added` says whether it was new.
+                uint32_t &find(uint64_t key, uint32_t initial, bool &added)
+                {
+                    uint64_t h = key * 0x9E3779B97F4A7C15ull;
+                    uint32_t slot = static_cast<uint32_t>(h >> 32) & mask;
+                    while (stamps[slot] == generation)
+                    {
+                        if (keys[slot] == key)
+                        {
+                            added = false;
+                            return values[slot];
+                        }
+                        slot = (slot + 1u) & mask;
+                    }
+                    stamps[slot] = generation;
+                    keys[slot] = key;
+                    values[slot] = initial;
+                    added = true;
+                    return values[slot];
+                }
+                uint32_t get(uint64_t key) const
+                {
+                    uint64_t h = key * 0x9E3779B97F4A7C15ull;
+                    uint32_t slot = static_cast<uint32_t>(h >> 32) & mask;
+                    while (stamps[slot] == generation)
+                    {
+                        if (keys[slot] == key)
+                            return values[slot];
+                        slot = (slot + 1u) & mask;
+                    }
+                    return 0u;
+                }
+            };
+            FlatTable m_vertexIds;
+            FlatTable m_edges;
             std::vector<uint32_t> m_ids;
             std::vector<uint8_t> m_live; // 0 degenerate, 1 positive area, 2 negative
             std::vector<float> m_px, m_py, m_normals, m_sumX, m_sumY, m_dx, m_dy;

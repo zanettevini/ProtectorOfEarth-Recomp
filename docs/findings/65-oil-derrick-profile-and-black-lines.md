@@ -192,3 +192,24 @@ draw, 3x: the diagonals stay shared, the outline moves 0.2 PS2 pixels, the
 gap closes. The renderer compiled on Linux (`ben10_native`); the game was
 not run here this time (no game files in this environment). To check on
 Windows at the Grand Canyon sky and the Oil Derrick sea.
+
+## 8. The second version was slow; flat tables, and off by default
+
+With build e38cd2e (`close_gaps = 1`) Grand Canyon ran at 10.6 frames/s
+on average (game speed 30%; 8-9 VBlanks/s, "game waited" 966 times per
+600 VBlanks), against 58.1 the night before with the first version at the
+same place. The cost was the `std::unordered_map` tables of `GapCloser`:
+`clear()` walks every bucket, the tables kept the buckets of the largest
+draw, and a frame has thousands of draws (114,349 per 600 VBlanks there),
+most of them small.
+
+The tables are now open-addressing arrays reused from draw to draw; a slot
+counts as used when its stamp equals the current generation, so a draw
+costs only its own vertices. Measured on Linux (`-O2`): a draw of 30,000
+triangles plus 200 small draws, 4.8 ms per frame; that scene sends about
+7,000 triangles per VBlank. The results of the two-quad check are the
+same.
+
+Close Gaps is off by default now (`close_gaps = 0`) until it is seen on
+Windows to close the sky's line without the slowdown; a settings file
+that has `close_gaps = 1` keeps it on.
