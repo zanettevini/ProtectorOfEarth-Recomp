@@ -287,8 +287,10 @@ namespace ben10::sample_profiler
         std::string path = (std::string(value) == "1" || *value == '\0') ? "profile.txt" : value;
         // BEN10_PROFILE_THREAD: one name, or several separated by commas,
         // each sampled into its own file (profile-<name>.txt for
-        // profile.txt).
-        std::string names = "GameThread";
+        // profile.txt). By default the game thread and the VIF1 worker
+        // (the VU1 programs and the GS packets), the two that limit the
+        // frame rate in busy scenes (findings/61, 64).
+        std::string names = "GameThread,VIF1Worker";
         if (const char *wanted = std::getenv("BEN10_PROFILE_THREAD"); wanted && *wanted)
             names = wanted;
         std::vector<std::string> list;

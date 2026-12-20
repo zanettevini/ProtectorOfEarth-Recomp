@@ -26,6 +26,15 @@
 // anyway: 4 s, doubled after each fallback up to 30 s, back to 4 s after
 // 30 s at 60 fps (in case the busy share is not known, or is not the whole
 // story).
+//
+// A failed early resume: when 60 fps falls back again within 10 s of an
+// early resume, the busy share was not the whole story (the Oil Derrick boss,
+// findings/64: the EE thread was 33% busy at 30 fps, yet 60 fps ran at
+// 40-53 VBlanks a second, the EE waiting on the VIF1 worker). From then on
+// the holds end only when their time is up (4, 8, 16, 30 s), until 60 fps
+// has run 30 s without slowing down. Before this, that fight switched 14
+// times in 2 min 42 s, each switch about a second of slow motion and a
+// break in the sound.
 
 #pragma once
 
@@ -46,6 +55,7 @@ namespace ben10::frame_rate_60
         static constexpr double kShortestHoldSeconds = 2.0;
         static constexpr double kRetryBusyShare = 0.42;    // busy at 30 fps under which 60 fits
         static constexpr double kRoomySeconds = 2.0;       // ... for this long
+        static constexpr double kFailedResumeSeconds = 10.0; // a fallback this soon after an early resume: it failed
 
         enum class Action
         {
@@ -72,7 +82,7 @@ namespace ben10::frame_rate_60
             if (holding(now))
             {
                 m_recent = 0;
-                if (busy < 0.0)
+                if (busy < 0.0 || m_earlyResumeFailed)
                     return Action::None;
                 if (busy > kRetryBusyShare)
                 {
@@ -88,6 +98,7 @@ namespace ben10::frame_rate_60
                 m_holdUntil = now;
                 m_goodSince = now;
                 m_roomySince = -1.0;
+                m_lastEarlyResume = now;
                 return Action::Resume;
             }
             const bool slow = rate < kSlowRate;
@@ -97,6 +108,9 @@ namespace ben10::frame_rate_60
                 ++slowWindows;
             if (slowWindows >= kSlowWindowsToFall)
             {
+                if (m_lastEarlyResume >= 0.0 && now - m_lastEarlyResume < kFailedResumeSeconds)
+                    m_earlyResumeFailed = true;
+                m_lastEarlyResume = -1.0;
                 m_recent = 0;
                 m_holdStart = now;
                 m_lastHold = m_nextHold;
@@ -107,9 +121,16 @@ namespace ben10::frame_rate_60
                 return Action::FallBack;
             }
             if (!slow && now - m_goodSince >= kGoodSecondsToReset)
+            {
                 m_nextHold = kFirstHoldSeconds;
+                m_earlyResumeFailed = false;
+            }
             return Action::None;
         }
+
+        // An early resume failed since 60 fps last ran 30 s well: holds end
+        // only on time.
+        bool earlyResumeFailed() const { return m_earlyResumeFailed; }
 
     private:
         bool m_started = false;
@@ -120,5 +141,7 @@ namespace ben10::frame_rate_60
         double m_roomySince = -1.0;     // start of the run of roomy windows in a hold
         double m_nextHold = kFirstHoldSeconds;
         double m_lastHold = kFirstHoldSeconds;
+        double m_lastEarlyResume = -1.0; // when the hold last ended early (-1: not since the last fallback)
+        bool m_earlyResumeFailed = false;
     };
 }

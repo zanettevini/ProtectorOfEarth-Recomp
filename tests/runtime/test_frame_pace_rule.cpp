@@ -4,7 +4,9 @@
 // Where the expected values come from: the rule's own description in
 // frame_pace_rule.h (3 slow windows of the last 4 fall back; a hold ends
 // early after 2 s of at most 42% busy, not before 2 s at 30 fps; otherwise
-// after 4 s, doubled each fallback up to 30 s, back to 4 s after 30 s good).
+// after 4 s, doubled each fallback up to 30 s, back to 4 s after 30 s good;
+// no early end after an early resume that fell back within 10 s, until 30 s
+// good).
 // Windows here are 0.25 s long, as 15 VBlanks are at full speed.
 
 #include "../../src/overrides/frame_pace_rule.h"
@@ -94,13 +96,16 @@ namespace
         const double fell = t;
         EXPECT_EQ(feed(rule, t, 3.0, 60.0, 0.30), Action::Resume); // at 2 s
         EXPECT_NEAR(t - fell, 2.0, 1e-9);
-        // Falls again: the next hold is 8 s; a busy window in the middle of
-        // the room restarts the 2 s.
+        // Falls again, more than 10 s after the resume (a fallback sooner
+        // would mark the early resume as failed, findings/64): the next hold
+        // is 8 s; a busy window in the middle of the room restarts the 2 s.
+        EXPECT_EQ(feed(rule, t, 11.0, 60.0, 0.5), Action::None);
         ASSERT_EQ(feed(rule, t, 1.0, 45.0, 1.0), Action::FallBack);
         EXPECT_DOUBLE_EQ(rule.holdSeconds(), 8.0);
         const double fell2 = t;
         EXPECT_EQ(feed(rule, t, 3.0, 60.0, 0.30), Action::Resume);
         EXPECT_NEAR(t - fell2, 2.0, 1e-9);
+        EXPECT_EQ(feed(rule, t, 11.0, 60.0, 0.5), Action::None);
         ASSERT_EQ(feed(rule, t, 1.0, 45.0, 1.0), Action::FallBack);
         const double fell3 = t;
         EXPECT_EQ(feed(rule, t, 1.5, 60.0, 0.30), Action::None);
@@ -136,5 +141,28 @@ namespace
         EXPECT_EQ(feed(rule, t, 30.0, 60.0, 0.5), Action::None);
         ASSERT_EQ(feed(rule, t, 1.0, 45.0, 1.0), Action::FallBack);
         EXPECT_DOUBLE_EQ(rule.holdSeconds(), 4.0);
+    }
+
+    // findings/64: room at 30 fps (33% busy) but 60 fps still slow. After
+    // the first early resume fails, the holds end only on time.
+    TEST(FramePaceRule, FailedEarlyResumeWaitsForTheHold)
+    {
+        PaceRule rule;
+        rule.start(0.0);
+        double t = 0.0;
+        EXPECT_EQ(feed(rule, t, 1.0, 45.0, 1.0), Action::FallBack); // hold 4 s
+        EXPECT_EQ(feed(rule, t, 3.0, 30.0, 0.33), Action::Resume);  // early, after 2 s
+        EXPECT_FALSE(rule.earlyResumeFailed());
+        EXPECT_EQ(feed(rule, t, 1.0, 45.0, 1.0), Action::FallBack); // failed: hold 8 s
+        EXPECT_TRUE(rule.earlyResumeFailed());
+        EXPECT_DOUBLE_EQ(rule.holdSeconds(), 8.0);
+        const double holdStart = t;
+        EXPECT_EQ(feed(rule, t, 7.5, 30.0, 0.33), Action::None);   // roomy, but no early end
+        EXPECT_TRUE(rule.holding(t));
+        t = holdStart + 8.0;
+        EXPECT_FALSE(rule.holding(t));
+        // 30 s at 60 fps clear it.
+        EXPECT_EQ(feed(rule, t, 31.0, 60.0, 0.6), Action::None);
+        EXPECT_FALSE(rule.earlyResumeFailed());
     }
 }

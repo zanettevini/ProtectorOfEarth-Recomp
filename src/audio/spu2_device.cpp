@@ -20,14 +20,19 @@ namespace ben10::audio
         constexpr uint64_t kMaxCatchUpFrames = 48000u;  // after a longer gap (a pause), skip ahead
         constexpr size_t kRingFrames = 8192u;           // ~170 ms
         constexpr int kStreamFrames = 1024;             // SDL device buffer: 21 ms
-        // The host's audio thread keeps about kTargetFrames queued (50 ms)
-        // and plays the samples slightly faster or slower (up to 10%) to
-        // stay there: when the game runs a little slow for a few seconds
-        // (VBlanks come late, findings/35 s.13), the sound goes on, a little
-        // lower, instead of breaking up into gaps. After an underrun it
-        // waits for half the target before playing again.
-        constexpr double kTargetFrames = 2400.0;
-        constexpr double kMaxRateChange = 0.10;
+        // The host's audio thread keeps about kTargetFrames queued (80 ms)
+        // and plays the samples slightly faster or slower to stay there:
+        // when the game runs a little slow for a few seconds (VBlanks come
+        // late, findings/35 s.13), the sound goes on instead of breaking up.
+        // At most 2% (about a third of a semitone; it was 10%, which made
+        // the sound audibly slower and lower in slow scenes, findings/64).
+        // After an underrun it waits for half the target before playing
+        // again, and the sound fades out and back in over kFadeFrames
+        // instead of jumping to silence and back (the jumps were heard as
+        // crackling).
+        constexpr double kTargetFrames = 3840.0;
+        constexpr double kMaxRateChange = 0.02;
+        constexpr double kFadeFrames = 96.0; // 2 ms
 
         // Created on first use and never destroyed: SDL's audio thread
         // may still call the stream callback while the program exits.
@@ -44,6 +49,8 @@ namespace ben10::audio
             size_t readFrame = 0, writeFrame = 0, queued = 0;
             double readFraction = 0.0; // between readFrame and the next frame
             bool refilling = true;     // after an underrun (or at the start)
+            double gain = 0.0;         // the fade: 0 silent, 1 full (host thread)
+            double lastLeft = 0.0, lastRight = 0.0; // the last frame played, faded out on an underrun
             uint64_t dropped = 0, missing = 0;
         };
 
@@ -140,23 +147,29 @@ namespace ben10::audio
             // The rate for this callback, from how full the ring is.
             double rate = 1.0 + kMaxRateChange * (static_cast<double>(d.queued) - kTargetFrames) / kTargetFrames;
             rate = std::clamp(rate, 1.0 - kMaxRateChange, 1.0 + kMaxRateChange);
+            const double step = 1.0 / kFadeFrames;
             for (unsigned int f = 0; f < frames; ++f)
             {
                 if (d.refilling && static_cast<double>(d.queued) >= kTargetFrames / 2.0)
                     d.refilling = false;
                 if (d.refilling || d.queued < 2u)
                 {
-                    // The game is behind real time: silence until refilled.
+                    // The game is behind real time: the last frame fades to
+                    // silence, which lasts until the ring is refilled.
                     d.refilling = true;
-                    out[2u * f] = 0;
-                    out[2u * f + 1u] = 0;
+                    d.gain = std::max(0.0, d.gain - step);
+                    out[2u * f] = static_cast<int16_t>(d.lastLeft * d.gain);
+                    out[2u * f + 1u] = static_cast<int16_t>(d.lastRight * d.gain);
                     ++d.missing;
                     continue;
                 }
                 const size_t next = (d.readFrame + 1u) % kRingFrames;
                 const double a = 1.0 - d.readFraction, b = d.readFraction;
-                out[2u * f] = static_cast<int16_t>(a * d.ring[2u * d.readFrame] + b * d.ring[2u * next]);
-                out[2u * f + 1u] = static_cast<int16_t>(a * d.ring[2u * d.readFrame + 1u] + b * d.ring[2u * next + 1u]);
+                d.lastLeft = a * d.ring[2u * d.readFrame] + b * d.ring[2u * next];
+                d.lastRight = a * d.ring[2u * d.readFrame + 1u] + b * d.ring[2u * next + 1u];
+                d.gain = std::min(1.0, d.gain + step); // fades in after a refill
+                out[2u * f] = static_cast<int16_t>(d.lastLeft * d.gain);
+                out[2u * f + 1u] = static_cast<int16_t>(d.lastRight * d.gain);
                 d.readFraction += rate;
                 while (d.readFraction >= 1.0 && d.queued > 1u)
                 {
