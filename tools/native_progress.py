@@ -60,7 +60,7 @@ MILESTONES = [
     ("Main menu", "done",
      "memory card found (libmc bound), save created, title screen and main menu (findings/18)"),
     ("Playable level", "in progress",
-     "the first two levels played to the end on Windows (findings/20 s.43); 60 fps option (findings/35), the game's own 16:9 widescreen (findings/36), up to 3x resolution with anti-aliasing at 60 VBlanks a second on Windows (findings/34, 37); the whole game not played through yet"),
+     "many levels played on Windows by the maintainer, Mount Rushmore and the Oil Derrick boss among them (findings/61, 64), after the first two (findings/20 s.43); 60 fps option (findings/35), the game's own 16:9 widescreen (findings/36), any resolution with anti-aliasing (findings/34, 37); the whole game not played through yet"),
 ]
 
 # -----------------------------------------------------------------------------

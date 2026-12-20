@@ -22,7 +22,7 @@
 <br>
 
 > [!WARNING]
-> **In development, not released.** The game runs from its menus into the levels: the first two were played to the end on Windows, and the levels run at 60 fps and in widescreen as options. It has not been played through to the end yet, and there is no ready-made download: you build it yourself. See the milestones below.
+> **In development, not released yet.** The game is played on Windows from its menus through many of its levels and boss fights, at 60 fps, in widescreen and at high resolutions as options. It has not been played through to the end yet. The first release (a launcher that builds the game from your disc) is being prepared; until then you build it yourself. See the milestones below.
 
 > [!IMPORTANT]
 > **No game files are included.** You need your own disc of *Ben 10: Protector of Earth* (PS2, **USA**, SLUS-21661) dumped to an `.iso`. The game is built on your computer from it.
@@ -37,17 +37,20 @@ The project follows the organisation of [Mind over Recomp](https://github.com/Ma
 
 ## ✨ Features
 
-By default the port looks and plays like the PS2 game. Everything below is an option, set in **`ben10_poe.ini`** (written next to the program on its first run) or as an environment variable; the full list is in [Building](docs/01-building.md).
+By default the port looks and plays like the PS2 game, except for Fast VU Math (on, [decision D22](docs/DECISIONS.md)). Everything below is an option, set in the **launcher's Settings**, in the game's **PC Settings**, in **`ben10_poe.ini`** (in the install folder) or as an environment variable; the full list is in [Building](docs/01-building.md).
 
 | | |
 |---|---|
-| 🖥️ **Resolution** | the port's own Vulkan renderer draws the game's triangles at up to several times the PS2's 640x448, with anti-aliasing and sharper textures (`renderer = native`, `scale`, `antialiasing`; [findings/34](docs/findings/34-native-renderer.md)) |
-| 🎞️ **60 fps** | the levels at 60 frames per second, the game's own frame-rate setting, with gameplay timing kept (`fps60 = 1`; [findings/35](docs/findings/35-frame-rate.md)) |
+| 🖥️ **Resolution** | the port's own Vulkan renderer draws the game's triangles at the screen's resolution or several times the PS2's 640x448, with anti-aliasing, sharper textures and full colour (`scale`, `antialiasing`, `mip_bias`, `full_colour`; [findings/34](docs/findings/34-native-renderer.md)) |
+| 🎞️ **60 fps** | the levels at 60 frames per second, the game's own frame-rate setting, with gameplay timing kept; busy scenes fall back to 30 fps instead of slowing down (`fps60 = 1`; [findings/35](docs/findings/35-frame-rate.md), [64](docs/findings/64-oil-derrick-boss-pacing-and-sound-gaps.md)) |
 | ↔️ **Widescreen** | the game's own complete 16:9 mode: more of the world on the sides, nothing stretched (`widescreen = 1`; [findings/36](docs/findings/36-widescreen.md)) |
-| 🎮 **Controllers** | keyboard and any gamepad through SDL3, with vibration; two-player co-op with a second gamepad (`player2 = 1`), and a base for up to four ([findings/39](docs/findings/39-vibration.md), [findings/40](docs/findings/40-controllers-players-iop-modules.md)) |
-| 🪟 **Window** | SDL3 with a Vulkan swapchain, vertical sync, borderless fullscreen with **F11**, any window size ([findings/38](docs/findings/38-sdl3-host-vulkan-presenter.md)) |
+| 🎮 **Controllers** | keyboard and any gamepad through SDL3, with vibration; every key and gamepad button can be remapped in the launcher's Controls page; two-player co-op with a second gamepad (`player2 = 1`), and a base for up to four ([findings/39](docs/findings/39-vibration.md), [40](docs/findings/40-controllers-players-iop-modules.md), [62](docs/findings/62-idle-cursor-and-remappable-controls.md)) |
+| 🪟 **Window** | SDL3 with a Vulkan swapchain, vertical sync, borderless fullscreen with **F11**, any window size; the mouse cursor hides when idle ([findings/38](docs/findings/38-sdl3-host-vulkan-presenter.md)) |
+| ⏭️ **Skip intro videos** | the five logo movies at boot skipped (`skip_intro = 1`; [findings/63](docs/findings/63-skip-intro-and-launcher-settings.md)) |
+| ⚡ **Fast VU Math** | the vector units' float math without the PS2's edge cases, for busy scenes (on by default, `fast_vu_math = 0` for the exact math; [findings/57](docs/findings/57-fast-vu-math-option.md)) |
 | 💾 **Saves** | memory cards kept as folders on the PC (`save_folder`) |
 | ⚙️ **PC Settings** | a real item in the game's pause menu, with a screen in the game's own style (its font, sounds and bars) that changes these options while playing, most at once, and saves them to `ben10_poe.ini` ([findings/44](docs/findings/44-pc-settings-in-the-pause-menu.md)) |
+| 🚀 **Launcher** | installs and updates the game, starts it, and has the options (Game and Experimental tabs), the controls and a **Report a bug** page that sends a session's log to the project ([launcher/README.md](launcher/README.md)) |
 
 ## 📸 Screenshots
 
@@ -79,7 +82,7 @@ The game's code is already translated to C++. What is still emulated is the **PS
 | Boot | ✅ | loads the 8 IOP modules and its data, runs past 3,000 frames once the runtime's own data left the game's heap (findings/15 s.15) |
 | First frame | ✅ | the memory card warning, drawn by the game under Xvfb, Linux (findings/15 s.16); not compared with PCSX2 yet |
 | Main menu | ✅ | memory card found (libmc bound), save created, title screen and main menu (findings/18) |
-| Playable level | 🔧 | the first two levels played to the end on Windows (findings/20 s.43); 60 fps option (findings/35), the game's own 16:9 widescreen (findings/36), up to 3x resolution with anti-aliasing at 60 VBlanks a second on Windows (findings/34, 37); the whole game not played through yet |
+| Playable level | 🔧 | many levels played on Windows by the maintainer, Mount Rushmore and the Oil Derrick boss among them (findings/61, 64), after the first two (findings/20 s.43); 60 fps option (findings/35), the game's own 16:9 widescreen (findings/36), any resolution with anti-aliasing (findings/34, 37); the whole game not played through yet |
 
 **PS2 pieces replaced by the port's own code: 25 of 28 (89%)** `▰▰▰▰▰▰▰▰▰▱`
 
@@ -97,11 +100,18 @@ Not counted: 42 EE kernel syscalls (threads, semaphores, interrupts), already tr
 
 ## 📥 Installing
 
-On Windows, the **launcher** does everything: download it from the [Releases](https://github.com/zanettevini/ProtectorOfEarth-Recomp/releases) page, unzip it in a folder of its own, start `ben10_launcher.exe`, choose your `.iso` and press **Install**. It checks your disc, copies the game's files, installs the build tools (Git, Python, Visual Studio 2022 Build Tools, through winget), downloads this source and builds the game on your computer, then **Play** starts it. The first setup takes 20 to 60 minutes and about 20 GB of disk; your saves stay in the launcher's `game/saves` folder. The game's options are inside the game (**PC Settings** in the pause and options menus). More in [launcher/README.txt](launcher/README.txt).
+On Windows, the **launcher** does everything: download it from the [Releases](https://github.com/zanettevini/ProtectorOfEarth-Recomp/releases) page (the first release is being prepared), unzip it in a folder of its own, start `ben10_launcher.exe`, choose your `.iso` and press **Install**. It checks your disc, copies the game's files, installs the build tools (Git, Python, Visual Studio 2022 Build Tools with clang-cl, through winget), downloads this source and builds the game on your computer, then **Play** starts it. The first setup takes 20 to 60 minutes and about 20 GB of disk. **Update now** builds a newer version (only what changed is compiled again); while an update is not built yet, Play still starts the version you had.
+
+- **Settings**: the install folder and the update channel (Release, or Development for the newest changes), the game's options (**Game** tab) and switches for testing and diagnostics (**Experimental** tab). The game's own **PC Settings**, in its pause and options menus, has the game's options too.
+- **Controls**: any key or gamepad button for each PS2 button and stick direction.
+- **Report a bug**: pick a session, say what happened, and its log goes to the project's private bug channel. Only logs the game wrote, unchanged since, can be sent (they are sealed when the game closes).
+- Your saves are in the install folder's `game/saves`, your logs in `logs/`.
+
+More in [launcher/README.txt](launcher/README.txt).
 
 ## 🛠️ Building
 
-The full walkthrough, Windows and Linux, is in **[Building](docs/01-building.md)**. You need CMake 3.21+, Ninja, Python 3, Git and a C++20 compiler (Visual Studio 2022 or GCC 13+/Clang); the game's function list is in the repository ([data/](data/README.md)), so Ghidra is only needed to make it again. CMake downloads the rest (SDL3, paraLLEl-GS, Granite...) at pinned versions. To run the game: a GPU with a Vulkan driver (without one, the CPU draws, more slowly).
+The full walkthrough, Windows and Linux, is in **[Building](docs/01-building.md)**. You need CMake 3.21+, Ninja, Python 3, Git and a C++20 compiler (Visual Studio 2022 with MSVC or clang-cl, the faster build; GCC 13+ or Clang 17+ on Linux); the game's function list is in the repository ([data/](data/README.md)), so Ghidra is only needed to make it again. CMake downloads the rest (SDL3, paraLLEl-GS, Granite...) at pinned versions. To run the game: a GPU with a Vulkan driver (without one, the CPU draws, more slowly).
 
 <details>
 <summary><b>Build commands</b></summary>
@@ -138,7 +148,8 @@ CMakeLists.txt           builds the port (generated code + PS2Recomp runtime + s
 src/                     the port's own native code
 tests/                   automated tests (GoogleTest): EE instructions end to end
 tools/                   disc collection, executable analysis, Ghidra, progress board
-launcher/                the launcher a release ships: builds the port from your disc and starts it
+launcher/                the launcher a release ships: builds the port from your disc, starts it, settings, controls, bug reports
+assets/                  the project's own art and free fonts (credited in CREDITS.md)
 data/                    the game's function list (names and addresses, from Ghidra)
 patches/ps2recomp/       our fixes to PS2Recomp (applied to the submodule by CMake)
 docs/                    guides, project status and the findings about the game
@@ -176,6 +187,7 @@ Contributions of any kind are welcome: code, reverse engineering, testing, bug r
 
 - **[PS2Recomp](https://github.com/ran-j/PS2Recomp)** (ran-j and contributors): the recompiler and runtime this port is built on
 - **[SDL](https://github.com/libsdl-org/SDL)**: the window, keyboard, gamepads and sound
+- **[Dear ImGui](https://github.com/ocornut/imgui)** (Omar Cornut and contributors): the launcher's window; **[Inter](https://github.com/rsms/inter)** and **[Space Grotesk](https://github.com/floriankarsten/space-grotesk)**: its fonts (SIL Open Font License)
 - **[paraLLEl-GS](https://github.com/Arntzen-Software/parallel-gs)** and **[Granite](https://github.com/Themaister/Granite)** (Hans-Kristian Arntzen and contributors): a Vulkan GS and the Vulkan layer the port's own renderer and window are built on
 - **[PCSX2](https://github.com/PCSX2/pcsx2)**: the PS2 behaviour reference used by the tests
 - **[PS2SDK](https://github.com/ps2dev/ps2sdk)**: the open-source SDK used to recognise the Sony library functions in the executable
