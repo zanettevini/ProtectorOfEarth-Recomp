@@ -56,6 +56,9 @@ in the download.
 - Busy fights (the Oil Derrick boss) stay at 30 fps instead of switching
   back and forth with 60; the sound no longer slows down by up to 10% or
   crackles when the frame rate drops (findings/64).
+- Less copying overhead in busy scenes: GIF packets and big VIF1 frame
+  lists reuse their buffers instead of allocating new ones (findings/65,
+  patch 0120).
 - **Skip Intro Videos**: the five logo movies at boot can be skipped (PC
   Settings, the launcher's Game tab).
 - The launcher's Settings page has three tabs: General, **Game** (the
@@ -93,6 +96,9 @@ See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md). The main ones:
 
 - Fights with many effects (powers, explosions) can drop below 60 fps
   with the 60 fps option (B28): the VU1 work is the limit.
+- Thin black lines and dots along some polygon edges (the sea in Oil
+  Derrick) at high resolutions, and a black bar at the bottom of a
+  level's results screen (B31, B32; being investigated, findings/65).
 - Windows only for the launcher; Linux players build by hand
   ([docs/01-building.md](docs/01-building.md)).
 - Only the USA disc (SLUS-21661, version 1.01) is supported.

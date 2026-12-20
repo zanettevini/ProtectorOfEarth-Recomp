@@ -23,7 +23,7 @@ menu, is fixed on Linux by patch 0114: DMA chains are no longer cut at
 the third level, is open: check first whether a chain was cut there); then VERSION.txt to 0.1.0, the tag
 v0.1.0, the draft release checked and published. The bug report relay
 is published and a report from the Windows launcher reached the Discord
-channel (D21). **Now (Windows,
+channel (D21). **Now (Windows, findings/65 s.4):** the maintainer's checks for the black lines (Fast VU Math off, then 1x) and the results screen's black bar (widescreen off, then the CPU GS renderer); the Oil Derrick fight profiled again with patch 0120. **Before (Windows,
 findings/61):** Mount Rushmore again with the same profile
 (`BEN10_PROFILE`) to measure the VU0 call changes (rounding through
 MXCSR, patch 0115) and to check the new 60/30 switch (patch 0116); the

@@ -1,0 +1,224 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] VIF1 and GIF buffers: no allocation per packet or per big chain
+
+Why:
+  A profile of the Oil Derrick boss fight on Windows (findings/65) showed
+  the copies that hand data to the VIF1 worker and the GIF arbiter
+  spending time in the heap and on first touches of fresh pages:
+  1. GifArbiter::submit made a new std::vector (zero-filled, then copied)
+     for every GIF packet and freed it at drain(): about 4% of the VIF1
+     worker's busy time.
+  2. The DMA chain buffers kept for reuse were freed above 4 MB, and a new
+     buffer grew by doubling. The boss fight's frame lists are larger, so
+     every kick allocated again: the chain copy was about a sixth of the
+     game thread's busy time.
+
+The fix:
+  1. The arbiter keeps its packet entries after drain() and reuses their
+     buffers (assign, no zero fill); m_count says how many are queued.
+     Packets submitted while draining still run after the sorted ones.
+     Buffers above 4 MB are released after a drain.
+  2. Chain buffers up to 32 MB are kept (at most 96 MB together, 64
+     buffers). A chain's buffer is reserved for the largest chain so far
+     (PendingTransfer::isChain marks them); the direct copies in
+     startVif1Job reserve their exact size.
+
+How it was tested: the port built on Linux and ran its tests and the
+start of the game (findings/65); not run on Windows yet.
+diff --git a/ps2xRuntime/include/runtime/gs/ps2_gif_arbiter.h b/ps2xRuntime/include/runtime/gs/ps2_gif_arbiter.h
+--- a/ps2xRuntime/include/runtime/gs/ps2_gif_arbiter.h
++++ b/ps2xRuntime/include/runtime/gs/ps2_gif_arbiter.h
+@@ -33,11 +33,14 @@
+     void submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl = false);
+ 
+     void drain();
+-    bool empty() const { return m_queue.empty(); }
++    bool empty() const { return m_count == 0; }
+ 
+ private:
+     ProcessPacketFn m_processFn;
++    // The first m_count entries are queued. The rest keep their buffers
++    // for the next packets, so a packet costs a copy and no allocation.
+     std::vector<GifArbiterPacket> m_queue;
++    size_t m_count = 0;
+ 
+     static bool isImagePacket(const uint8_t *data, uint32_t sizeBytes);
+     static uint8_t pathPriority(GifPathId id);
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -522,6 +522,7 @@
+         bool fromScratchpad = false;
+         uint32_t srcAddr = 0;
+         uint32_t qwc = 0;
++        bool isChain = false; // chainData gathered from a DMA chain
+         std::vector<uint8_t> chainData;
+     };
+     std::vector<PendingTransfer> m_pendingGifTransfers;
+@@ -572,8 +573,10 @@
+     // frames). The VIF1 worker gives its buffers back.
+     std::mutex m_chainBufferMutex;
+     std::vector<std::vector<uint8_t>> m_chainBuffers;
+-    std::vector<uint8_t> takeChainBuffer();
+-    void giveBackChainBuffer(std::vector<uint8_t> &&buffer);
++    size_t m_chainBufferKeptBytes = 0;          // capacity held by m_chainBuffers
++    std::atomic<size_t> m_chainBytesHint{0};    // reserve for the next chain
++    std::vector<uint8_t> takeChainBuffer(bool forChain = false);
++    void giveBackChainBuffer(std::vector<uint8_t> &&buffer, bool forChain = false);
+     void completeDmaChannel(uint32_t channelBit, uint32_t channelBase);
+     void syncVif1ForIoRegister(uint32_t address, bool write);
+     void syncVif1ForAccess(uint32_t address)
+diff --git a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
+--- a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
++++ b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
+@@ -24,13 +24,13 @@
+     if (!data || sizeBytes < 16 || !m_processFn)
+         return;
+ 
+-    GifArbiterPacket pkt;
++    if (m_count == m_queue.size())
++        m_queue.emplace_back();
++    GifArbiterPacket &pkt = m_queue[m_count++];
+     pkt.pathId = pathId;
+     pkt.path2DirectHl = (pathId == GifPathId::Path2) && path2DirectHl;
+     pkt.path3Image = (pathId == GifPathId::Path3) && isImagePacket(data, sizeBytes);
+-    pkt.data.resize(sizeBytes);
+-    std::memcpy(pkt.data.data(), data, sizeBytes);
+-    m_queue.push_back(std::move(pkt));
++    pkt.data.assign(data, data + sizeBytes);
+ }
+ 
+ void GifArbiter::drain()
+@@ -38,7 +38,7 @@
+     if (!m_processFn)
+         return;
+ 
+-    std::stable_sort(m_queue.begin(), m_queue.end(),
++    std::stable_sort(m_queue.begin(), m_queue.begin() + static_cast<std::ptrdiff_t>(m_count),
+                      [](const GifArbiterPacket &a, const GifArbiterPacket &b)
+                      {
+                          // DIRECTHL cannot preempt PATH3 IMAGE transfers.
+@@ -52,15 +52,24 @@
+                          return pathPriority(a.pathId) < pathPriority(b.pathId);
+                      });
+ 
+-    for (size_t i = 0; i < m_queue.size(); ++i)
++    // m_count can grow while draining (a packet submitted by m_processFn
++    // runs after the sorted ones, as before).
++    for (size_t i = 0; i < m_count; ++i)
+     {
+-        auto &pkt = m_queue[i];
++        const GifArbiterPacket &pkt = m_queue[i];
+         if (!pkt.data.empty())
+         {
+             m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
+         }
+     }
+-    m_queue.clear();
++    // Buffers kept for reuse, except unusually large ones.
++    constexpr size_t kMaxKeptBytes = 4u * 1024u * 1024u;
++    for (size_t i = 0; i < m_count; ++i)
++    {
++        if (m_queue[i].data.capacity() > kMaxKeptBytes)
++            std::vector<uint8_t>().swap(m_queue[i].data);
++    }
++    m_count = 0;
+ }
+ 
+ uint8_t GifArbiter::pathPriority(GifPathId id)
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1375,7 +1375,7 @@
+                     // kick, and everything after the cut (the 2D layer, the
+                     // HUD's last panels, the pause menu) never reached the GS.
+                     const int kMaxChainTags = 1 << 20;
+-                    std::vector<uint8_t> chainBuf = takeChainBuffer();
++                    std::vector<uint8_t> chainBuf = takeChainBuffer(true);
+ 
+                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+                     {
+@@ -1574,6 +1574,7 @@
+                         pt.fromScratchpad = false;
+                         pt.srcAddr = 0;
+                         pt.qwc = 0;
++                        pt.isChain = true;
+                         pt.chainData = std::move(chainBuf);
+                         if (channelBase == 0x1000A000)
+                         {
+@@ -1997,26 +1998,48 @@
+ // Hands m_pendingVif1Transfers to the worker. Transfers that read RAM or
+ // the scratchpad directly (not a chain, which was copied at kick time) are
+ // copied here, so that later EE writes cannot change what VIF1 reads.
+-std::vector<uint8_t> PS2Memory::takeChainBuffer()
++std::vector<uint8_t> PS2Memory::takeChainBuffer(bool forChain)
+ {
+-    std::lock_guard<std::mutex> lock(m_chainBufferMutex);
+-    if (m_chainBuffers.empty())
+-        return {};
+-    std::vector<uint8_t> buffer = std::move(m_chainBuffers.back());
+-    m_chainBuffers.pop_back();
++    // A chain's buffer is reserved for the largest chain so far: growing it
++    // by doubling copies it again and touches fresh pages each time (a busy
++    // boss fight sends several MB per kick, findings/65).
++    const size_t hint = forChain ? m_chainBytesHint.load(std::memory_order_relaxed) : 0u;
++    std::vector<uint8_t> buffer;
++    {
++        std::lock_guard<std::mutex> lock(m_chainBufferMutex);
++        if (!m_chainBuffers.empty())
++        {
++            buffer = std::move(m_chainBuffers.back());
++            m_chainBuffers.pop_back();
++            m_chainBufferKeptBytes -= buffer.capacity();
++        }
++    }
+     buffer.clear(); // keeps its capacity
++    if (buffer.capacity() < hint)
++        buffer.reserve(hint);
+     return buffer;
+ }
+ 
+-void PS2Memory::giveBackChainBuffer(std::vector<uint8_t> &&buffer)
++void PS2Memory::giveBackChainBuffer(std::vector<uint8_t> &&buffer, bool forChain)
+ {
+-    constexpr size_t kMaxKept = 64;              // a few frames of kicks
+-    constexpr size_t kMaxBytes = 4u * 1024u * 1024u; // larger ones are freed
++    constexpr size_t kMaxKept = 64;                    // a few frames of kicks
++    constexpr size_t kMaxBytes = 32u * 1024u * 1024u;  // larger ones are freed
++    constexpr size_t kMaxKeptBytes = 96u * 1024u * 1024u;
++    // The hint is the largest chain so far (up to kMaxBytes). Only this
++    // thread or the kicking one writes it; a lost update only means one
++    // buffer grows the old way.
++    const size_t used = std::min(buffer.size(), kMaxBytes);
++    if (forChain && used > m_chainBytesHint.load(std::memory_order_relaxed))
++        m_chainBytesHint.store(used, std::memory_order_relaxed);
+     if (buffer.capacity() == 0 || buffer.capacity() > kMaxBytes)
+         return;
+     std::lock_guard<std::mutex> lock(m_chainBufferMutex);
+-    if (m_chainBuffers.size() < kMaxKept)
++    if (m_chainBuffers.size() < kMaxKept &&
++        m_chainBufferKeptBytes + buffer.capacity() <= kMaxKeptBytes)
++    {
++        m_chainBufferKeptBytes += buffer.capacity();
+         m_chainBuffers.push_back(std::move(buffer));
++    }
+ }
+ 
+ void PS2Memory::startVif1Job()
+@@ -2045,6 +2068,7 @@
+             const uint8_t *base = p.fromScratchpad ? m_scratchpad : m_rdram;
+             PendingTransfer copy;
+             copy.chainData = takeChainBuffer();
++            copy.chainData.reserve(bytesLeft);
+             while (bytesLeft > 0)
+             {
+                 if (srcPhys >= limit)
+@@ -2123,7 +2147,7 @@
+             std::fprintf(stderr, "[vif1-async] VIF1 worker: %s\n", e.what());
+         }
+         for (auto &p : job.transfers)
+-            giveBackChainBuffer(std::move(p.chainData));
++            giveBackChainBuffer(std::move(p.chainData), p.isChain);
+         {
+             std::lock_guard<std::mutex> lock(m_vif1Mutex);
+             m_vif1DoneSerial = job.serial;
