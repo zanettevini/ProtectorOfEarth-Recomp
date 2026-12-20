@@ -8,6 +8,13 @@ Offline replay of the game's VU1 microprogram runs (findings/20).
 | `capture_vu0.gdb` | gdb script: saves 60 VU0 workloads (code, data, registers, start PC and ITOP; one call in 23) when the runtime runs a VCALLMS program, into `user/vu0_captures/` (findings/21 s.19) |
 | `vu1_replay.cpp` | the `ben10_vu1_replay` target: runs the saved workloads through PS2Recomp's VU1 interpreter; `--sum` prints a checksum per workload of everything the run produced, `--reps N` repeats them for timing, `--native` runs the translated code, `--vu0` replays VU0 captures |
 
+On any system, without gdb (Windows included), the game saves them
+itself with `BEN10_VU1_CAPTURE = <folder>` (a line in `ben10_poe.ini`, or
+the environment variable): every 257th VU1 resume
+(`BEN10_VU1_CAPTURE_EVERY` to change it) goes to `NNN_*.bin` in that
+folder, numbered round 000-239, so the folder holds the last 240 when the
+game closes (findings/66 s.4).
+
 The captures are the game's code and data: they live in `user/` and are
 never versioned (AGENTS.md s.2).
 

@@ -75,3 +75,13 @@ and committing once at the exit (the per-pass guards and flags as now).
 That is a translator change (tools/vu1_translate), to be checked with
 `ben10_vu1_replay --sum` against the reference on the level and fight
 captures before it is used, so it is not for the first release.
+
+## 4. Captures from the game itself (for the next step)
+
+The lean loop change has to be checked with `ben10_vu1_replay --sum`
+against the reference on captures of the fight. The gdb script of
+tools/vu1_replay needs Linux; the game now saves the same files itself
+with `BEN10_VU1_CAPTURE=<folder>` (`vu_core_runner.cpp`, before each VU1
+resume): every 257th resume (`BEN10_VU1_CAPTURE_EVERY`), the code and data
+memories and the registers with the resume's TOP/ITOP, in a ring of 240,
+so the folder keeps the last 240 when the game closes.

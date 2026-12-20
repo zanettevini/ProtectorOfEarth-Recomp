@@ -3,6 +3,12 @@
 #include "vu/core/vu_core_runner.h"
 #include "runtime/ps2_vu0_state.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <system_error>
+
 namespace ben10::vu
 {
     namespace
@@ -33,9 +39,66 @@ namespace ben10::vu
             vu.state() = core.state();
         }
 
+        // BEN10_VU1_CAPTURE=<folder> (made if missing): VU1 workloads for
+        // tools/vu1_replay, saved where the game runs, Windows included
+        // (the gdb script of tools/vu1_replay needs Linux). At every
+        // BEN10_VU1_CAPTURE_EVERY-th resume (257 by default) of a VU1
+        // program, the code memory, the data memory and the registers (with
+        // the TOP/ITOP of this resume) go to NNN_code.bin, NNN_data.bin and
+        // NNN_state.bin, the files tools/vu1_replay reads; NNN goes round
+        // 000-239, so the folder holds the last 240 when the game closes
+        // (play the scene to check, then quit). They are the game's code
+        // and data: keep them out of the repository (AGENTS.md s.2).
+        // findings/66 s.4.
+        void captureResume(const VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, const uint8_t *data,
+                           uint32_t dataSize, uint32_t top, uint32_t itop)
+        {
+            static const char *const folder = std::getenv("BEN10_VU1_CAPTURE");
+            if (folder == nullptr || folder[0] == '\0' || vu.unit() != VU1Interpreter::Unit::VU1 ||
+                codeSize != 16384u || dataSize != 16384u)
+                return;
+            static const unsigned every = []
+            {
+                const char *v = std::getenv("BEN10_VU1_CAPTURE_EVERY");
+                const long n = v ? std::strtol(v, nullptr, 10) : 0;
+                return n > 0 ? static_cast<unsigned>(n) : 257u;
+            }();
+            static unsigned resumes = 0; // the VIF1 worker is the only caller
+            static unsigned saved = 0;
+            if (resumes++ % every != 0u)
+                return;
+            char prefix[32];
+            std::snprintf(prefix, sizeof(prefix), "/%03u_", saved % 240u);
+            ++saved;
+            const std::string base = std::string(folder) + prefix;
+            VU1State state = vu.state();
+            state.top = top;
+            state.itop = itop;
+            const auto write = [&](const char *name, const void *bytes, size_t size)
+            {
+                if (std::FILE *f = std::fopen((base + name).c_str(), "wb"))
+                {
+                    std::fwrite(bytes, 1, size, f);
+                    std::fclose(f);
+                }
+            };
+            if (saved == 1u)
+            {
+                std::error_code ignored;
+                std::filesystem::create_directories(folder, ignored);
+            }
+            write("code.bin", code, codeSize);
+            write("data.bin", data, dataSize);
+            write("state.bin", &state, sizeof(state));
+            if (saved == 1u)
+                std::fprintf(stderr, "[vu1-capture] saving every %u-th VU1 resume into %s (BEN10_VU1_CAPTURE)\n", every,
+                             folder);
+        }
+
         void runnerResume(VU1Interpreter &vu, uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize,
                           GS &gs, PS2Memory *memory, uint32_t top, uint32_t itop, uint32_t maxCycles)
         {
+            captureResume(vu, vuCode, codeSize, vuData, dataSize, top, itop);
             Core &core = coreFor(vu);
             core.state() = vu.state();
             core.resume(vuCode, codeSize, vuData, dataSize, gs, memory, top, itop, maxCycles);
