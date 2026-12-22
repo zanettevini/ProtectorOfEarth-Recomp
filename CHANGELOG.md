@@ -6,6 +6,10 @@
   CPU's own rounding mode, and each pass of an effect loop has less
   bookkeeping. About 30% fewer instructions in the VU1 programs of a
   heavy fight (findings/67).
+- **VU1 programs**: effect loops run without leaving the fast code between
+  passes, and the packets they send are copied in one go. Together with
+  the change above, about a third of the VU1 instructions of 0.1.0 in a
+  heavy fight (findings/68). Building the game takes longer.
 
 ## 0.1.0 (2026-12-20): the first preview
 

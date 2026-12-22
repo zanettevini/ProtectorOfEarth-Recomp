@@ -293,6 +293,10 @@ private:
         uint64_t issueCycle = 0;
         bool active = false;
         bool currentTagEop = false;
+        // The whole packet was copied when the XGKICK issued, and
+        // m_xgkickNextCycle is the cycle its last qword moves
+        // (startXgkick, findings/68 s.4).
+        bool eager = false;
 
         // Everything but the packet buffer back to its initial value. The
         // buffer is only read below copiedBytes, and those bytes are always
@@ -309,6 +313,7 @@ private:
             issueCycle = 0;
             active = false;
             currentTagEop = false;
+            eager = false;
         }
     };
 
@@ -642,6 +647,23 @@ private:
     // cycle as one xgkickEvent per qword. False (nothing changed) when it
     // would hit a case the step by step code reports (findings/66 s.2).
     bool drainXgkickAtOnce();
+    // Copies the rest of the packet from VU memory as it is now, whole tags
+    // at a time: m_xgkick as the steps would leave it after the last qword.
+    // qwords: how many were left. False when the step by step code would
+    // report a bad packet (some of it may have been copied; the counters
+    // are not changed).
+    bool takeRestOfPacket(uint64_t &qwords);
+    // A store to the qword at `address`, already in VU memory, made at
+    // `cycle`: PATH1 reads it if that qword has not moved yet, so a packet
+    // copied at its XGKICK gets it too.
+    BEN10_VU_FORCEINLINE void storeForPath1(uint32_t address, uint64_t cycle)
+    {
+        if (m_xgkick.eager) [[unlikely]]
+            updateEagerPacket(address, cycle);
+    }
+    void updateEagerPacket(uint32_t address, uint64_t cycle);
+    // Where the packet data of the GIFtag at `tag` ends.
+    uint32_t tagEndAt(uint32_t tag) const;
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
     void markPairWrites(const DecodedInstructionPair &decoded);
     // The same two for a pair known at compile time, unrolled.
@@ -1380,6 +1402,7 @@ BEN10_VU_FORCEINLINE void Core::storeOrQueue(uint32_t address, const uint32_t wo
                 current[component] = words[component];
         }
         std::memcpy(m_activeVuData + address, current, sizeof(current));
+        storeForPath1(address, m_cycle);
     }
 }
 

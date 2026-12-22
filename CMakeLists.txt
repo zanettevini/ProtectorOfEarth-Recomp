@@ -297,6 +297,10 @@ if(TARGET ps2_runtime)
         target_link_libraries(ben10_vu1_replay PRIVATE ben10_vu1_native)
         target_compile_definitions(ben10_vu1_replay PRIVATE BEN10_HAVE_VU1_NATIVE=1)
     endif()
+    # Random workloads for it: stores to a packet while PATH1 sends it
+    # (findings/68). Same rule: --target ben10_xgkick_cases.
+    add_executable(ben10_xgkick_cases EXCLUDE_FROM_ALL tools/vu1_replay/xgkick_cases.cpp)
+    target_link_libraries(ben10_xgkick_cases PRIVATE ps2_runtime)
 endif()
 
 # Offline replay of recorded GS command streams (tools/gs_replay,

@@ -22,7 +22,7 @@ menu, is fixed on Linux by patch 0114: DMA chains are no longer cut at
 4096 tags, findings/60; B29, the scenery that vanished in Crater Lake and
 the third level, is open: check first whether a chain was cut there); 0.1.0 released on 2026-12-20 (VERSION.txt, tag v0.1.0). The bug report relay
 is published and a report from the Windows launcher reached the Discord
-channel (D21). **Now:** after 0.1.0, the lean VU1 loop (findings/66 s.3, s.5: at most about 15% of the VIF1 worker), checked with `ben10_vu1_replay --sum` on game captures (`BEN10_VU1_CAPTURE`); the results screen's black bar (B32: the CPU GS renderer and 1x/2x checks, findings/65 s.4); Close Gaps on by default once the Oil Derrick sea is understood (findings/65 s.11). **Before (Windows,
+channel (D21). **Now:** after 0.1.0, performance toward 144 fps: the lean VU1 loops are in (findings/68; Windows to check and measure), next the GS front end on the VIF1 worker, then the game thread (findings/52 s.6); the results screen's black bar (B32: the CPU GS renderer and 1x/2x checks, findings/65 s.4); Close Gaps on by default once the Oil Derrick sea is understood (findings/65 s.11). **Before (Windows,
 findings/61):** Mount Rushmore again with the same profile
 (`BEN10_PROFILE`) to measure the VU0 call changes (rounding through
 MXCSR, patch 0115) and to check the new 60/30 switch (patch 0116); the

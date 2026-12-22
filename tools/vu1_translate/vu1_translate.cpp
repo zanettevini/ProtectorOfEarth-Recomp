@@ -490,6 +490,33 @@ int main(int argc, char **argv)
         bool delay = false;
     };
     std::map<std::pair<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>>, Block> blocks;
+    // Where static branches go, in every chunk: a program longer than one
+    // chunk (256 pairs) branches into another one, whose blocks would not
+    // start there (findings/68). Such a target starts a block of its own in
+    // every chunk that has the address, without ending the block that runs
+    // through it.
+    std::set<uint32_t> farTargets;
+    for (const Entry &e : entries)
+    {
+        auto next = lmas.upper_bound(e.lma);
+        const uint32_t end = next != lmas.end() ? *next : vutextEnd;
+        const uint32_t size = std::min(kChunkMax, end - e.lma);
+        for (uint32_t p = 0; p + 8 <= size && e.vma + p + 8 <= kVuCodeSize; p += 8)
+        {
+            const size_t off = vutext->offset + (e.lma - vutext->addr) + p;
+            const uint32_t lower = u32(elf, off), upper = u32(elf, off + 4), pc = e.vma + p;
+            const uint32_t op = lower >> 25;
+            if ((upper & 0x80000000u) != 0u || op == 0x24u || op == 0x25u ||
+                pairInfo.at({pc, lower, upper}).decoded.lowerUsage.pipeline != Core::PipelineBranch)
+                continue;
+            int32_t imm = static_cast<int32_t>(lower & 0x7FFu);
+            if (imm & 0x400)
+                imm -= 0x800;
+            const uint32_t target = (pc + 8u + static_cast<uint32_t>(imm * 8)) & 0x3FFFu;
+            if (target < e.vma || target >= e.vma + size)
+                farTargets.insert(target);
+        }
+    }
     for (const Entry &e : entries)
     {
         auto next = lmas.upper_bound(e.lma);
@@ -538,7 +565,12 @@ int main(int argc, char **argv)
                     leaders.insert((target - seq.front().pc) / 8u);
             }
         }
-        for (size_t l : leaders)
+        std::set<size_t> starts = leaders;
+        for (uint32_t t : farTargets)
+            if (!seq.empty() && t >= seq.front().pc && t <= seq.back().pc)
+                starts.insert((t - seq.front().pc) / 8u);
+        // (a std::set: a start added below, after l, is still visited)
+        for (const size_t l : starts)
         {
             if (l >= seq.size())
                 continue;
@@ -548,6 +580,9 @@ int main(int argc, char **argv)
             while (last + 1 < seq.size() && !endsBody(seq[last]) && !leaders.count(last + 1) &&
                    last + 1 - l + 1 <= kBlockMax)
                 ++last;
+            // A block that is full: the next one goes on after it.
+            if (last + 1u - l >= kBlockMax && !endsBody(seq[last]) && last + 1u < seq.size())
+                starts.insert(last + 1u);
             if (endsBody(seq[last]) && (seq[last].info->decoded.upperUsage.reserved || seq[last].info->decoded.lowerUsage.reserved))
                 --last; // never run a reserved pair from a block (falls back)
             if (last <= l)
@@ -804,14 +839,34 @@ int main(int argc, char **argv)
     // results are left for after the body.
     constexpr size_t kLeanVu0MinPairs = 16; // body pairs of a straight-line VU0 block given a lean body
     std::vector<std::string> leanIssue; // each body pair's issue cycle in the last lean body emitted
-    const auto emitLean = [&](const Block &block, size_t count, const char *bid, bool selfLoop,
-                              const std::vector<LeanPair> &lp) -> std::string
+    // Called twice per block: `fast` (the fast VU math option, findings/57)
+    // and not. The fast copy of a loop body also keeps looping by itself
+    // (findings/68): while the block's branch is taken, the branch pair and
+    // the delay slot pair run as lean pairs too (lp's last two entries), the
+    // registers stay in locals, and what is in flight at the end of a pass
+    // (flag results, Q) is carried to the next one in locals, at cycles
+    // known here. Only the last pass commits its state and runs the exact
+    // tail. `edges`: the reads of the next pass that a write of this one
+    // could delay; bound: the block's cycle bound (blockCanEnterWithin).
+    struct LeanEdge
+    {
+        size_t reader = 0, writer = 0;
+        uint32_t latency = 0;
+    };
+    size_t leanLoops = 0;
+    std::map<std::string, size_t> leanLoopNot; // why loop bodies do not loop inside
+    std::map<std::string, size_t> leanTailNot; // why blocks run the exact tail
+    size_t leanFull = 0;
+    constexpr size_t kLeanStraightMinPairs = 6;
+    const auto emitLean = [&](const Block &block, size_t count, const char *bid, bool selfLoop, const std::vector<LeanPair> &lp,
+                              const std::vector<LeanEdge> &edges, uint64_t bound, bool fast) -> std::string
     {
         using NL = ben10::vu::NativeLean;
         const size_t n = count - 1; // body pairs
         const auto refuse = [&](const char *why)
         {
-            ++leanNot[why];
+            if (fast)
+                ++leanNot[why];
             return std::string();
         };
         // Loop bodies, where the VU1 time goes (findings/54 s.1), and the
@@ -820,10 +875,32 @@ int main(int argc, char **argv)
         // object, so their bodies run hundreds of times a frame without
         // looping (findings/61 s.7). Each lean body adds to the build, so
         // short blocks get none.
-        if (!selfLoop && !(block.vu0 && n >= kLeanVu0MinPairs))
-            return refuse(block.vu0 ? "short straight-line block" : "not a loop body");
-        if (n < 5u || lp.size() != n)
-            return refuse("fewer than 5 body pairs");
+        // (VU1's straight-line blocks: the fast copy only, findings/68.)
+        // With `full` the fast copy runs the whole block: also its last
+        // pair, or its branch and the delay slot, and leaves with the next
+        // PC set (findings/68). Without it the body only, and then the exact
+        // tail.
+        bool full = fast && lp.size() > n;
+        const auto bodyOnly = [&]() -> const char *
+        {
+            if (n < 5u)
+                return "fewer than 5 body pairs";
+            if (!selfLoop && !(block.vu0 ? n >= kLeanVu0MinPairs : (fast && n >= kLeanStraightMinPairs)))
+                return "short straight-line block";
+            return nullptr;
+        };
+        if (lp.size() < n || (!full && bodyOnly() != nullptr))
+            return refuse("short, tail not known");
+        if (full && lp.size() < 3u)
+            return refuse("2 pairs");
+        bool loop = full && selfLoop;
+        const auto noLoop = [&](const char *why)
+        {
+            if (loop)
+                ++leanLoopNot[why];
+            loop = false;
+        };
+        size_t m = full ? lp.size() : n; // the pairs the lean code runs
         const auto fs = [](uint32_t w) { return (w >> 11) & 0x1Fu; };
         const auto ft = [](uint32_t w) { return (w >> 16) & 0x1Fu; };
         const auto fd = [](uint32_t w) { return (w >> 6) & 0x1Fu; };
@@ -831,26 +908,77 @@ int main(int argc, char **argv)
         const auto vit = [](uint32_t w) { return (w >> 16) & 0xFu; };
         const auto vid = [](uint32_t w) { return (w >> 6) & 0xFu; };
         // What each pair is, and whether the lean code runs it.
-        std::vector<NL::UpperInfo> ui(n);
-        std::vector<NL::LowerKind> lk(n);
-        std::vector<bool> ibit(n), fmacQ(n), clipQ(n);
-        for (size_t i = 0; i < n; ++i)
+        std::vector<NL::UpperInfo> ui(m);
+        std::vector<NL::LowerKind> lk(m);
+        std::vector<bool> ibit(m), fmacQ(m), clipQ(m);
+        for (size_t i = 0; i < m; ++i)
         {
             const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
             const auto &d = pairInfo.at({pc, lp[i].lower, lp[i].upper}).decoded;
+            const char *why = nullptr;
             ibit[i] = (lp[i].upper & 0x80000000u) != 0u;
             if (!NL::upperSupported(lp[i].upper))
-                return refuse("upper word not supported");
-            ui[i] = NL::upperInfo(lp[i].upper);
-            lk[i] = ibit[i] ? NL::kLowerNop : NL::lowerKind(lp[i].lower);
-            if (lk[i] == NL::kLowerNone)
-                return refuse("lower word not supported");
-            if (d.suppressedLowerVf != 0u || (d.lowerUsage.vfWrite.reg != 0u && d.lowerUsage.vfWrite.reg == d.upperUsage.vfWrite.reg))
-                return refuse("both words write one VF register");
-            fmacQ[i] = ui[i].kind == NL::kUpperFmac;
-            clipQ[i] = ui[i].kind == NL::kUpperClip;
-            if (fmacQ[i] != queuesFmac(lp[i].upper))
-                return refuse("flag entry not as expected");
+                why = "upper word not supported";
+            else
+            {
+                ui[i] = NL::upperInfo(lp[i].upper);
+                // (the branch itself: the condition below)
+                lk[i] = (ibit[i] || (i == n && block.delay)) ? NL::kLowerNop : NL::lowerKind(lp[i].lower);
+                if (lk[i] == NL::kLowerNone)
+                    why = "lower word not supported";
+                else if (d.suppressedLowerVf != 0u ||
+                         (d.lowerUsage.vfWrite.reg != 0u && d.lowerUsage.vfWrite.reg == d.upperUsage.vfWrite.reg))
+                    why = "both words write one VF register";
+                fmacQ[i] = ui[i].kind == NL::kUpperFmac;
+                clipQ[i] = ui[i].kind == NL::kUpperClip || lk[i] == NL::kLowerFcset;
+                if (why == nullptr && ui[i].kind == NL::kUpperClip && lk[i] == NL::kLowerFcset)
+                    why = "CLIP and FCSET in one pair";
+                if (why == nullptr && lk[i] == NL::kLowerXgkick)
+                {
+                    // (the exact copy keeps its stores until the commit)
+                    if (!fast)
+                        why = "XGKICK";
+                    noLoop("XGKICK in the body");
+                }
+                if (why == nullptr && fmacQ[i] != queuesFmac(lp[i].upper))
+                    why = "flag entry not as expected";
+            }
+            if (i >= n && why == nullptr)
+            {
+                if (d.eBit || d.dBit || d.tBit)
+                    why = "E, D or T bit in the tail";
+                else if ((d.lowerUsage.pipeline == Core::PipelineBranch) != (i == n && block.delay))
+                    why = "a branch in the delay slot, or none before it";
+                else if (loop && NL::lowerIsFdiv(lk[i]))
+                    noLoop("FDIV in the delay slot");
+            }
+            if (why == nullptr)
+                continue;
+            if (i < n)
+                return refuse(why);
+            full = false;
+            ++leanTailNot[why];
+            break;
+        }
+        // B, JR and the IBxx compares (not BAL and JALR, which write a VI).
+        const bool branch = full && block.delay;
+        const uint32_t branchOp = branch ? lp[n].lower >> 25 : 0u;
+        if (branch && branchOp != 0x20u && branchOp != 0x24u && branchOp != 0x28u && branchOp != 0x29u &&
+            !(branchOp >= 0x2Cu && branchOp <= 0x2Fu))
+        {
+            full = false;
+            ++leanTailNot["BAL or JALR"];
+        }
+        if (!full)
+        {
+            noLoop("tail not lean");
+            if (const char *why = bodyOnly())
+                return refuse(why);
+            m = n;
+            for (auto *v : {&ibit, &fmacQ, &clipQ})
+                v->resize(n);
+            ui.resize(n);
+            lk.resize(n);
         }
         // The static schedule (findings/61 s.7): the issue cycle of each body
         // pair after the entry, T[i]. A pair issues one cycle after the one
@@ -860,8 +988,8 @@ int main(int argc, char **argv)
         // wait for what came before the block is the entry check
         // (readyMasked against these cycles). Tend: the cycle after the
         // last body pair, where the block's last pair runs.
-        std::vector<uint32_t> T(n, 0u);
-        for (size_t i = 0; i < n; ++i)
+        std::vector<uint32_t> T(m, 0u);
+        for (size_t i = 0; i < m; ++i)
         {
             uint32_t t = i == 0 ? 0u : T[i - 1] + 1u;
             for (const auto &[k, latency] : lp[i].extra)
@@ -873,38 +1001,76 @@ int main(int argc, char **argv)
                         t = std::max(t, T[k] + NL::fdivLatency(lk[k]));
             T[i] = t;
         }
-        const uint32_t Tend = T[n - 1] + 1u;
+        const uint32_t Tend = T[m - 1] + 1u;
+        const uint32_t period = T[m - 1] + 1u; // of a pass that loops
+        if (loop)
+        {
+            for (const LeanEdge &e : edges)
+                if (T[e.writer] + e.latency > period + T[e.reader])
+                    noLoop("a pass waits for the one before");
+            for (size_t i = 0; i < m && loop; ++i)
+                if (NL::lowerIsFdiv(lk[i]) || lk[i] == NL::kLowerWaitq)
+                    for (size_t k = 0; k < m; ++k)
+                        if (NL::lowerIsFdiv(lk[k]) && T[k] + NL::fdivLatency(lk[k]) > period + T[i])
+                            noLoop("a pass waits for the FDIV of the one before");
+        }
         const auto at = [&](uint32_t cycles) { return "c0 + " + std::to_string(cycles) + "u"; };
         // Which flag result each flag read sees: the latest one of the body
         // due by its cycle (issue + 4), or the one from before the block.
         const auto latestDue = [&](const std::vector<bool> &q, uint32_t cycle) -> long
         {
             long k = -1;
-            for (size_t j = 0; j < n && T[j] + 4u <= cycle; ++j)
+            for (size_t j = 0; j < m && T[j] + 4u <= cycle; ++j)
                 if (q[j])
                     k = static_cast<long>(j);
             return k;
         };
-        std::vector<bool> needMac(n, false);
-        for (size_t i = 0; i < n; ++i)
-            if (NL::lowerReadsMac(lk[i]))
-                if (const long k = latestDue(fmacQ, T[i]); k >= 0)
+        std::vector<bool> needMac(m, false);
+        // Reads that see a result of the pass before (or from before the
+        // block, in the first pass): reader -> the pair of that pass, or -1
+        // when the loop queues none.
+        std::map<size_t, long> macIn, clipIn;
+        for (size_t i = 0; i < m; ++i)
+        {
+            const bool readsMac = NL::lowerReadsMac(lk[i]);
+            if (!readsMac && !NL::lowerReadsClip(lk[i]))
+                continue;
+            const std::vector<bool> &q = readsMac ? fmacQ : clipQ;
+            if (const long k = latestDue(q, T[i]); k >= 0)
+            {
+                if (readsMac)
                     needMac[static_cast<size_t>(k)] = true;
+            }
+            else if (loop)
+            {
+                const long k2 = latestDue(q, period + T[i]);
+                if (k2 < 0 && std::find(q.begin(), q.end(), true) != q.end())
+                    noLoop("a flag read sees a result two passes back");
+                (readsMac ? macIn : clipIn)[i] = k2;
+                if (readsMac && k2 >= 0)
+                    needMac[static_cast<size_t>(k2)] = true;
+            }
+        }
         const long lastDueFmac = latestDue(fmacQ, Tend);
         const long lastDueClip = latestDue(clipQ, Tend);
+        // (the last pass commits flags from its own results only)
+        if (loop && ((lastDueFmac < 0 && std::find(fmacQ.begin(), fmacQ.end(), true) != fmacQ.end()) ||
+                     (lastDueClip < 0 && std::find(clipQ.begin(), clipQ.end(), true) != clipQ.end())))
+            noLoop("no flag result due within the body");
         if (lastDueFmac >= 0)
             needMac[static_cast<size_t>(lastDueFmac)] = true;
-        for (size_t k = 0; k < n; ++k)
+        for (size_t k = 0; k < m; ++k)
             if (fmacQ[k] && T[k] + 4u > Tend)
                 needMac[k] = true;
         // Registers the body touches.
         std::set<uint32_t> vfUsed, vfWritten, viUsed, viWritten;
         bool accWritten = false, iWritten = false, anyClip = false;
         std::vector<size_t> fdivPairs;
-        std::vector<size_t> storeAt(n, SIZE_MAX);
+        std::vector<size_t> storeAt(m, SIZE_MAX);
         size_t stores = 0;
         std::vector<uint32_t> storeMask; // each store's DEST field
-        for (size_t i = 0; i < n; ++i)
+        std::vector<uint32_t> storeCycle; // and its pair's cycle
+        for (size_t i = 0; i < m; ++i)
         {
             const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
             const auto &d = pairInfo.at({pc, lp[i].lower, lp[i].upper}).decoded;
@@ -942,11 +1108,12 @@ int main(int argc, char **argv)
             {
                 storeAt[i] = stores++;
                 storeMask.push_back((lp[i].lower >> 21) & 0xFu);
+                storeCycle.push_back(T[i]);
             }
         }
         // The written registers as the executors write them (the usage
         // tables and the fields agree: checked).
-        for (size_t i = 0; i < n; ++i)
+        for (size_t i = 0; i < m; ++i)
         {
             const uint32_t u = lp[i].upper;
             uint32_t w = 0;
@@ -969,15 +1136,20 @@ int main(int argc, char **argv)
             std::snprintf(hex, sizeof(hex), "0x%08Xu", w);
             return std::string(hex);
         };
-        c << "#if BEN10_VU1_LEAN_ON\n"
-          << "        // Lean body (findings/56): the " << n << " body pairs from locals, issued one\n"
-          << "        // cycle apart; the exact body below if the state at entry or a result\n"
-          << "        // is outside what the lean code models.\n"
-          << "        if (NativeLean::enabled())\n        {\n"
-          << "@BODY@"
-          << "            const uint64_t c0 = NativeLean::cycle(vu);\n"
+        c << "            uint64_t c0 = NativeLean::cycle(vu);\n"
           << "            if (NativeLean::canEnter<" << Tend << "u>(vu)";
-        for (size_t i = 0; i < n; ++i)
+        // (the block's entry check may not cover its last pair)
+        if (full)
+            c << " && c0 + " << (bound + 16u) << "u < frame.budgetEnd";
+        size_t kicks = 0;
+        for (size_t i = 0; i < m; ++i)
+            if (lk[i] == NL::kLowerXgkick)
+            {
+                if (++kicks > 1u) // (it would wait for the first one)
+                    return refuse("two XGKICKs");
+                c << " &&\n                NativeLean::pathFree(vu, " << at(T[i]) << ")";
+            }
+        for (size_t i = 0; i < m; ++i)
         {
             const bool masks = (lp[i].u0 | lp[i].u1 | lp[i].l0 | lp[i].l1 | lp[i].acc | lp[i].vi) != 0u;
             if (masks || NL::lowerIsFdiv(lk[i]) || lk[i] == NL::kLowerWaitq)
@@ -998,14 +1170,27 @@ int main(int argc, char **argv)
               << " = NativeLean::vi(vu)[" << r << "];\n";
         c << "                __m128 vacc = _mm_loadu_ps(NativeLean::acc(vu));\n"
           << "                float fi = NativeLean::iReg(vu);\n"
-          << "                [[maybe_unused]] const float qState = NativeLean::qReg(vu);\n"
-          << "                [[maybe_unused]] const NativeLean::FdivState fdv = NativeLean::fdivState(vu);\n"
-          << "                [[maybe_unused]] uint32_t wc = NativeLean::workingClip(vu);\n"
-          << "                uint32_t guard = 0u;\n";
-        for (size_t k = 0; k < stores; ++k)
+          << "                [[maybe_unused]] float qState = NativeLean::qReg(vu);\n"
+          << "                [[maybe_unused]] NativeLean::FdivState fdv = NativeLean::fdivState(vu);\n"
+          << "                [[maybe_unused]] uint32_t wc = NativeLean::workingClip(vu);\n";
+        if (loop)
+        {
+            c << "                uint32_t passes = 1u;\n";
+            if (!fdivPairs.empty())
+                c << "                uint32_t qDi = 0u, stickyDi = 0u; // of the Q results the passes before took\n";
+            for (const auto &[i, k] : macIn)
+                c << "                uint32_t macIn" << i << " = NativeLean::macAt(vu, " << at(T[i]) << ");\n";
+            for (const auto &[i, k] : clipIn)
+                c << "                uint32_t clipIn" << i << " = NativeLean::clipAt(vu, " << at(T[i]) << ");\n";
+            c << "                for (;;)\n                {\n";
+        }
+        c << "                [[maybe_unused]] uint32_t guard = 0u;\n";
+        // (the fast copy never gives up, so its stores go to VU memory at
+        // their pair, as the exact step's do: a later load sees them)
+        for (size_t k = 0; k < stores && !fast; ++k)
             c << "                NativeLean::Store st" << k << ";\n";
-        int32_t branchViReg = -1;
-        for (size_t i = 0; i < n; ++i)
+        int32_t branchViReg = -1, lastViReg = -1;
+        const auto emitPair = [&](size_t i)
         {
             const uint32_t u = lp[i].upper, l = lp[i].lower;
             const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
@@ -1014,13 +1199,18 @@ int main(int argc, char **argv)
             c << "                // pair " << i << "\n";
             // The VI branch backup: the last body pair's (execPairWith with
             // recordBranchBackup).
-            if (i + 1u == n && !ibit[i])
+            // Also the block's last pair's, for a branch right after it.
+            if ((i + 1u == n || i + 1u == m) && !ibit[i])
             {
                 const uint32_t viWrites = d.lowerUsage.viWrite & 0xFFFEu;
                 if (viWrites != 0u && d.lowerUsage.delaysNextBranchRead)
                 {
-                    branchViReg = std::countr_zero(viWrites);
-                    c << "                const int32_t viBackup = " << I(static_cast<uint32_t>(branchViReg)) << ";\n";
+                    const int32_t reg = std::countr_zero(viWrites);
+                    if (i + 1u == n)
+                        branchViReg = reg;
+                    if (i + 1u == m)
+                        lastViReg = reg;
+                    c << "                const int32_t viBackup" << i << " = " << I(static_cast<uint32_t>(reg)) << ";\n";
                 }
             }
             // Upper: computed first (both words read the registers as they
@@ -1043,7 +1233,7 @@ int main(int argc, char **argv)
                 if (needMac[i])
                     c << "                uint32_t mac" << i << " = 0u, st" << i << "s = 0u;\n";
                 c << "                const __m128 ur" << i << " = NativeLean::fmac<" << H(u) << ", " << unsigned(lp[i].known) << "u, "
-                  << (needMac[i] ? "true" : "false") << ", 0x" << std::hex << (1u << (i % 32u)) << std::dec << "u, @FAST@>(guard, " << V(fs(u)) << ", " << V(ft(u)) << ", vacc, " << q
+                  << (needMac[i] ? "true" : "false") << ", 0x" << std::hex << (1u << (i % 32u)) << std::dec << "u, " << (fast ? "true" : "false") << ">(guard, " << V(fs(u)) << ", " << V(ft(u)) << ", vacc, " << q
                   << ", fi, " << (needMac[i] ? "&mac" + std::to_string(i) : std::string("nullptr")) << ", "
                   << (needMac[i] ? "&st" + std::to_string(i) + "s" : std::string("nullptr")) << ");\n";
                 if (ui[i].toAcc)
@@ -1089,7 +1279,7 @@ int main(int argc, char **argv)
             };
             const auto addrCheck = [&](const std::string &a)
             {
-                for (size_t k = 0; k < i; ++k)
+                for (size_t k = 0; k < i && !fast; ++k)
                     if (storeAt[k] != SIZE_MAX)
                         c << "                    NativeLean::checkStore(guard, st" << storeAt[k] << ", " << a << ", 0x" << std::hex
                           << (1u << (i % 32u)) << std::dec << "u);\n";
@@ -1097,12 +1287,16 @@ int main(int argc, char **argv)
             const std::string macSrc = [&]
             {
                 const long k = latestDue(fmacQ, T[i]);
-                return k >= 0 ? "mac" + std::to_string(k) : "NativeLean::macAt(vu, " + at(T[i]) + ")";
+                return k >= 0 ? "mac" + std::to_string(k)
+                       : loop ? "macIn" + std::to_string(i)
+                              : "NativeLean::macAt(vu, " + at(T[i]) + ")";
             }();
             const std::string clipSrc = [&]
             {
                 const long k = latestDue(clipQ, T[i]);
-                return k >= 0 ? "clip" + std::to_string(k) : "NativeLean::clipAt(vu, " + at(T[i]) + ")";
+                return k >= 0 ? "clip" + std::to_string(k)
+                       : loop ? "clipIn" + std::to_string(i)
+                              : "NativeLean::clipAt(vu, " + at(T[i]) + ")";
             }();
             const std::string imm24 = H(l & 0xFFFFFFu);
             switch (lk[i])
@@ -1127,17 +1321,22 @@ int main(int argc, char **argv)
                 viW(vis(l), I(vis(l)) + " + 1");
                 break;
             case NL::kLowerSq:
-                c << "                NativeLean::sq<" << H(l) << ">(st" << storeAt[i] << ", " << V(fs(l))
-                  << ", NativeLean::offsetAddress<" << H(l) << ">(" << I(vit(l)) << ", frame.dataSize), frame);\n";
+                c << "                NativeLean::sq" << (fast ? "Now" : "") << "<" << H(l) << ">("
+                  << (fast ? "vu, " : "st" + std::to_string(storeAt[i]) + ", ") << V(fs(l))
+                  << ", NativeLean::offsetAddress<" << H(l) << ">(" << I(vit(l)) << ", frame.dataSize), frame"
+                  << (fast ? ", " + at(T[i]) : std::string()) << ");\n";
                 break;
             case NL::kLowerSqi:
-                c << "                NativeLean::sq<" << H(l) << ">(st" << storeAt[i] << ", " << V(fs(l)) << ", NativeLean::postAddress("
-                  << I(vit(l)) << ", frame.dataSize), frame);\n";
+                c << "                NativeLean::sq" << (fast ? "Now" : "") << "<" << H(l) << ">("
+                  << (fast ? "vu, " : "st" + std::to_string(storeAt[i]) + ", ") << V(fs(l)) << ", NativeLean::postAddress("
+                  << I(vit(l)) << ", frame.dataSize), frame" << (fast ? ", " + at(T[i]) : std::string()) << ");\n";
                 viW(vit(l), I(vit(l)) + " + 1");
                 break;
             case NL::kLowerIsw:
-                c << "                NativeLean::isw<" << H(l) << ">(st" << storeAt[i] << ", " << I(vit(l))
-                  << ", NativeLean::offsetAddress<" << H(l) << ">(" << I(vis(l)) << ", frame.dataSize), frame);\n";
+                c << "                NativeLean::isw" << (fast ? "Now" : "") << "<" << H(l) << ">("
+                  << (fast ? "vu, " : "st" + std::to_string(storeAt[i]) + ", ") << I(vit(l))
+                  << ", NativeLean::offsetAddress<" << H(l) << ">(" << I(vis(l)) << ", frame.dataSize), frame"
+                  << (fast ? ", " + at(T[i]) : std::string()) << ");\n";
                 break;
             case NL::kLowerIaddiu:
                 viW(vit(l), I(vis(l)) + " + NativeLean::imm15(" + H(l) + ")");
@@ -1160,6 +1359,10 @@ int main(int argc, char **argv)
                       << "));\n";
                 break;
             case NL::kLowerMtir: viW(vit(l), "NativeLean::mtir(" + V(fs(l)) + ", " + std::to_string((l >> 21) & 0x3u) + "u)"); break;
+            case NL::kLowerFcset: // queueFcset
+                c << "                wc = " << imm24 << ";\n                const uint32_t clip" << i << " = wc;\n";
+                break;
+            case NL::kLowerXgkick: c << "                NativeLean::kick(vu, " << I(vis(l)) << ", " << at(T[i]) << ");\n"; break;
             case NL::kLowerXtop: viW(vit(l), "NativeLean::top(vu)"); break;
             case NL::kLowerXitop: viW(vit(l), "NativeLean::itop(vu)"); break;
             case NL::kLowerMfir:
@@ -1198,9 +1401,65 @@ int main(int argc, char **argv)
                   << "                    std::memcpy(&t, &b, sizeof(t));\n                    fi = NativeLean::normScalar(t);\n"
                   << "                }\n";
             }
+        };
+        for (size_t i = 0; i < n; ++i)
+            emitPair(i);
+        if (branch)
+        {
+            // Taken? The branch's condition (a VI register the last body
+            // pair wrote is read as it was before it, readBranchVi), the
+            // cycle budget and PATH1, as the block's entry checks them.
+            const uint32_t w = lp[n].lower;
+            const auto B = [&](uint32_t r)
+            {
+                return r == 0u ? std::string("int16_t{0}")
+                               : "static_cast<int16_t>(" + (branchViReg == static_cast<int32_t>(r) ? "viBackup" + std::to_string(n - 1u) : I(r)) + ")";
+            };
+            std::string taken = "true";
+            switch (branchOp)
+            {
+            case 0x28: taken = B(vis(w)) + " == " + B(vit(w)); break;
+            case 0x29: taken = B(vis(w)) + " != " + B(vit(w)); break;
+            case 0x2C: taken = B(vis(w)) + " < 0"; break;
+            case 0x2D: taken = B(vis(w)) + " > 0"; break;
+            case 0x2E: taken = B(vis(w)) + " <= 0"; break;
+            case 0x2F: taken = B(vis(w)) + " >= 0"; break;
+            default: break;
+            }
+            c << "                const bool taken = " << taken << ";\n";
+            if (branchOp == 0x24u)
+                c << "                const uint32_t jump = static_cast<uint32_t>(static_cast<uint16_t>(" << B(vis(w)) << ")) * 8u;\n";
+        }
+        for (size_t i = n; i < m; ++i)
+            emitPair(i);
+        if (loop)
+        {
+            // Another pass: within the cycle budget and with PATH1 idle, as
+            // the block's entry checks them.
+            c << "                if (taken && NativeLean::canLoop(vu, frame, " << at(period) << ", " << bound << "u, "
+              << (period + Tend) << "u + c0))\n                {\n";
+            // What the next pass sees of this one's flag results.
+            for (const auto &[i, k] : macIn)
+                c << "                macIn" << i << " = "
+                  << (k >= 0 ? "mac" + std::to_string(k) : "NativeLean::macAt(vu, " + at(period + T[i]) + ")") << ";\n";
+            for (const auto &[i, k] : clipIn)
+                c << "                clipIn" << i << " = "
+                  << (k >= 0 ? "clip" + std::to_string(k) : "NativeLean::clipAt(vu, " + at(period + T[i]) + ")") << ";\n";
+            // Q: each FDIV takes over from the one before it, which is due
+            // by then (it waited for it).
+            for (size_t k : fdivPairs)
+                c << "                if (fdv.valid)\n                {\n                    qState = fdv.value;\n"
+                  << "                    qDi = fdv.statusDi;\n                    stickyDi |= qDi;\n                }\n"
+                  << "                fdv = {" << at(T[k] + NL::fdivLatency(lk[k])) << ", fd" << k << ".value, fd" << k
+                  << ".statusDi, true};\n";
+            if (!fdivPairs.empty() && T[fdivPairs.back()] + NL::fdivLatency(lk[fdivPairs.back()]) <= period)
+                c << "                qState = fdv.value;\n                qDi = fdv.statusDi;\n                stickyDi |= qDi;\n"
+                  << "                fdv.valid = false;\n";
+            c << "                c0 += " << period << "u;\n                ++passes;\n                continue;\n                }\n";
         }
         // Commit.
-        c << "                if (guard == 0u) [[likely]]\n                {\n                    NativeLean::countRun(vu);\n";
+        c << "                if (guard == 0u) [[likely]]\n                {\n                    NativeLean::countRun(vu"
+          << (loop ? ", passes" : "") << ");\n";
         for (uint32_t r : vfWritten)
             c << "                    _mm_storeu_ps(NativeLean::vf(vu, " << r << "u), " << V(r) << ");\n";
         for (uint32_t r : viWritten)
@@ -1210,13 +1469,13 @@ int main(int argc, char **argv)
         if (iWritten)
             c << "                    NativeLean::iReg(vu) = fi;\n";
         c << "                    NativeLean::commitBegin(vu, " << at(Tend) << ");\n";
-        for (size_t k = 0; k < stores; ++k)
-            c << "                    NativeLean::commitStore<" << unsigned(storeMask[k]) << "u>(vu, st" << k << ");\n";
+        for (size_t k = 0; k < stores && !fast; ++k)
+            c << "                    NativeLean::commitStore<" << unsigned(storeMask[k]) << "u>(vu, st" << k << ", " << at(storeCycle[k]) << ");\n";
         if (lastDueFmac >= 0)
             c << "                    NativeLean::applyFmacFlags(vu, mac" << lastDueFmac << ", st" << lastDueFmac << "s);\n";
         if (lastDueClip >= 0)
             c << "                    NativeLean::applyClip(vu, clip" << lastDueClip << ");\n";
-        for (size_t k = 0; k < n; ++k)
+        for (size_t k = 0; k < m; ++k)
         {
             if (T[k] + 4u <= Tend)
                 continue;
@@ -1232,6 +1491,8 @@ int main(int argc, char **argv)
               << "                        NativeLean::commitQ(vu, fdv.value, fdv.statusDi);\n";
         else
         {
+            if (loop)
+                c << "                    if (passes > 1u)\n                        NativeLean::commitLoopQ(vu, qState, qDi, stickyDi);\n";
             // (a body FDIV waited for the earlier result: the entry check)
             c << "                    if (fdv.valid)\n                        NativeLean::commitQ(vu, fdv.value, fdv.statusDi);\n";
             for (size_t k : fdivPairs)
@@ -1243,31 +1504,43 @@ int main(int argc, char **argv)
                       << ".statusDi);\n";
             }
         }
-        c << "                    NativeLean::commitEnd(vu, " << H(lp[n - 1].upper) << ");\n";
-        if (branchViReg >= 0)
-            c << "                    NativeLean::recordBranchVi(vu, " << branchViReg << "u, viBackup);\n";
+        c << "                    NativeLean::commitEnd(vu, " << H(lp[m - 1].upper) << ");\n";
+        if (lastViReg >= 0)
+            c << "                    NativeLean::recordBranchVi(vu, " << lastViReg << "u, viBackup" << (m - 1u) << ");\n";
         // (@READY@: the ready cycles the body leaves, with the issue cycles
         // written out; the caller fills it in, findings/67 s.3)
         leanIssue.clear();
-        for (size_t i = 0; i < n; ++i)
+        for (size_t i = 0; i < m; ++i)
             leanIssue.push_back(at(T[i]));
-        c << "@READY@                    goto lean_done;\n                }\n                NativeLean::countGuard(vu, 0x" << std::hex << block.pc
-          << std::dec << "u, guard);\n"
-          << "            }\n            else\n                NativeLean::countRejected(vu);\n@END@        }\n#endif\n";
-        // Two copies of the body: with the fast VU math option (no FMAC
-        // checks, findings/57) and without; chosen once per entry.
-        const std::string all = c.str();
-        const size_t b0 = all.find("@BODY@"), e0 = all.find("@END@");
-        const std::string head = all.substr(0, b0), body = all.substr(b0 + 6, e0 - b0 - 6), tail = all.substr(e0 + 5);
-        const auto with = [&](const char *fast)
+        if (full)
         {
-            std::string t = body;
-            for (size_t at = t.find("@FAST@"); at != std::string::npos; at = t.find("@FAST@", at))
-                t.replace(at, 6, fast);
-            return t;
-        };
-        return head + "        if (NativeLean::fastMath())\n        {\n" + with("true") + "        }\n        else\n        {\n" +
-               with("false") + "        }\n" + tail;
+            ++leanFull;
+            const uint32_t next = block.pc + static_cast<uint32_t>(m) * 8u;
+            c << "@READYFULL@";
+            if (branch)
+            {
+                int32_t imm = static_cast<int32_t>(lp[n].lower & 0x7FFu);
+                if (imm & 0x400)
+                    imm -= 0x800;
+                const uint32_t target = block.pc + static_cast<uint32_t>(n) * 8u + 8u + static_cast<uint32_t>(imm * 8);
+                c << "                    if (taken)\n                        Native::blockSetPc(vu, frame, "
+                  << (branchOp == 0x24u ? std::string("jump") : H(target)) << " & (frame.codeSize - 1u));\n"
+                  << "                    else\n    ";
+            }
+            c << "                    Native::blockSetPc(vu, frame, " << H(next) << ");\n"
+              << "                    return Result::Continue;\n";
+        }
+        else
+            c << "@READY@                    goto lean_done;\n";
+        c << "                }\n                NativeLean::countGuard(vu, 0x" << std::hex << block.pc
+          << std::dec << "u, guard);\n";
+        if (loop)
+        {
+            c << "                break;\n                }\n"; // (never reached: the fast copy has no guard)
+            ++leanLoops;
+        }
+        c << "            }\n            else\n                NativeLean::countRejected(vu);\n";
+        return c.str();
     };
     size_t b = 0;
     for (const auto &[key, block] : blocks)
@@ -1516,8 +1789,73 @@ int main(int argc, char **argv)
         // worked out what it needs of each pair.
         const std::string leanAt = fb.str();
         std::vector<LeanPair> leanPairs;
-        for (size_t i = 0; i + 1 < count; ++i)
+        // What the pairs run so far (`done` of them) leave in m_*Ready: each lane's latest write; and the
+        // pending mark: the in-flight writes (a ready cycle or pending mark
+        // already passed behaves as any other passed one: the fields are
+        // only compared with the current cycle or maxed).
+        const auto readyText = [&](size_t done)
         {
+            std::ostringstream r0;
+            for (uint32_t r = 1; r < 32u; ++r)
+            {
+                std::map<std::pair<size_t, uint32_t>, uint32_t> groups; // (index, latency) -> lanes
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if (vfLast[r][c].valid)
+                        groups[{vfLast[r][c].index, vfLast[r][c].latency}] |= 0x8u >> c;
+                for (const auto &[w, lanes] : groups)
+                    r0 << "        Native::setVfReady<" << r << "u, 0x" << std::hex << lanes << std::dec << "u>(vu, issue["
+                       << w.first << "] + " << w.second << "u);\n";
+            }
+            for (uint32_t r = 1; r < 16u; ++r)
+                if (viLast[r].valid)
+                    r0 << "        Native::setViReady<" << r << "u>(vu, issue[" << viLast[r].index << "] + "
+                       << viLast[r].latency << "u);\n";
+            {
+                std::map<std::pair<size_t, uint32_t>, uint32_t> groups;
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if (accLast[c].valid)
+                        groups[{accLast[c].index, accLast[c].latency}] |= 0x8u >> c;
+                for (const auto &[w, lanes] : groups)
+                    r0 << "        Native::setAccReady<0x" << std::hex << lanes << std::dec << "u>(vu, issue[" << w.first
+                       << "] + " << w.second << "u);\n";
+            }
+            std::set<std::pair<size_t, uint32_t>> inFlight;
+            for (const auto &[index, latency] : pendingWrites)
+                if (done - index < latency)
+                    inFlight.insert({index, latency});
+            if (!inFlight.empty())
+                r0 << "        Native::notePending(vu, " << latest(inFlight) << ");\n";
+            return r0.str();
+        };
+        // The same is worked out for the block's last pair, or the branch and
+        // its delay slot pair, for the lean body only (findings/68): the state
+        // after the body is put back afterwards.
+        // (a block without a delay slot: its last pair)
+        const size_t analysed = !block.delay ? count : tailKnown ? count + 1u : count - 1u;
+        elide.resize(count + 1u, false);
+        struct AfterBody
+        {
+            decltype(vfLast) vf;
+            decltype(viLast) vi;
+            decltype(accLast) acc;
+            std::string text;
+            size_t rows = 0, pending = 0, noZero = 0, known = 0;
+        } afterBody;
+        const auto keepAfterBody = [&]
+        {
+            std::copy(&vfLast[0][0], &vfLast[0][0] + 32 * 4, &afterBody.vf[0][0]);
+            std::copy(std::begin(viLast), std::end(viLast), std::begin(afterBody.vi));
+            std::copy(std::begin(accLast), std::end(accLast), std::begin(afterBody.acc));
+            afterBody.text = fb.str();
+            afterBody.rows = rows.size();
+            afterBody.pending = pendingWrites.size();
+            afterBody.noZero = noZeroResetPairs;
+            afterBody.known = knownNormalPairs;
+        };
+        for (size_t i = 0; i < analysed; ++i)
+        {
+            if (i + 1u == count)
+                keepAfterBody();
             const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
             const auto &[lower, upper] = block.words[i];
             char un[16], ln[16];
@@ -1726,67 +2064,94 @@ int main(int argc, char **argv)
                 fb << "        issue[" << i << "] = Native::lastIssueCycle(vu);\n";
         }
         // The lean body, if the block qualifies (findings/56).
-        const std::string leanCode = emitLean(block, count, bid, selfLoop, leanPairs);
+        // The next pass's reads of what this pass (its tail included) wrote
+        // last, for the pairs that could have to wait for it.
+        std::vector<LeanEdge> edges;
+        std::string readyFull;
+        if (analysed >= count)
+        {
+            readyFull = readyText(analysed);
+            for (size_t i = 0; i < analysed && selfLoop; ++i)
+            {
+                const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
+                const auto &d = pairInfo.at({pc, block.words[i].first, block.words[i].second}).decoded;
+                const LeanPair &q = leanPairs[i];
+                const auto edge = [&](const LastWrite &w)
+                {
+                    if (w.valid)
+                        edges.push_back({i, w.index, w.latency});
+                };
+                const auto lanes = [&](uint32_t reg, uint8_t mask)
+                {
+                    for (uint32_t bit = 0; bit < 4u; ++bit)
+                        if ((mask & (1u << bit)) != 0u)
+                            edge(vfLast[reg][3u - bit]);
+                };
+                lanes(d.upperUsage.vfRead[0].reg, q.u0);
+                lanes(d.upperUsage.vfRead[1].reg, q.u1);
+                lanes(d.lowerUsage.vfRead[0].reg, q.l0);
+                lanes(d.lowerUsage.vfRead[1].reg, q.l1);
+                for (uint32_t r = 1; r < 16u; ++r)
+                    if ((q.vi & (1u << r)) != 0u)
+                        edge(viLast[r]);
+                for (uint32_t bit = 0; bit < 4u; ++bit)
+                    if ((q.acc & (1u << bit)) != 0u)
+                        edge(accLast[3u - bit]);
+            }
+            std::copy(&afterBody.vf[0][0], &afterBody.vf[0][0] + 32 * 4, &vfLast[0][0]);
+            std::copy(std::begin(afterBody.vi), std::end(afterBody.vi), std::begin(viLast));
+            std::copy(std::begin(afterBody.acc), std::end(afterBody.acc), std::begin(accLast));
+            fb.str(afterBody.text);
+            fb.seekp(0, std::ios::end);
+            rows.resize(afterBody.rows);
+            pendingWrites.resize(afterBody.pending);
+            noZeroResetPairs = afterBody.noZero;
+            knownNormalPairs = afterBody.known;
+        }
+        std::string leanCode;
+        {
+            // A lean body has its own copy of the ready marks, its issue
+            // cycles being c0 + a constant: through issue[] they were 32
+            // stores and as many loads a pass (findings/67 s.3).
+            const auto withReady = [&](std::string t)
+            {
+                for (const auto &[mark, text] : {std::pair<std::string, std::string>{"@READYFULL@", readyFull},
+                                                 std::pair<std::string, std::string>{"@READY@", readyText(count - 1u)}})
+                    for (size_t at = t.find(mark); at != std::string::npos; at = t.find(mark))
+                    {
+                        std::string ready = text;
+                        for (size_t k = ready.find("issue["); k != std::string::npos; k = ready.find("issue[", k))
+                        {
+                            const size_t close = ready.find(']', k);
+                            ready.replace(k, close + 1 - k, leanIssue.at(std::stoul(ready.substr(k + 6, close - k - 6))));
+                        }
+                        t.replace(at, mark.size(), ready);
+                    }
+                return t;
+            };
+            const std::string fastCopy = withReady(emitLean(block, count, bid, selfLoop, leanPairs, edges, bodyBound, true));
+            const std::string exactCopy = withReady(emitLean(block, count, bid, selfLoop, leanPairs, edges, bodyBound, false));
+            if (!fastCopy.empty())
+                leanCode = "#if BEN10_VU1_LEAN_ON\n"
+                           "        // Lean body (findings/56): the body pairs from locals, issued at the\n"
+                           "        // cycles of the static schedule; the exact body below if the state at\n"
+                           "        // entry or a result is outside what the lean code models. Two copies:\n"
+                           "        // with the fast VU math option (findings/57, 67; a loop body then loops\n"
+                           "        // inside, findings/68) and without.\n"
+                           "        if (NativeLean::fastMath())\n        {\n" + fastCopy + "        }\n" +
+                           (exactCopy.empty() ? std::string()
+                                              : "        else if (NativeLean::enabled())\n        {\n" + exactCopy + "        }\n") +
+                           "#endif\n";
+        }
         if (!leanCode.empty())
         {
             ++leanBlocks;
             leanBodyPairs += count - 1;
         }
-        const std::string beforeReady = fb.str();
-        // What the body leaves in m_*Ready: each lane's latest write; and the
-        // pending mark: the in-flight writes (a ready cycle or pending mark
-        // already passed behaves as any other passed one: the fields are
-        // only compared with the current cycle or maxed).
+        fb << readyText(count - 1u);
+        const std::string leanText = leanCode;
+        if (leanCode.find("goto lean_done") != std::string::npos)
         {
-            const size_t done = count - 1; // body pairs run
-            for (uint32_t r = 1; r < 32u; ++r)
-            {
-                std::map<std::pair<size_t, uint32_t>, uint32_t> groups; // (index, latency) -> lanes
-                for (uint32_t c = 0; c < 4u; ++c)
-                    if (vfLast[r][c].valid)
-                        groups[{vfLast[r][c].index, vfLast[r][c].latency}] |= 0x8u >> c;
-                for (const auto &[w, lanes] : groups)
-                    fb << "        Native::setVfReady<" << r << "u, 0x" << std::hex << lanes << std::dec << "u>(vu, issue["
-                       << w.first << "] + " << w.second << "u);\n";
-            }
-            for (uint32_t r = 1; r < 16u; ++r)
-                if (viLast[r].valid)
-                    fb << "        Native::setViReady<" << r << "u>(vu, issue[" << viLast[r].index << "] + "
-                       << viLast[r].latency << "u);\n";
-            {
-                std::map<std::pair<size_t, uint32_t>, uint32_t> groups;
-                for (uint32_t c = 0; c < 4u; ++c)
-                    if (accLast[c].valid)
-                        groups[{accLast[c].index, accLast[c].latency}] |= 0x8u >> c;
-                for (const auto &[w, lanes] : groups)
-                    fb << "        Native::setAccReady<0x" << std::hex << lanes << std::dec << "u>(vu, issue[" << w.first
-                       << "] + " << w.second << "u);\n";
-            }
-            std::set<std::pair<size_t, uint32_t>> inFlight;
-            for (const auto &[index, latency] : pendingWrites)
-                if (done - index < latency)
-                    inFlight.insert({index, latency});
-            if (!inFlight.empty())
-                fb << "        Native::notePending(vu, " << latest(inFlight) << ");\n";
-        }
-        // The lean body has its own copy of these lines, its issue cycles
-        // being c0 + a constant: through issue[] they were 32 stores and as
-        // many loads a pass (findings/67 s.3).
-        std::string leanText = leanCode;
-        if (!leanCode.empty())
-        {
-            std::string ready = fb.str().substr(beforeReady.size());
-            for (size_t at = ready.find("issue["); at != std::string::npos; at = ready.find("issue[", at))
-            {
-                const size_t close = ready.find(']', at);
-                const size_t index = std::stoul(ready.substr(at + 6, close - at - 6));
-                ready.replace(at, close + 1 - at, leanIssue.at(index));
-            }
-            for (size_t at = leanText.find("@READY@"); at != std::string::npos; at = leanText.find("@READY@", at))
-            {
-                leanText.replace(at, 7, ready);
-                at += ready.size();
-            }
             fb << "#if BEN10_VU1_LEAN_ON\n    lean_done:;\n#endif\n";
         }
         if (!rows.empty())
@@ -1957,6 +2322,12 @@ int main(int argc, char **argv)
     std::printf("vu1_translate: %zu blocks run their delay slot pair, %zu of them loop back to their start\n", delayBlocks,
                 selfLoopBlocks);
     std::printf("vu1_translate: %zu blocks with a lean body (findings/56), %zu body pairs\n", leanBlocks, leanBodyPairs);
+    std::printf("vu1_translate: %zu loop bodies loop inside their lean body (findings/68)\n", leanLoops);
+    std::printf("vu1_translate: %zu blocks whole in their lean body\n", leanFull);
+    for (const auto &[why, tailsNot] : leanTailNot)
+        std::printf("vu1_translate:   exact tail (%s): %zu\n", why.c_str(), tailsNot);
+    for (const auto &[why, loopsNot] : leanLoopNot)
+        std::printf("vu1_translate:   not looping inside (%s): %zu\n", why.c_str(), loopsNot);
     for (const auto &[why, blocksNot] : leanNot)
         std::printf("vu1_translate:   no lean body (%s): %zu blocks\n", why.c_str(), blocksNot);
     std::printf("vu1_translate: %zu overlay entries, %zu distinct pairs (%zu also valid on VU0), %zu upper and %zu lower words, "

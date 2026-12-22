@@ -411,6 +411,7 @@ void Core::commitReadyPipelines()
                     oldWords[component] = store.words[component];
             }
             std::memcpy(m_activeVuData + store.address, oldWords, sizeof(oldWords));
+            storeForPath1(store.address, m_cycle - 1u); // seen by this cycle's qword
         }
         store.valid = false; // the insert resets the whole entry
         m_storeValid &= ~(1u << index);
@@ -588,6 +589,27 @@ void Core::startXgkick(uint32_t qwordAddress)
     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
     m_xgkick.issueCycle = m_cycle;
     m_xgkickNextCycle = m_cycle + 1u; // its credit reaches two at the next cycle
+    // The packet at once, instead of a qword every second cycle while the
+    // program goes on (findings/68 s.4): the event left is the cycle its
+    // last qword moves, and a store to a qword that has not moved yet goes
+    // to the copy too (storeForPath1). Step by step when the packet is bad
+    // or longer than VU memory.
+    if ((m_activeVuDataSize & (m_activeVuDataSize - 1u)) == 0u)
+    {
+        uint64_t qwords = 0;
+        if (takeRestOfPacket(qwords) && m_xgkick.totalBytes <= m_activeVuDataSize)
+        {
+            m_xgkick.eager = true;
+            m_xgkickNextCycle = m_cycle + 1u + 2u * (qwords - 1u);
+        }
+        else
+        {
+            m_xgkick.copiedBytes = 0u;
+            m_xgkick.currentTagEnd = 0u;
+            m_xgkick.currentTagEop = false;
+            m_xgkick.totalBytes = 0u;
+        }
+    }
     m_nextEventCycle = std::min(m_nextEventCycle, m_xgkickNextCycle);
 }
 
@@ -595,6 +617,13 @@ void Core::xgkickEvent()
 {
     if (!m_xgkick.active)
     {
+        m_xgkickNextCycle = UINT64_MAX;
+        return;
+    }
+    if (m_xgkick.eager)
+    {
+        finishXgkick();
+        m_xgkick.eager = false;
         m_xgkickNextCycle = UINT64_MAX;
         return;
     }
@@ -613,19 +642,8 @@ void Core::xgkickEvent()
 }
 
 
-bool Core::drainXgkickAtOnce()
+bool Core::takeRestOfPacket(uint64_t &qwords)
 {
-    // Called by flushPipelines when PATH1 is the only thing still running:
-    // no VU instruction runs any more, so nothing writes VU memory before
-    // the transfer ends, and reading the rest of the packet now gives the
-    // bytes the qword-by-qword steps would read. The step by step loop moves
-    // one qword per xgkickEvent: the first at max(m_cycle + 1,
-    // m_xgkickNextCycle), then one every two cycles, and stops on the cycle
-    // of the last qword. That loop was about 5% of the VIF1 worker in a busy
-    // fight (findings/66 s.1).
-    if (!m_xgkick.active || !m_activeVuData || m_activeVuDataSize < 16u)
-        return false;
-
     const uint32_t size = m_activeVuDataSize;
     const bool powerOfTwo = (size & (size - 1u)) == 0u;
     // Copies `bytes` (a multiple of 16) of the packet from `offset` on,
@@ -658,7 +676,7 @@ bool Core::drainXgkickAtOnce()
     uint32_t tagEnd = m_xgkick.currentTagEnd;
     bool eop = m_xgkick.currentTagEop;
     uint32_t total = m_xgkick.totalBytes;
-    uint64_t qwords = 0;
+    qwords = 0;
     for (;;)
     {
         if (tagEnd == 0u)
@@ -709,6 +727,33 @@ bool Core::drainXgkickAtOnce()
     m_xgkick.currentTagEnd = tagEnd;
     m_xgkick.currentTagEop = eop;
     m_xgkick.totalBytes = total;
+    return true;
+}
+
+bool Core::drainXgkickAtOnce()
+{
+    // Called by flushPipelines when PATH1 is the only thing still running:
+    // no VU instruction runs any more, so nothing writes VU memory before
+    // the transfer ends, and reading the rest of the packet now gives the
+    // bytes the qword-by-qword steps would read. The step by step loop moves
+    // one qword per xgkickEvent: the first at max(m_cycle + 1,
+    // m_xgkickNextCycle), then one every two cycles, and stops on the cycle
+    // of the last qword. That loop was about 5% of the VIF1 worker in a busy
+    // fight (findings/66 s.1).
+    if (!m_xgkick.active || !m_activeVuData || m_activeVuDataSize < 16u)
+        return false;
+    if (m_xgkick.eager)
+    {
+        // All copied already: on to the cycle of its last qword.
+        m_cycle = std::max(m_cycle + 1u, m_xgkickNextCycle);
+        m_state.cycles = m_cycle;
+        xgkickEvent();
+        return true;
+    }
+
+    uint64_t qwords = 0;
+    if (!takeRestOfPacket(qwords))
+        return false;
     const uint64_t first = std::max(m_cycle + 1u, m_xgkickNextCycle);
     m_cycle = first + 2u * (qwords - 1u);
     m_state.cycles = m_cycle;
@@ -717,10 +762,78 @@ bool Core::drainXgkickAtOnce()
     return true;
 }
 
+void Core::updateEagerPacket(uint32_t address, uint64_t cycle)
+{
+    // (VU memory is a power of two and the packet no longer than it:
+    // startXgkick)
+    const uint32_t offset = (address - m_xgkick.sourceAddress) & (m_activeVuDataSize - 1u) & ~15u;
+    if (!m_xgkick.active || offset >= m_xgkick.totalBytes)
+        return;
+    // Qword k moves at issue + 1 + 2k, after the stores of the cycle before.
+    if (m_xgkick.issueCycle + 1u + 2u * (offset / 16u) <= cycle)
+        return;
+    std::memcpy(m_xgkick.packet.data() + offset, m_activeVuData + (address & ~15u), 16u);
+    // A GIFtag? Then what follows it may be another size: again from there.
+    // (What has not moved yet is the same in VU memory and in the packet.)
+    uint32_t tag = 0u;
+    while (tag < offset)
+        tag = tagEndAt(tag);
+    if (tag != offset)
+        return;
+    m_xgkick.copiedBytes = offset;
+    m_xgkick.currentTagEnd = 0u;
+    m_xgkick.currentTagEop = false;
+    uint64_t qwords = 0;
+    if (takeRestOfPacket(qwords) && m_xgkick.totalBytes <= m_activeVuDataSize)
+    {
+        m_xgkickNextCycle = m_xgkick.issueCycle + 1u + 2u * (m_xgkick.totalBytes / 16u - 1u);
+        m_nextEventCycle = std::min(m_nextEventCycle, m_xgkickNextCycle);
+        return;
+    }
+    // The packet is bad now (or longer than VU memory): step by step from
+    // the first qword that has not moved.
+    const uint64_t started = m_xgkick.issueCycle + 1u;
+    const uint32_t moved = cycle < started ? 0u : static_cast<uint32_t>((cycle - started) / 2u + 1u);
+    m_xgkick.eager = false;
+    m_xgkick.copiedBytes = moved * 16u;
+    m_xgkick.currentTagEnd = 0u;
+    m_xgkick.currentTagEop = false;
+    m_xgkick.totalBytes = 0u;
+    // (the tag that holds the last moved qword; none if that one ended it,
+    // and never the last tag, which comes at `offset` or later)
+    for (tag = 0u; tag < m_xgkick.copiedBytes; tag = tagEndAt(tag))
+        if (tagEndAt(tag) > m_xgkick.copiedBytes)
+            m_xgkick.currentTagEnd = tagEndAt(tag);
+    m_xgkickNextCycle = started + 2u * moved;
+    m_nextEventCycle = std::min(m_nextEventCycle, m_xgkickNextCycle);
+}
+
+uint32_t Core::tagEndAt(uint32_t tag) const
+{
+    uint64_t tagLo = 0;
+    std::memcpy(&tagLo, m_xgkick.packet.data() + tag, sizeof(tagLo));
+    const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+    const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
+    const uint32_t nreg = ((static_cast<uint32_t>(tagLo >> 60) + 15u) & 0xFu) + 1u; // 0 means 16
+    return tag + 16u +
+           (format == 0u   ? nloop * nreg * 16u
+            : format == 1u ? ((nloop * nreg + 1u) & ~1u) * 8u
+                           : nloop * 16u);
+}
+
 void Core::advanceTo(uint64_t targetCycle)
 {
     while (m_cycle < targetCycle)
+    {
+        // Straight to the cycle before the next event: nothing else happens
+        // in between (advanceOneCycle).
+        if (const uint64_t before = std::min(m_nextEventCycle, targetCycle + 1u) - 1u; before > m_cycle && m_nextEventCycle != 0u)
+        {
+            m_cycle = before;
+            continue;
+        }
         advanceOneCycle();
+    }
 }
 
 bool Core::pipelinesPending() const

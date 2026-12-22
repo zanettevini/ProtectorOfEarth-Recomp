@@ -249,6 +249,8 @@ struct NativeLean
         kLowerMfir,
         kLowerXtop,  // VI[it] = TOP (the VIF1 double-buffer address), findings/61 s.9
         kLowerXitop, // VI[it] = ITOP
+        kLowerFcset, // the clip flag = a 24-bit immediate, due like a CLIP (findings/68)
+        kLowerXgkick,
     };
     // From the opcode tables of execLowerT (vu/core/vu_core_lower_inl.h).
     static constexpr LowerKind lowerKind(uint32_t w)
@@ -264,6 +266,7 @@ struct NativeLean
         case 0x08: return kLowerIaddiu;
         case 0x09: return kLowerIsubiu;
         case 0x10: return kLowerFceq;
+        case 0x11: return kLowerFcset;
         case 0x12: return kLowerFcand;
         case 0x13: return kLowerFcor;
         case 0x18: return kLowerFmeq;
@@ -293,6 +296,7 @@ struct NativeLean
                 case 0x3D: return kLowerMfir;
                 case 0x68: return kLowerXtop;
                 case 0x69: return kLowerXitop;
+                case 0x6C: return kLowerXgkick;
                 default: return kLowerNone;
                 }
             default: return kLowerNone;
@@ -366,8 +370,29 @@ struct NativeLean
     template <uint32_t kPairs>
     static BEN10_VU_FORCEINLINE bool canEnter(const Core &vu)
     {
-        return !vu.m_stopRequested && vu.m_xgkickNextCycle > vu.m_cycle + kPairs && vu.m_efuValid == 0u &&
+        // (a packet copied at its XGKICK needs no step before its last one,
+        // and that one can wait for the commit: findings/68 s.4)
+        return !vu.m_stopRequested && (vu.m_xgkick.eager || vu.m_xgkickNextCycle > vu.m_cycle + kPairs) && vu.m_efuValid == 0u &&
                vu.m_storeValid == 0u && (vu.m_flagStickyIssued & 0x3u) == 0x3u;
+    }
+    // Whether a loop body may run another pass from `next` on without
+    // leaving its lean body (findings/68): within the cycle budget (as
+    // blockCanEnterWithin) and with no PATH1 step up to `until`.
+    static BEN10_VU_FORCEINLINE bool canLoop(const Core &vu, const Frame &frame, uint64_t next, uint64_t bound, uint64_t until)
+    {
+        return next + bound < frame.budgetEnd && (vu.m_xgkick.eager || vu.m_xgkickNextCycle > until);
+    }
+    // XGKICK at `cycle`: PATH1 must be free by then (checked at entry).
+    static BEN10_VU_FORCEINLINE bool pathFree(const Core &vu, uint64_t cycle)
+    {
+        return !vu.m_xgkick.active || (vu.m_xgkick.eager && vu.m_xgkickNextCycle <= cycle);
+    }
+    static BEN10_VU_FORCEINLINE void kick(Core &vu, int32_t vi, uint64_t cycle)
+    {
+        if (vu.m_xgkick.active)
+            vu.xgkickEvent();
+        vu.m_cycle = cycle;
+        vu.startXgkick(static_cast<uint32_t>(static_cast<uint16_t>(vi)));
     }
     // The ready cycle the exact body's pair computes for what was written
     // before the block (MaskedTiming, findings/21 s.32).
@@ -379,7 +404,7 @@ struct NativeLean
     }
 
     // ---- Counters (Core::NativeCoverage, findings/56 s.3) -----------------
-    static BEN10_VU_FORCEINLINE void countRun(Core &vu) { ++vu.m_runLeanBlocks; }
+    static BEN10_VU_FORCEINLINE void countRun(Core &vu, uint32_t passes = 1u) { vu.m_runLeanBlocks += passes; }
     static BEN10_VU_FORCEINLINE void countRejected(Core &vu) { ++vu.m_runLeanRejected; }
     // guard: bit (i % 32) for body pair i. BEN10_VU1_LEAN_TRACE=1 prints the
     // first given-up bodies (block address, guard bits) to stderr.
@@ -686,6 +711,9 @@ struct NativeLean
     static BEN10_VU_FORCEINLINE __m128 minMax(__m128 fsRaw, __m128 ftRaw, float i)
     {
         constexpr UpperInfo u = upperInfo(W);
+        // MAX of a register with itself: the games' upper-word move.
+        if constexpr (u.src == kSrcFt && ((W >> 11) & 0x1Fu) == ((W >> 16) & 0x1Fu))
+            return fsRaw;
         const __m128i ia = _mm_castps_si128(fsRaw);
         __m128i ib;
         if constexpr (u.src == kSrcBroadcast)
@@ -824,6 +852,34 @@ struct NativeLean
             s.valid = true;
         }
     }
+    // The same stores straight to VU memory, at their pair (the fast copy of
+    // a lean body, which never gives up; findings/68).
+    template <uint32_t W>
+    static BEN10_VU_FORCEINLINE void sqNow(Core &vu, __m128 v, uint32_t address, const Frame &f, uint64_t cycle)
+    {
+        constexpr uint32_t kDest = (W >> 21) & 0xFu;
+        if constexpr (kDest != 0u)
+        {
+            if (address + 16u <= f.dataSize)
+            {
+                float *p = reinterpret_cast<float *>(f.vuData + address);
+                if constexpr (kDest != 0xFu)
+                {
+                    __m128 all = _mm_loadu_ps(p);
+                    write<kDest>(all, v);
+                    v = all;
+                }
+                _mm_storeu_ps(p, v);
+                vu.storeForPath1(address, cycle);
+            }
+        }
+    }
+    template <uint32_t W>
+    static BEN10_VU_FORCEINLINE void iswNow(Core &vu, int32_t v, uint32_t address, const Frame &f, uint64_t cycle)
+    {
+        sqNow<W>(vu, _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(static_cast<uint32_t>(static_cast<uint16_t>(v & 0xFFFF))))),
+                 address, f, cycle);
+    }
     // A VI write as execPairWith leaves it (16 bits, sign-extended).
     static BEN10_VU_FORCEINLINE int32_t vi16(int32_t v) { return static_cast<int16_t>(v); }
     // IADDIU/ISUBIU's 15-bit immediate, as the executor builds it.
@@ -961,7 +1017,7 @@ struct NativeLean
     // (kDest is the store word's; the address was checked against the size of
     // the same memory when the store was made)
     template <uint32_t kDest>
-    static BEN10_VU_FORCEINLINE void commitStore(Core &vu, const Store &s)
+    static BEN10_VU_FORCEINLINE void commitStore(Core &vu, const Store &s, uint64_t cycle)
     {
         if (s.valid)
         {
@@ -975,6 +1031,7 @@ struct NativeLean
                 write<kDest>(all, v);
                 _mm_storeu_ps(p, all);
             }
+            vu.storeForPath1(s.address, cycle);
         }
     }
     // An FMAC result due by the end of the body: applied as materializeFlags
@@ -1017,6 +1074,13 @@ struct NativeLean
         vu.m_state.status = (vu.m_state.status & 0xFCFu) | currentDi | (currentDi << 6);
         vu.m_fdiv.valid = false;
     }
+    // The Q results the passes before the last one took (findings/68): the
+    // last of them, and the sticky I/D bits of all.
+    static BEN10_VU_FORCEINLINE void commitLoopQ(Core &vu, float value, uint32_t statusDi, uint32_t stickyDi)
+    {
+        commitQ(vu, value, statusDi);
+        vu.m_state.status |= (stickyDi & 0x30u) << 6;
+    }
     // One still in flight: queueQ.
     static BEN10_VU_FORCEINLINE void pendQ(Core &vu, uint64_t readyCycle, float value, uint32_t statusDi)
     {
@@ -1029,6 +1093,14 @@ struct NativeLean
     // (canEnter, noQueuedWrites), and PATH1's next step is unchanged.
     static BEN10_VU_FORCEINLINE void commitEnd(Core &vu, uint32_t lastUpper)
     {
+        // PATH1's steps due during the lean body.
+        while (vu.m_xgkickNextCycle <= vu.m_cycle) [[unlikely]]
+        {
+            const uint64_t now = vu.m_cycle;
+            vu.m_cycle = vu.m_xgkickNextCycle;
+            vu.xgkickEvent();
+            vu.m_cycle = now;
+        }
         vu.m_nextCommitCycle = vu.m_fdiv.valid ? vu.m_fdiv.readyCycle : UINT64_MAX;
         vu.m_nextEventCycle = std::min(vu.m_nextCommitCycle, vu.m_xgkickNextCycle);
         vu.m_currentUpperInstruction = lastUpper;
