@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Fast VU Math** does less work: the PS2's float range comes from the
+  CPU's own rounding mode, and each pass of an effect loop has less
+  bookkeeping. About 30% fewer instructions in the VU1 programs of a
+  heavy fight (findings/67).
+
 ## 0.1.0 (2026-12-20): the first preview
 
 The first release, as a setup kit (decision D20): the launcher builds the

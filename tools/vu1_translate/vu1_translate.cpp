@@ -803,6 +803,7 @@ int main(int argc, char **argv)
     // each flag read sees, which Q value each Q read sees, which flag
     // results are left for after the body.
     constexpr size_t kLeanVu0MinPairs = 16; // body pairs of a straight-line VU0 block given a lean body
+    std::vector<std::string> leanIssue; // each body pair's issue cycle in the last lean body emitted
     const auto emitLean = [&](const Block &block, size_t count, const char *bid, bool selfLoop,
                               const std::vector<LeanPair> &lp) -> std::string
     {
@@ -902,6 +903,7 @@ int main(int argc, char **argv)
         std::vector<size_t> fdivPairs;
         std::vector<size_t> storeAt(n, SIZE_MAX);
         size_t stores = 0;
+        std::vector<uint32_t> storeMask; // each store's DEST field
         for (size_t i = 0; i < n; ++i)
         {
             const uint32_t pc = block.pc + static_cast<uint32_t>(i) * 8u;
@@ -937,7 +939,10 @@ int main(int argc, char **argv)
             if (NL::lowerIsFdiv(lk[i]))
                 fdivPairs.push_back(i);
             if (NL::lowerIsStore(lk[i]))
+            {
                 storeAt[i] = stores++;
+                storeMask.push_back((lp[i].lower >> 21) & 0xFu);
+            }
         }
         // The written registers as the executors write them (the usage
         // tables and the fields agree: checked).
@@ -1206,7 +1211,7 @@ int main(int argc, char **argv)
             c << "                    NativeLean::iReg(vu) = fi;\n";
         c << "                    NativeLean::commitBegin(vu, " << at(Tend) << ");\n";
         for (size_t k = 0; k < stores; ++k)
-            c << "                    NativeLean::commitStore(vu, st" << k << ");\n";
+            c << "                    NativeLean::commitStore<" << unsigned(storeMask[k]) << "u>(vu, st" << k << ");\n";
         if (lastDueFmac >= 0)
             c << "                    NativeLean::applyFmacFlags(vu, mac" << lastDueFmac << ", st" << lastDueFmac << "s);\n";
         if (lastDueClip >= 0)
@@ -1241,9 +1246,12 @@ int main(int argc, char **argv)
         c << "                    NativeLean::commitEnd(vu, " << H(lp[n - 1].upper) << ");\n";
         if (branchViReg >= 0)
             c << "                    NativeLean::recordBranchVi(vu, " << branchViReg << "u, viBackup);\n";
+        // (@READY@: the ready cycles the body leaves, with the issue cycles
+        // written out; the caller fills it in, findings/67 s.3)
+        leanIssue.clear();
         for (size_t i = 0; i < n; ++i)
-            c << "                    issue[" << i << "] = " << at(T[i]) << ";\n";
-        c << "                    goto lean_done;\n                }\n                NativeLean::countGuard(vu, 0x" << std::hex << block.pc
+            leanIssue.push_back(at(T[i]));
+        c << "@READY@                    goto lean_done;\n                }\n                NativeLean::countGuard(vu, 0x" << std::hex << block.pc
           << std::dec << "u, guard);\n"
           << "            }\n            else\n                NativeLean::countRejected(vu);\n@END@        }\n#endif\n";
         // Two copies of the body: with the fast VU math option (no FMAC
@@ -1723,8 +1731,8 @@ int main(int argc, char **argv)
         {
             ++leanBlocks;
             leanBodyPairs += count - 1;
-            fb << "#if BEN10_VU1_LEAN_ON\n    lean_done:;\n#endif\n";
         }
+        const std::string beforeReady = fb.str();
         // What the body leaves in m_*Ready: each lane's latest write; and the
         // pending mark: the in-flight writes (a ready cycle or pending mark
         // already passed behaves as any other passed one: the fields are
@@ -1761,6 +1769,26 @@ int main(int argc, char **argv)
             if (!inFlight.empty())
                 fb << "        Native::notePending(vu, " << latest(inFlight) << ");\n";
         }
+        // The lean body has its own copy of these lines, its issue cycles
+        // being c0 + a constant: through issue[] they were 32 stores and as
+        // many loads a pass (findings/67 s.3).
+        std::string leanText = leanCode;
+        if (!leanCode.empty())
+        {
+            std::string ready = fb.str().substr(beforeReady.size());
+            for (size_t at = ready.find("issue["); at != std::string::npos; at = ready.find("issue[", at))
+            {
+                const size_t close = ready.find(']', at);
+                const size_t index = std::stoul(ready.substr(at + 6, close - at - 6));
+                ready.replace(at, close + 1 - at, leanIssue.at(index));
+            }
+            for (size_t at = leanText.find("@READY@"); at != std::string::npos; at = leanText.find("@READY@", at))
+            {
+                leanText.replace(at, 7, ready);
+                at += ready.size();
+            }
+            fb << "#if BEN10_VU1_LEAN_ON\n    lean_done:;\n#endif\n";
+        }
         if (!rows.empty())
         {
             o << "    const Native::MarkRow kRows_" << bid << "[] = {";
@@ -1772,7 +1800,7 @@ int main(int argc, char **argv)
         {
             std::string body = fb.str();
             if (!leanCode.empty())
-                body.insert(leanAt.size(), leanCode);
+                body.insert(leanAt.size(), leanText);
             o << body;
         }
         // The last pair: the run loop's checks, then the ordinary step.

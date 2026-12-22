@@ -57,6 +57,9 @@
 #if BEN10_VU_FMAC_SIMD
 #define BEN10_VU1_LEAN 1
 #include <emmintrin.h>
+#if defined(__SSE4_1__)
+#include <smmintrin.h>
+#endif
 
 namespace ben10::vu
 {
@@ -417,8 +420,14 @@ struct NativeLean
             dst = r;
         else if constexpr ((kDest & 0xFu) != 0u)
         {
+#if defined(__SSE4_1__)
+            // Lane c of the blend mask = DEST bit 3 - c.
+            constexpr int kBlend = static_cast<int>(((kDest >> 3) & 1u) | ((kDest >> 1) & 2u) | ((kDest << 1) & 4u) | ((kDest << 3) & 8u));
+            dst = _mm_blend_ps(dst, r, kBlend);
+#else
             const __m128 m = destMask<kDest>();
             dst = _mm_or_ps(_mm_and_ps(m, r), _mm_andnot_ps(m, dst));
+#endif
         }
     }
     // normalizeOperands4: exponent 0 -> the signed zero, exponent 255 ->
@@ -450,15 +459,27 @@ struct NativeLean
     }
     static BEN10_VU_FORCEINLINE float lane(__m128 v, uint32_t c)
     {
-        alignas(16) float f[4];
-        _mm_store_ps(f, v);
-        return f[c & 3u];
+        return _mm_cvtss_f32(splat(v, c));
+    }
+    // Lane c in all four lanes (c is a constant wherever this is inlined, so
+    // it is one shuffle; through memory it was a store and a reload).
+    static BEN10_VU_FORCEINLINE __m128 splat(__m128 v, uint32_t c)
+    {
+        switch (c & 3u)
+        {
+        case 0u:
+            return _mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 0, 0, 0));
+        case 1u:
+            return _mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 1, 1, 1));
+        case 2u:
+            return _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 2, 2));
+        default:
+            return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 3, 3));
+        }
     }
     static BEN10_VU_FORCEINLINE uint32_t laneBits(__m128 v, uint32_t c)
     {
-        alignas(16) uint32_t b[4];
-        _mm_store_si128(reinterpret_cast<__m128i *>(b), _mm_castps_si128(v));
-        return b[c & 3u];
+        return static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_castps_si128(splat(v, c))));
     }
     // A movemask (lane c = bit c) as a DEST-ordered mask (x = bit 3).
     static BEN10_VU_FORCEINLINE uint32_t toDest(int movemask)
@@ -478,6 +499,70 @@ struct NativeLean
     // kFast (the fast VU math option): the operands as they are, no
     // fast-path tests and no guard; the result is put in the PS2's range and
     // the flags come from it.
+    //
+    // fmacFast is the kFast copy. The PS2's range costs nothing there: the
+    // run's MXCSR (VuRoundingScope: round toward zero, FTZ, DAZ) already
+    // gives the largest finite value for an overflow and the signed zero for
+    // a denormal, as long as the operands are finite. Only an operand not
+    // known to be (loaded from VU memory, or from before the block) can be an
+    // infinity or a NaN; then the result is clamped (findings/67).
+    template <uint32_t W, uint8_t kKnown, bool kFlags>
+    static BEN10_VU_FORCEINLINE __m128 fmacFast(__m128 fs, __m128 ft, __m128 acc, float q, float i, uint32_t *macOut,
+                                                uint32_t *statusOut)
+    {
+        constexpr UpperInfo u = upperInfo(W);
+        constexpr uint32_t kDest = (W >> 21) & 0xFu;
+        constexpr bool kCross = u.op == kOpOpmula || u.op == kOpOpmsub;
+        constexpr bool kReadsAcc = u.op == kOpMadd || u.op == kOpMsub || u.op == kOpOpmsub;
+        constexpr bool kReadsFt = u.src == kSrcFt || u.src == kSrcBroadcast;
+        constexpr bool kFinite =
+            (kKnown & 0x1u) != 0u && (!kReadsFt || (kKnown & 0x2u) != 0u) && (!kReadsAcc || (kKnown & 0x4u) != 0u);
+        __m128 b = ft;
+        if constexpr (u.src == kSrcBroadcast)
+            b = splat(ft, upperOp(W) & 3u);
+        else if constexpr (u.src == kSrcQ)
+            b = _mm_set1_ps(q);
+        else if constexpr (u.src == kSrcI)
+            b = _mm_set1_ps(i);
+        __m128 r;
+        if constexpr (kCross)
+        {
+            // crossOperands: FS.yzxw * FT.zxyw, w cleared.
+            r = _mm_mul_ps(_mm_shuffle_ps(fs, fs, _MM_SHUFFLE(3, 0, 2, 1)), _mm_shuffle_ps(ft, ft, _MM_SHUFFLE(3, 1, 0, 2)));
+            if constexpr (u.op == kOpOpmsub)
+                r = _mm_sub_ps(acc, r);
+            if constexpr ((kDest & 0x1u) != 0u)
+                r = _mm_and_ps(r, _mm_castsi128_ps(_mm_set_epi32(0, -1, -1, -1)));
+        }
+        else if constexpr (u.op == kOpAdd)
+            r = _mm_add_ps(fs, b);
+        else if constexpr (u.op == kOpSub)
+            r = _mm_sub_ps(fs, b);
+        else if constexpr (u.op == kOpMul)
+            r = _mm_mul_ps(fs, b);
+        else if constexpr (u.op == kOpMadd)
+            r = _mm_add_ps(acc, _mm_mul_ps(fs, b));
+        else
+            r = _mm_sub_ps(acc, _mm_mul_ps(fs, b));
+        if constexpr (!kFinite)
+        {
+            // minps and maxps return the second operand for a NaN.
+            const __m128 most = _mm_set1_ps(std::numeric_limits<float>::max());
+            const __m128 least = _mm_set1_ps(-std::numeric_limits<float>::max());
+            r = _mm_max_ps(_mm_min_ps(r, most), least);
+        }
+        if constexpr (kFlags)
+        {
+            constexpr uint32_t kDestLanes = ps2_vu1_fmac_detail::kReverse4[kDest]; // movemask order
+            const uint32_t zeroLanes = static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpeq_ps(r, _mm_setzero_ps()))) & kDestLanes;
+            const uint32_t signLanes = static_cast<uint32_t>(_mm_movemask_ps(r)) & kDestLanes;
+            const uint32_t current = (zeroLanes != 0u ? 0x1u : 0u) | (signLanes != 0u ? 0x2u : 0u);
+            *macOut = static_cast<uint32_t>(ps2_vu1_fmac_detail::kReverse4[zeroLanes]) |
+                      (static_cast<uint32_t>(ps2_vu1_fmac_detail::kReverse4[signLanes]) << 4);
+            *statusOut = current | (current << 6); // appendFmacFlagEntry
+        }
+        return r;
+    }
     template <uint32_t W, uint8_t kKnown, bool kFlags, uint32_t kGuardBit = 1u, bool kFast = false>
     static BEN10_VU_FORCEINLINE __m128 fmac(uint32_t &guard, __m128 fsRaw, __m128 ftRaw, __m128 accRaw, float q, float i,
                                             uint32_t *macOut, uint32_t *statusOut)
@@ -490,27 +575,26 @@ struct NativeLean
         // (upperOperandLanes).
         constexpr uint32_t kLanes = kCross ? (((kDest & 0xEu) != 0u ? 0xEu : 0u) | (kDest & 0x1u)) : kDest;
         const __m128 keep = destMask<kLanes>();
-        // kFast: the operands as they are (not put in the PS2's range first;
-        // the fast mode's own FMAC results always are, findings/57 s.2).
-        constexpr uint8_t kSkip = kFast ? 0x7u : 0x0u;
-        const __m128 vs = _mm_and_ps(keep, ((kKnown | kSkip) & 0x1u) ? fsRaw : norm(fsRaw));
+        if constexpr (kFast)
+            return fmacFast<W, kKnown, kFlags>(fsRaw, ftRaw, accRaw, q, i, macOut, statusOut);
+        const __m128 vs = _mm_and_ps(keep, (kKnown & 0x1u) ? fsRaw : norm(fsRaw));
         __m128 vt = _mm_setzero_ps();
         if constexpr (u.src == kSrcFt)
-            vt = _mm_and_ps(keep, ((kKnown | kSkip) & 0x2u) ? ftRaw : norm(ftRaw));
+            vt = _mm_and_ps(keep, (kKnown & 0x2u) ? ftRaw : norm(ftRaw));
         __m128 va = _mm_setzero_ps();
         if constexpr (u.op == kOpMadd || u.op == kOpMsub || u.op == kOpOpmsub)
-            va = _mm_and_ps(keep, ((kKnown | kSkip) & 0x4u) ? accRaw : norm(accRaw));
+            va = _mm_and_ps(keep, (kKnown & 0x4u) ? accRaw : norm(accRaw));
         // The second operand, four lanes.
         __m128 b = vt;
         if constexpr (u.src == kSrcBroadcast)
         {
             const float raw = lane(ftRaw, upperOp(W) & 3u);
-            b = _mm_set1_ps(((kKnown | kSkip) & 0x2u) ? raw : normScalar(raw)); // BEN10_VU_BROADCAST_FT
+            b = _mm_set1_ps((kKnown & 0x2u) ? raw : normScalar(raw)); // BEN10_VU_BROADCAST_FT
         }
         else if constexpr (u.src == kSrcQ)
-            b = _mm_set1_ps(kSkip ? q : normScalar(q));
+            b = _mm_set1_ps(normScalar(q));
         else if constexpr (u.src == kSrcI)
-            b = _mm_set1_ps(kSkip ? i : normScalar(i));
+            b = _mm_set1_ps(normScalar(i));
         // The product operands (applyFmacDest's opLeft/opRight) and the
         // result, as the executor computes them.
         __m128 left = vs;
@@ -537,28 +621,6 @@ struct NativeLean
         else
             r = _mm_sub_ps(va, _mm_mul_ps(vs, b));
 
-        if constexpr (kFast)
-        {
-            // The PS2's range: exponent 255 -> the largest finite value with
-            // the sign, exponent 0 -> the signed zero (as normalizeOperands4).
-            r = norm(r);
-            if constexpr (kFlags)
-            {
-                constexpr uint32_t kDestLanesFast = ps2_vu1_fmac_detail::kReverse4[kDest];
-                const __m128i bits = _mm_castps_si128(r);
-                const __m128i isZero = _mm_cmpeq_epi32(_mm_and_si128(bits, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128());
-                const uint32_t zeroLanes = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(isZero))) & kDestLanesFast;
-                const uint32_t signLanes = static_cast<uint32_t>(_mm_movemask_ps(r)) & kDestLanesFast;
-                const uint32_t current = (zeroLanes != 0u ? 0x1u : 0u) | (signLanes != 0u ? 0x2u : 0u);
-                *macOut = static_cast<uint32_t>(ps2_vu1_fmac_detail::kReverse4[zeroLanes]) |
-                          (static_cast<uint32_t>(ps2_vu1_fmac_detail::kReverse4[signLanes]) << 4);
-                *statusOut = current | (current << 6); // appendFmacFlagEntry
-            }
-            (void)guard;
-            return r;
-        }
-        else
-        {
         // fmacFlagsFast, with applyFmacDest's second tries folded in:
         // - a product-sum word (isProductSum): range, product range, or a
         //   zero result with a zero product operand;
@@ -618,7 +680,6 @@ struct NativeLean
             *statusOut = current | ((current | extraSticky) << 6); // appendFmacFlagEntry
         }
         return r;
-        }
     }
     // MAX/MINI (vuRawMinMax4 on the raw registers; MAXi/MINIi take I raw).
     template <uint32_t W>
@@ -634,6 +695,14 @@ struct NativeLean
         else
             ib = _mm_castps_si128(ftRaw);
         const __m128i gt = _mm_cmpgt_epi32(ia, ib);
+#if defined(__SSE4_1__)
+        // The larger as integers, except that two negative values compare
+        // the other way round: the sign bit of gt ^ (ia & ib) picks FS for MAX.
+        const __m128 pick = _mm_castsi128_ps(_mm_xor_si128(gt, _mm_and_si128(ia, ib)));
+        const __m128 a = _mm_castsi128_ps(ia);
+        const __m128 b = _mm_castsi128_ps(ib);
+        return u.max ? _mm_blendv_ps(b, a, pick) : _mm_blendv_ps(a, b, pick);
+#endif
         const __m128i hi = _mm_or_si128(_mm_and_si128(gt, ia), _mm_andnot_si128(gt, ib));
         const __m128i lo = _mm_or_si128(_mm_and_si128(gt, ib), _mm_andnot_si128(gt, ia));
         const __m128i bothNegative = _mm_srai_epi32(_mm_and_si128(ia, ib), 31);
@@ -678,16 +747,14 @@ struct NativeLean
     {
         const uint32_t wBits = laneBits(ftRaw, 3u);
         const int32_t limit = (wBits & 0x7F800000u) != 0u ? static_cast<int32_t>(wBits & 0x7FFFFFFFu) : 0x007FFFFF;
-        uint32_t flags = 0u;
-        for (uint32_t c = 0; c < 3u; ++c)
-        {
-            const uint32_t bits = laneBits(fsRaw, c);
-            if (static_cast<int32_t>(bits) > limit)
-                flags |= 0x1u << (2u * c);
-            if (static_cast<int32_t>(bits ^ 0x80000000u) > limit)
-                flags |= 0x2u << (2u * c);
-        }
-        return flags;
+        const __m128i bits = _mm_castps_si128(fsRaw);
+        const __m128i limits = _mm_set1_epi32(limit);
+        const __m128i negated = _mm_xor_si128(bits, _mm_set1_epi32(static_cast<int>(0x80000000u)));
+        const uint32_t above = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(bits, limits)))) & 7u;
+        const uint32_t below = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(negated, limits)))) & 7u;
+        // Bit c to bit 2c.
+        constexpr uint8_t kSpread[8] = {0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15};
+        return static_cast<uint32_t>(kSpread[above]) | (static_cast<uint32_t>(kSpread[below]) << 1);
     }
 
     // ---- Lower words ----------------------------------------------------------
@@ -697,8 +764,7 @@ struct NativeLean
     struct Store
     {
         uint32_t address;
-        uint32_t words[4];
-        uint8_t mask;
+        __m128i words;
         bool valid = false;
     };
     static constexpr int16_t imm11(uint32_t w) { return static_cast<int16_t>(static_cast<int32_t>(w << 21) >> 21); }
@@ -742,9 +808,8 @@ struct NativeLean
     {
         if (address + 16u <= f.dataSize)
         {
-            _mm_storeu_si128(reinterpret_cast<__m128i *>(s.words), _mm_castps_si128(v));
+            s.words = _mm_castps_si128(v);
             s.address = address;
-            s.mask = static_cast<uint8_t>((W >> 21) & 0xFu);
             s.valid = true;
         }
     }
@@ -754,9 +819,8 @@ struct NativeLean
         if (address + 16u <= f.dataSize)
         {
             const uint32_t val = static_cast<uint32_t>(static_cast<uint16_t>(v & 0xFFFF));
-            s.words[0] = s.words[1] = s.words[2] = s.words[3] = val;
+            s.words = _mm_set1_epi32(static_cast<int32_t>(val));
             s.address = address;
-            s.mask = static_cast<uint8_t>((W >> 21) & 0xFu);
             s.valid = true;
         }
     }
@@ -894,20 +958,24 @@ struct NativeLean
         vu.materializeFlags();
     }
     // storeOrQueue<true>.
+    // (kDest is the store word's; the address was checked against the size of
+    // the same memory when the store was made)
+    template <uint32_t kDest>
     static BEN10_VU_FORCEINLINE void commitStore(Core &vu, const Store &s)
     {
-        if (s.valid && vu.m_activeVuData && s.address + 16u <= vu.m_activeVuDataSize)
+        if (s.valid)
         {
-            const __m128i m = _mm_castps_si128(destMaskRuntime(s.mask));
-            uint8_t *p = vu.m_activeVuData + s.address;
-            const __m128i old = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
-            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s.words));
-            _mm_storeu_si128(reinterpret_cast<__m128i *>(p), _mm_or_si128(_mm_and_si128(m, v), _mm_andnot_si128(m, old)));
+            float *p = reinterpret_cast<float *>(vu.m_activeVuData + s.address);
+            const __m128 v = _mm_castsi128_ps(s.words);
+            if constexpr ((kDest & 0xFu) == 0xFu)
+                _mm_storeu_ps(p, v);
+            else if constexpr ((kDest & 0xFu) != 0u)
+            {
+                __m128 all = _mm_loadu_ps(p);
+                write<kDest>(all, v);
+                _mm_storeu_ps(p, all);
+            }
         }
-    }
-    static BEN10_VU_FORCEINLINE __m128 destMaskRuntime(uint32_t d)
-    {
-        return _mm_castsi128_ps(_mm_set_epi32((d & 0x1u) ? -1 : 0, (d & 0x2u) ? -1 : 0, (d & 0x4u) ? -1 : 0, (d & 0x8u) ? -1 : 0));
     }
     // An FMAC result due by the end of the body: applied as materializeFlags
     // applies it (only the latest one matters: each replaces MAC and the

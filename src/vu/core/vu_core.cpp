@@ -22,6 +22,7 @@
 #include <limits>
 #include <ps2_log.h>
 #include "vu/core/vu_core_lower_inl.h"
+#include "vu/vu1_lean.h"
 
 // ---- from src/lib/vu/ps2_vu1_core.cpp
 namespace ben10::vu
@@ -1468,7 +1469,10 @@ namespace
     struct VuRoundingScope
     {
 #if defined(__x86_64__) || defined(_M_X64)
-        static constexpr unsigned kRoundingBits = 0x6000u;
+        // Round toward zero; with fast VU math also FTZ (0x8000) and DAZ
+        // (0x0040), which put the lean bodies' results in the PS2's range
+        // without instructions for it (findings/67).
+        const unsigned kRoundingBits = NativeLean::fastMath() ? 0xE040u : 0x6000u;
         unsigned saved = _mm_getcsr();
         bool changed = (saved & kRoundingBits) != kRoundingBits;
         VuRoundingScope()
