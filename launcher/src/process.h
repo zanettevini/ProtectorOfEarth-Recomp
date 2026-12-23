@@ -28,6 +28,18 @@ inline std::string utf8(const std::filesystem::path &p)
     return std::string(u.begin(), u.end());
 }
 
+// Whether something is at `p`. False too when Windows cannot say (no
+// permission, a broken link, a drive that is gone): std::filesystem's own
+// exists(p) throws then, which once closed the launcher without a word
+// (findings/69).
+inline bool pathExists(const std::filesystem::path &p)
+{
+    std::error_code ec;
+    return std::filesystem::exists(p, ec) && !ec;
+}
+// What is in a folder; nothing if it cannot be read.
+std::vector<std::filesystem::path> folderEntries(const std::filesystem::path &folder);
+
 struct Command
 {
     std::vector<std::string> args;                           // args[0]: program (a path, or a name searched in PATH)

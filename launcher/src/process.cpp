@@ -428,7 +428,9 @@ std::string executableFolder()
 std::string findInPath(const std::string &name)
 {
     wchar_t found[MAX_PATH];
-    if (SearchPathW(nullptr, widen(name).c_str(), L".exe", MAX_PATH, found, nullptr) > 0)
+    // (longer than the buffer: the length is returned and nothing written)
+    const DWORD n = SearchPathW(nullptr, widen(name).c_str(), L".exe", MAX_PATH, found, nullptr);
+    if (n > 0 && n < MAX_PATH)
         return narrow(found);
     return {};
 }
@@ -569,7 +571,7 @@ std::string executableFolder()
 {
     std::error_code ec;
     const fs::path p = fs::read_symlink("/proc/self/exe", ec);
-    return ec ? fs::current_path().string() : p.parent_path().string();
+    return ec ? std::string(".") : p.parent_path().string();
 }
 
 std::string findInPath(const std::string &name)
@@ -603,5 +605,14 @@ void openWithSystem(const std::string &pathOrUrl)
 }
 
 #endif
+
+std::vector<fs::path> folderEntries(const fs::path &folder)
+{
+    std::error_code ec;
+    std::vector<fs::path> entries;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+        entries.push_back(it->path());
+    return entries;
+}
 
 } // namespace launcher

@@ -10,6 +10,10 @@
   passes, and the packets they send are copied in one go. Together with
   the change above, about a third of the VU1 instructions of 0.1.0 in a
   heavy fight (findings/68). Building the game takes longer.
+- **Launcher**: an error while it looks for the build tools no longer
+  closes it without a message; if it does have to close, it says why and
+  writes `launcher-crash.txt`. It also says when the game closed by itself,
+  with the reason where it is known (findings/69).
 
 ## 0.1.0 (2026-12-20): the first preview
 

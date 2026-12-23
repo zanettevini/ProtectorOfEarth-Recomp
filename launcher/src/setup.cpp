@@ -10,6 +10,8 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
@@ -140,7 +142,7 @@ bool removeTree(const fs::path &p, std::string &why)
             if (!removeTree(c, why))
                 return false;
     }
-    if (fs::remove(p, ec) || !fs::exists(fs::symlink_status(p)))
+    if (fs::remove(p, ec) || !fs::exists(fs::symlink_status(p, ec)))
         return true;
     why = "could not delete " + utf8(p) + " (" + ec.message() + ")";
     return false;
@@ -250,7 +252,18 @@ Setup::Setup() : m_root(chosenRoot())
                                        m_snap.error.clear();
                                    }
                                    m_cancel = false;
-                                   job();
+                                   // An error nobody expected is shown in the
+                                   // window; it used to end the launcher
+                                   // (findings/69).
+                                   try
+                                   {
+                                       job();
+                                   }
+                                   catch (const std::exception &e)
+                                   {
+                                       fail(std::string("Unexpected error: ") + e.what());
+                                       saveSetupLog();
+                                   }
                                    std::lock_guard<std::mutex> lock(m_mutex);
                                    m_snap.busy = !m_jobs.empty();
                                    m_snap.task.clear();
@@ -321,6 +334,23 @@ int Setup::run(const Command &cmd, const std::function<void(const std::string &)
                       &m_cancel);
 }
 
+// Why the game ended, from its exit code, for the window. Windows' codes for
+// a crash are 0xC0000000 and up.
+static std::string describeExit(int code, long long seconds)
+{
+    const uint32_t bits = static_cast<uint32_t>(code);
+    char number[16];
+    std::snprintf(number, sizeof(number), bits >= 0x80000000u ? "0x%08X" : "%u", bits);
+    std::string text = "The game closed by itself after " + std::to_string(seconds) + " s (code " + number + "). ";
+    if (bits == 0xC000001Du) // an instruction this processor does not have
+        text += "This PC's processor lacks instructions the game is built with (AVX2).";
+    else if (bits == 0xC0000135u || bits == 0xC0000139u || bits == 0xC000007Bu)
+        text += "A Windows component it needs (a DLL) is missing or damaged.";
+    else
+        text += "\"Report a bug\" sends its log.";
+    return text;
+}
+
 Setup::Snapshot Setup::snapshot()
 {
     const bool running = m_game.alive();
@@ -336,6 +366,10 @@ Setup::Snapshot Setup::snapshot()
         if (!log.empty())
             this->log(sealLog(m_root, log) ? "== The game ended; its log is sealed for bug reports"
                                            : "note: could not seal the game's log " + log);
+        // It says so when the game did not end normally: a game that failed
+        // to start only disappeared (findings/69).
+        if (!log.empty() && m_game.exitCode() != 0)
+            fail(describeExit(m_game.exitCode(), static_cast<long long>(std::time(nullptr) - m_gameStarted)));
     }
     std::lock_guard<std::mutex> lock(m_mutex);
     m_snap.running = running;
@@ -416,7 +450,7 @@ void Setup::setRootFolder(const std::string &folder)
              const fs::path wanted = fs::absolute(pathFromUtf8(folder));
              std::error_code ec;
              fs::create_directories(wanted / "logs", ec);
-             if (ec || !fs::is_directory(wanted / "logs"))
+             if (ec || !fs::is_directory(wanted / "logs", ec))
              {
                  fail("cannot use " + utf8(wanted) + " as the install folder: " + ec.message());
                  return;
@@ -480,7 +514,7 @@ std::string Setup::headCommit()
 {
     std::string out;
     const std::string git = gitPath();
-    if (git.empty() || !fs::exists(pathFromUtf8(m_root) / "source" / ".git"))
+    if (git.empty() || !pathExists(pathFromUtf8(m_root) / "source" / ".git"))
         return {};
     runCommand({{git, "-C", utf8(pathFromUtf8(m_root) / "source"), "rev-parse", "HEAD"}, {}, {}},
                [&](const std::string &l)
@@ -521,7 +555,7 @@ void Setup::detect()
     {
         Tool t{"Git", "", ""};
         for (const std::string &c : {findInPath("git"), programFiles + "\\Git\\cmd\\git.exe"})
-            if (!c.empty() && fs::exists(pathFromUtf8(c)))
+            if (!c.empty() && pathExists(pathFromUtf8(c)))
             {
                 const std::string v = firstLine({{c, "--version"}, {}, {}});
                 if (!v.empty())
@@ -551,15 +585,14 @@ void Setup::detect()
         }
         for (const std::string &base : {localAppData + "\\Programs\\Python", programFiles})
         {
-            std::error_code ec;
-            if (!base.empty() && fs::is_directory(pathFromUtf8(base), ec))
-                for (const auto &e : fs::directory_iterator(pathFromUtf8(base), ec))
-                    if (e.is_directory() && e.path().filename().string().rfind("Python3", 0) == 0)
-                        candidates.push_back(utf8(e.path() / "python.exe"));
+            if (!base.empty())
+                for (const fs::path &e : folderEntries(pathFromUtf8(base)))
+                    if (utf8(e.filename()).rfind("Python3", 0) == 0)
+                        candidates.push_back(utf8(e / "python.exe"));
         }
         candidates.push_back(findInPath("python"));
         for (const std::string &c : candidates)
-            if (!c.empty() && fs::exists(pathFromUtf8(c)))
+            if (!c.empty() && pathExists(pathFromUtf8(c)))
             {
                 const std::string v = firstLine({{c, "--version"}, {}, {}});
                 if (v.rfind("Python 3", 0) == 0)
@@ -579,7 +612,7 @@ void Setup::detect()
     {
         Tool t{"Visual Studio Build Tools (C++, clang-cl)", "", ""};
         const std::string vswhere = programFilesX86 + "\\Microsoft Visual Studio\\Installer\\vswhere.exe";
-        if (fs::exists(pathFromUtf8(vswhere)))
+        if (pathExists(pathFromUtf8(vswhere)))
         {
             const std::string path = firstLine({{vswhere, "-latest", "-products", "*", "-requires",
                                                  "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
@@ -625,13 +658,13 @@ void Setup::detect()
         m_cmakePath.clear();
         m_ninjaPath.clear();
         for (const std::string &c : cmakes)
-            if (!c.empty() && fs::exists(pathFromUtf8(c)))
+            if (!c.empty() && pathExists(pathFromUtf8(c)))
             {
                 m_cmakePath = c;
                 break;
             }
         for (const std::string &c : ninjas)
-            if (!c.empty() && fs::exists(pathFromUtf8(c)))
+            if (!c.empty() && pathExists(pathFromUtf8(c)))
             {
                 m_ninjaPath = c;
                 break;
@@ -639,13 +672,10 @@ void Setup::detect()
         // WinGet's own package folder for Ninja (a versioned folder name).
         if (m_ninjaPath.empty() && !localAppData.empty())
         {
-            std::error_code ec;
             const fs::path packages = pathFromUtf8(localAppData) / "Microsoft" / "WinGet" / "Packages";
-            if (fs::is_directory(packages, ec))
-                for (const auto &e : fs::directory_iterator(packages, ec))
-                    if (e.path().filename().string().rfind("Ninja-build.Ninja", 0) == 0 &&
-                        fs::exists(e.path() / "ninja.exe", ec))
-                        m_ninjaPath = utf8(e.path() / "ninja.exe");
+            for (const fs::path &e : folderEntries(packages))
+                if (utf8(e.filename()).rfind("Ninja-build.Ninja", 0) == 0 && pathExists(e / "ninja.exe"))
+                    m_ninjaPath = utf8(e / "ninja.exe");
         }
         if (!m_cmakePath.empty() && !m_ninjaPath.empty())
         {
@@ -685,7 +715,7 @@ void Setup::detect()
 
     // The disc's files: the executable with the supported hash.
     const fs::path elf = pathFromUtf8(m_root) / "game" / "SLUS_216.61";
-    const bool discReady = fs::exists(elf) && fs::exists(pathFromUtf8(m_root) / "game" / "GAME.WAD") && fileSha1(elf) == kElfSha1;
+    const bool discReady = pathExists(elf) && pathExists(pathFromUtf8(m_root) / "game" / "GAME.WAD") && fileSha1(elf) == kElfSha1;
     // The source at the wanted version, and a build of it.
     const std::string head = toolsReady ? headCommit() : std::string();
     std::string wantedCommit;
@@ -815,7 +845,7 @@ void Setup::checkUpdates()
             return;
         }
         // Installed: fetch the tags and see what this launcher can build.
-        if (!m_releaseTag.empty() && fs::exists(pathFromUtf8(m_root) / "source" / ".git"))
+        if (!m_releaseTag.empty() && pathExists(pathFromUtf8(m_root) / "source" / ".git"))
         {
             const std::string src = utf8(pathFromUtf8(m_root) / "source");
             runCommand({{git, "-C", src, "fetch", "--quiet", "--tags", "--force", "origin"}, {}, {{"GIT_TERMINAL_PROMPT", "0"}}},
@@ -832,7 +862,7 @@ void Setup::checkUpdates()
             }
         }
     }
-    else if (fs::exists(pathFromUtf8(m_root) / "source" / ".git"))
+    else if (pathExists(pathFromUtf8(m_root) / "source" / ".git"))
     {
         const std::string src = utf8(pathFromUtf8(m_root) / "source");
         runCommand({{git, "-C", src, "fetch", "--quiet", "origin", "main"}, {}, {}}, [](const std::string &) {});
@@ -1103,13 +1133,13 @@ bool Setup::stepSource()
                    });
         return commit;
     };
-    const bool fresh = !fs::exists(src / ".git");
+    const bool fresh = !pathExists(src / ".git");
     const std::string pinnedBefore = fresh ? std::string() : pinned();
     if (fresh)
     {
         setTask("Downloading the source (" + shown + ")");
         std::error_code ec;
-        if (fs::exists(src) && !fs::is_empty(src, ec))
+        if (pathExists(src) && !fs::is_empty(src, ec))
         {
             // A clone needs an empty folder: keep what is there aside.
             fs::path aside = root / "source.old";
@@ -1159,7 +1189,7 @@ bool Setup::stepSource()
     if (ok)
     {
         const bool keepSubmodule = !fresh && !pinnedBefore.empty() && pinned() == pinnedBefore &&
-                                   fs::exists(pathFromUtf8(sub) / ".git");
+                                   pathExists(pathFromUtf8(sub) / ".git");
         if (keepSubmodule)
             log("   the recompiler's commit did not change: its patched files are kept");
         else
@@ -1575,9 +1605,9 @@ bool Setup::play()
     // One log per session, the newest 10 kept.
     std::error_code ec;
     std::vector<fs::path> old;
-    for (const auto &e : fs::directory_iterator(root / "logs", ec))
-        if (e.path().filename().string().rfind("game-", 0) == 0 && e.path().extension() == ".log")
-            old.push_back(e.path());
+    for (const fs::path &e : folderEntries(root / "logs"))
+        if (utf8(e.filename()).rfind("game-", 0) == 0 && e.extension() == ".log")
+            old.push_back(e);
     std::sort(old.begin(), old.end());
     while (old.size() >= 10)
     {
@@ -1598,6 +1628,11 @@ bool Setup::play()
     {
         fail(m_game.error());
         return false;
+    }
+    m_gameStarted = std::time(nullptr);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_snap.error.clear();
     }
     {
         std::lock_guard<std::mutex> lock(m_sealMutex);

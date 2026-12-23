@@ -35,11 +35,15 @@
 #include <imgui_stdlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
+#include <exception>
 #include <filesystem>
+#include <fstream>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -355,7 +359,7 @@ struct Window
                 rights.push_back({showLog ? "Hide details" : "Details", 2});
             if (ready && s.previousBuild)
                 rights.push_back({"Finish update", 4});
-            else if (ready && !s.updateNote.empty() && s.error.empty())
+            else if (ready && !s.updateNote.empty())
                 rights.push_back({s.updateIsLauncher ? "Releases page" : "Update now", s.updateIsLauncher ? 3 : 4});
         }
         const float gapR = ImGui::GetStyle().ItemSpacing.x;
@@ -1193,7 +1197,104 @@ int runWithoutWindow(int argc, char **argv)
     return ready ? 0 : 1;
 }
 
+// ---- When the launcher itself fails --------------------------------------
+//
+// A windowed program that crashes on Windows only disappears. The reason
+// goes to launcher-crash.txt next to the launcher and to a message box, so
+// that the player has something to send (findings/69).
+static void reportCrash(const std::string &why)
+{
+    static std::atomic<bool> reported{false};
+    if (reported.exchange(true))
+        return;
+    std::string file;
+    try
+    {
+        const std::filesystem::path p = launcher::pathFromUtf8(launcher::executableFolder()) / "launcher-crash.txt";
+        char when[32] = "";
+        const std::time_t now = std::time(nullptr);
+        std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
+        std::ofstream f(p, std::ios::binary);
+        f << "Protector of Earth Recomp launcher " << LAUNCHER_VERSION << ", " << when << "\n" << why << "\n";
+        f.flush();
+        if (f)
+            file = launcher::utf8(p);
+    }
+    catch (...)
+    {
+    }
+    std::fprintf(stderr, "launcher error: %s\n", why.c_str());
+    const std::string text = "The launcher had to close.\n\n" + why + "\n\n" +
+                             (file.empty() ? std::string("Please send this text") : "Please send this file:\n" + file + "\n") +
+                             "\nto https://github.com/zanettevini/ProtectorOfEarth-Recomp/issues";
+#ifdef _WIN32
+    // (not SDL's box: SDL may be what failed)
+    // (an exception's text may be in the ANSI code page: bad bytes are
+    // replaced, nothing here may throw)
+    std::wstring wide(text.size() + 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, wide.data(), int(wide.size()));
+    MessageBoxW(nullptr, wide.c_str(), L"Protector of Earth Recomp", MB_OK | MB_ICONERROR);
+#endif
+}
+
+[[noreturn]] static void onTerminate()
+{
+    std::string why = "Unexpected error";
+    if (const std::exception_ptr e = std::current_exception())
+    {
+        try
+        {
+            std::rethrow_exception(e);
+        }
+        catch (const std::exception &x)
+        {
+            why = std::string("Unexpected error: ") + x.what();
+        }
+        catch (...)
+        {
+        }
+    }
+    reportCrash(why);
+    std::_Exit(3);
+}
+
+#ifdef _WIN32
+static LONG WINAPI onCrash(EXCEPTION_POINTERS *info)
+{
+    const EXCEPTION_RECORD &r = *info->ExceptionRecord;
+    HMODULE module = nullptr;
+    wchar_t name[MAX_PATH] = L"?";
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>(r.ExceptionAddress), &module))
+        GetModuleFileNameW(module, name, MAX_PATH);
+    char text[96];
+    std::snprintf(text, sizeof(text), "Crash 0x%08lX at +0x%llx in ", static_cast<unsigned long>(r.ExceptionCode),
+                  static_cast<unsigned long long>(static_cast<const char *>(r.ExceptionAddress) - reinterpret_cast<const char *>(module)));
+    reportCrash(text + launcher::utf8(std::filesystem::path(name).filename()));
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
+
+static int runLauncher(int argc, char **argv);
+
 int main(int argc, char **argv)
+{
+    std::set_terminate(onTerminate);
+#ifdef _WIN32
+    SetUnhandledExceptionFilter(onCrash);
+#endif
+    try
+    {
+        return runLauncher(argc, argv);
+    }
+    catch (const std::exception &e)
+    {
+        reportCrash(std::string("Unexpected error: ") + e.what());
+    }
+    return 3;
+}
+
+static int runLauncher(int argc, char **argv)
 {
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--setup" || std::string(argv[i]) == "--check" || std::string(argv[i]) == "--play" || std::string(argv[i]) == "--update" ||

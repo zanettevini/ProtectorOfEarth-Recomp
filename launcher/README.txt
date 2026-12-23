@@ -13,6 +13,7 @@ You need
 - About 20 GB of free disk space (the build tools included), and 20 to 60
   minutes for the first setup.
 - A graphics card with Vulkan 1.3 drivers.
+- A processor with AVX2 (most from 2015 on).
 
 How to install
 --------------
@@ -64,6 +65,8 @@ sending fails, send that folder's files by hand.
 Only logs as the game wrote them can be sent: when a session ends the
 launcher seals its log (closing the launcher while you play only hides
 it until the game closes). A log changed afterwards cannot be sent.
+If the launcher itself has to close, it says why and writes
+launcher-crash.txt next to it: send that file to the address below.
 If the setup itself failed, send logs\setup.log with a description here:
 https://github.com/zanettevini/ProtectorOfEarth-Recomp/issues
 
