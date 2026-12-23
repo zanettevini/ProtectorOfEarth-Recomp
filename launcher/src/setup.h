@@ -24,6 +24,7 @@
 #include "process.h"
 
 #include <atomic>
+#include <ctime>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -169,6 +170,7 @@ private:
     std::string m_vsPath;         // Visual Studio (Build Tools) folder
     std::string m_pythonPath;
     Running m_game;
+    std::time_t m_gameStarted = 0; // when the window started it (window thread)
 };
 
 } // namespace launcher

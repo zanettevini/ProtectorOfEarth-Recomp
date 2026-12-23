@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1 (2026-12-23): launcher fix
+
+Only the launcher changes; the game is the one of 0.1.0. The new launcher
+comes in the zip: unzip it over the old one.
+
+- **Launcher**: an error while it looks for the build tools no longer
+  closes it without a message; if it does have to close, it says why and
+  writes `launcher-crash.txt`. It also says when the game closed by itself,
+  with the reason where it is known (findings/69).
+- The requirements now say that the processor needs AVX2.
+
 ## 0.1.0 (2026-12-20): the first preview
 
 The first release, as a setup kit (decision D20): the launcher builds the

@@ -199,7 +199,7 @@ std::string curlPath()
     if (n > 0 && n < MAX_PATH)
     {
         const fs::path p = fs::path(dir) / L"curl.exe";
-        if (fs::exists(p))
+        if (pathExists(p))
             return utf8(p);
     }
 #endif
@@ -225,8 +225,10 @@ std::vector<Session> listSessions(const std::string &logsFolder)
     std::vector<Session> sessions;
     std::error_code ec;
     const std::string root = utf8(pathFromUtf8(logsFolder).parent_path()); // the install folder (seal.key)
-    for (const auto &e : fs::directory_iterator(pathFromUtf8(logsFolder), ec))
+    std::error_code listing;
+    for (fs::directory_iterator it(pathFromUtf8(logsFolder), listing), end; !listing && it != end; it.increment(listing))
     {
+        const fs::directory_entry &e = *it;
         const std::string name = utf8(e.path().filename());
         if (!startsWith(name, "game-") || !endsWith(name, ".log") || !e.is_regular_file(ec))
             continue;
