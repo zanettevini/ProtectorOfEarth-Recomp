@@ -78,7 +78,8 @@ Windows' limit is 260); every program the launcher starts gets Git's
 
 `launcher/REQUIRED_LAUNCHER.txt` holds the oldest launcher version that
 can build this source. Raise it in a release only when the launcher's own
-work changes (new build steps or tools, a new layout); `BEN10_LAUNCHER_REPO`
+work changes (new build steps or tools, a new layout) or every player
+should get a launcher fix (0.1.1, findings/69); `BEN10_LAUNCHER_REPO`
 points the launcher at another repository for tests.
 
 ## Build it
