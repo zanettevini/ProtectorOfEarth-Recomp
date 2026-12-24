@@ -29,6 +29,10 @@
 //   tick (CDARB's completion signal), and the SPU2 transfers that ALASD's
 //   transfer thread does after the tick run at the end of the tick.
 //
+//   On the PC the game thread does not wait for the disk (findings/76): a
+//   request tells the host's read-ahead thread what it and the stream's next
+//   requests need, and takes its bytes when the next tick handles it.
+//
 // Switches
 //   BEN10_NATIVE_ALASD=0 keeps the interpreted ALASD.IRX (the default is the
 //   native driver whenever the native libsd is on).
@@ -166,6 +170,7 @@ namespace ben10::alasd_native
             uint32_t serial = 0; // +0x14 the stream start's serial
             Callback cb = Callback::None; // +0x18
             VoiceRec *rec = nullptr;      // +0x1C
+            uint32_t sectorsDue = 0; // (not in the original) disc sectors that finishDiscReads still has to copy to `ac`
         };
 
         // A node pool with its queues (0xB48 and friends): `free` holds the
@@ -831,6 +836,63 @@ namespace ben10::alasd_native
             }
         }
 
+        constexpr uint32_t kRequestSectors = 8u; // half of ring A, one request
+        // The two requests after the current one: at the least a few hundred
+        // milliseconds of sound, longer than a slow disk takes.
+        constexpr uint32_t kSectorsAhead = 2u * kRequestSectors;
+
+        // Tells the host which sectors the stream needs next: the ones from
+        // discPos on, not past its end.
+        void prefetchAhead(Ctx &ctx, const VoiceRec &rec, uint32_t discPos)
+        {
+            const uint32_t end = rec.sampleAddr + rec.sampleSize;
+            if (discPos >= end)
+                return;
+            ctx.prefetchDisc(discPos >> 11, std::min(kSectorsAhead, (end - discPos + 0x7FFu) >> 11));
+        }
+
+        // Copies the requested disc data into the rings, in the order of the
+        // requests. streamRequest used to do it on the spot; now the host
+        // has the time up to the next tick to load it. Nothing can tell the
+        // difference, because everything here that touches IOP RAM or gives
+        // it away calls this first: the tick (the loop flags), the RPCs that
+        // could, a preload, and a transfer out of a requested part
+        // (requestedOverlaps). The EE's own SIF DMA does not, and it writes
+        // the buffers behind the rings: a request that runs past its ring's
+        // end is copied on the spot (streamRequest).
+        void finishDiscReads(Ctx &ctx)
+        {
+            for (Node *node : st().discPending.items)
+            {
+                if (node->sectorsDue == 0u)
+                    continue;
+                const uint32_t lsn = node->a8 >> 11;
+                std::vector<uint8_t> data(static_cast<size_t>(node->sectorsDue) * kSectorSize);
+                const bool ok = ctx.readDisc(lsn, node->sectorsDue, data.data());
+                if (ok)
+                    (void)ctx.writeMemory(node->ac, data.data(), data.size());
+                if (g_trace)
+                    std::fprintf(stderr, "[alasd] disc LSN %u x%u -> IOP 0x%X%s\n", lsn, node->sectorsDue, node->ac,
+                                 ok ? "" : " (read failed)");
+                node->sectorsDue = 0u;
+            }
+        }
+
+        // Is part of this IOP RAM still to come from the disc? In a ring the
+        // requests are for free space and the transfers for filled space,
+        // so normally not. But a request that ends early for lack of nodes
+        // (streams of a few sectors) puts the ring's halves out of step, and
+        // later requests then run past its end, into the next ring; the
+        // original does the same.
+        bool requestedOverlaps(uint32_t address, uint32_t size)
+        {
+            for (const Node *node : st().discPending.items)
+                if (node->sectorsDue != 0u && address < node->ac + node->sectorsDue * kSectorSize &&
+                    node->ac < address + size)
+                    return true;
+            return false;
+        }
+
         // 0x153C: ask for disc data into ring A when half of it is free.
         void streamRequest(Ctx &ctx, VoiceRec &rec)
         {
@@ -890,15 +952,17 @@ namespace ben10::alasd_native
                 }
                 markLoading(rec, true);
                 // CDArb:6: CDARB reads the sectors into the IOP ring and
-                // signals ALASD; here the read is done now and the signal
-                // is taken at the next tick.
-                std::vector<uint8_t> data(static_cast<size_t>(sectors) * kSectorSize);
-                const bool ok = data.empty() || ctx.readDisc(lsn, sectors, data.data());
-                if (ok && !data.empty())
-                    (void)ctx.writeMemory(node->ac, data.data(), data.size());
+                // signals ALASD; here the read is done by the next tick,
+                // which takes the signal.
+                node->sectorsDue = sectors;
+                ctx.prefetchDisc(lsn, sectors);
+                if (node->ac + rounded > rec.a.base + rec.a.size)
+                    finishDiscReads(ctx); // past the ring: before the EE can write there
+                if (!(rec.flags & 8u))
+                    prefetchAhead(ctx, rec, rec.discPos);
                 if (g_trace)
-                    std::fprintf(stderr, "[alasd] stream %u: disc LSN %u x%u -> IOP 0x%X%s\n", rec.index, lsn, sectors,
-                                 node->ac, ok ? "" : " (read failed)");
+                    std::fprintf(stderr, "[alasd] stream %u: disc LSN %u x%u -> IOP 0x%X\n", rec.index, lsn, sectors,
+                                 node->ac);
                 ++s.discSignals;
             }
         }
@@ -987,6 +1051,8 @@ namespace ben10::alasd_native
             while (Node *node = core0.xferTodo.popFront())
             {
                 core0.xferDone.pushBack(node);
+                if (requestedOverlaps(node->a8, node->size))
+                    finishDiscReads(ctx);
                 (void)sd::voiceTransStatus(ctx, 0u, 0u);
                 (void)sd::voiceTrans(ctx, 0u, 0u, node->a8, node->ac, node->size);
                 (void)sd::voiceTransStatus(ctx, 0u, 1u);
@@ -1010,6 +1076,7 @@ namespace ben10::alasd_native
         // 0x362C: a stream that starts with data already in IOP RAM.
         void preload(Ctx &ctx, VoiceRec &rec, uint32_t source, uint32_t length)
         {
+            finishDiscReads(ctx); // this reads and writes IOP RAM
             uint32_t copied = 0;
             while (length != 0u)
             {
@@ -1368,6 +1435,7 @@ namespace ben10::alasd_native
             State &s = st();
             if (!s.running || generation != s.generation)
                 return;
+            finishDiscReads(ctx);
             ctx.scheduleNativeCall([generation](Ctx &next) { tick(next, generation); }, kTickCycles);
             if (s.busy != 0u)
                 return;
@@ -1639,6 +1707,11 @@ namespace ben10::alasd_native
         bool handleFunction(Ctx &ctx, uint32_t function, const std::vector<uint8_t> &a)
         {
             State &s = st();
+            // SetVoice, SetReverb and the two volumes change the driver's
+            // records and the SPU2's registers only. The others may look at
+            // IOP RAM, or give a ring's memory away.
+            if (function != 11u && function != 12u && function != 14u && function != 16u)
+                finishDiscReads(ctx);
             switch (function)
             {
             case 0u: rpcInit(ctx, a); break;
@@ -1778,6 +1851,10 @@ namespace ben10::alasd_native
                 {
                     rec->voiceFlags = half(a, 6);
                     rec->pending |= mask;
+                    // A stream starts at the next tick, which asks for its
+                    // first data (after what comes from IOP RAM, flag 0x20).
+                    if ((mask & 8u) && (rec->voiceFlags & 2u))
+                        prefetchAhead(ctx, *rec, rec->sampleAddr + ((rec->voiceFlags & 0x20u) ? rec->preloadLen : 0u));
                 }
                 if (mask & 2u)
                     rec->pitch = half(a, 8);

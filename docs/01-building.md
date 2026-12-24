@@ -351,8 +351,13 @@ The log (findings/61) has one section per level, each starting with a
 line such as `[MOUNT RUSHMORE] level 32 starts` and ending with a
 summary: the time in the level, the frames drawn per second (on average
 and in the slowest second), the game's speed (under 100% is slow
-motion), and how long the 60 fps option held 30 fps. The last level's
-summary is written when the game is closed. Some output is left out by
+motion), how long the 60 fps option held 30 fps, and the number of
+hitches. The last level's summary is written when the game is closed.
+Each hitch, a frame of a level that took much longer than it should, has
+a line of its own that says where the time went, such as `[hitch] CANYON
+0:35: a frame took 123 ms: 98 ms waiting for the renderer (shader compile
+88 ms), 12 ms disc read, 13 ms other work` (findings/77; at most 20 a
+level; `BEN10_HITCH_LOG=0` turns them off). Some output is left out by
 default: the memory card's `[MC]` lines (`BEN10_TRACE_MC=1` keeps them)
 and Granite's Vulkan `[INFO]` lines (`BEN10_VULKAN_LOG=1`). The
 runtime's stdout is rewritten as one line per message;

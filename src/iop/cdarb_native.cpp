@@ -47,8 +47,10 @@
 #include "game_overrides.h"
 #include "../audio/spu2_memory.h"
 #include "ps2x/iop/iop_native_imports.h"
+#include "diagnostics/hitch_log.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -141,10 +143,26 @@ namespace
                 return false;
             }
         }
+        // The EE gets its data inside this call, so a slow disk stops the
+        // game here; mostly in loading, where nothing moves. Reported like
+        // the IOP's slow reads (patch 0123, findings/76).
+        ben10::hitch_log::Scope timed(ben10::hitch_log::Cause::DiscRead); // the log's [hitch] lines (findings/77)
+        const auto begin = std::chrono::steady_clock::now();
         g_wad.clear();
         g_wad.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
         g_wad.read(reinterpret_cast<char *>(data), static_cast<std::streamsize>(size));
-        return static_cast<size_t>(g_wad.gcount()) == size;
+        const bool ok = static_cast<size_t>(g_wad.gcount()) == size;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        constexpr unsigned kMostReports = 50u;
+        static unsigned reports = 0u; // under g_mutex, as g_wad
+        if (ms >= 10.0 && reports < kMostReports)
+        {
+            ++reports;
+            std::fprintf(stderr, "[disc] the game waited %.0f ms for %zu bytes at %llu (the EE's own request)%s\n", ms,
+                         size, static_cast<unsigned long long>(offset),
+                         reports == kMostReports ? "; no more of these lines" : "");
+        }
+        return ok;
     }
 
     // Sends the completion exactly as CDARB does: a 0x18-byte SIF command

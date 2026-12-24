@@ -1,0 +1,733 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] The game thread does not wait for the disk or for big buffers
+
+Why:
+  A 16 minute session on Windows had single frames of 55 to 123 ms in one
+  level (findings/76). In those windows the sampling profiler could not stop
+  the game thread for some 200 ms, and what it found around those gaps was
+  NtReadFile under IopCdvd::readVirtualSector: the sound driver's stream
+  reads. They ran on the game thread, one seek and one read of the host
+  file per 2048-byte sector, so a 16 KB request could wait for the disk up
+  to eight times. The same profile had 6% of the thread's time outside its
+  frame wait in NtFreeVirtualMemory and NtAllocateVirtualMemory: a GIF or
+  VIF0 DMA chain took its buffer, reserved for the largest chain so far,
+  from the pool of patch 0120 and freed it instead of giving it back.
+
+The fix:
+  1. IopCdvd reads sectors that lie together in one file with one read
+     (readVirtualRun); readSectors uses the same code as readDisc.
+  2. HostReadAhead (host_read_ahead.h): a thread that loads 64 KB blocks of
+     a host file into a cache of 2 MB. IopHost::prefetchHostFile and
+     NativeImportCall::prefetchDisc say what will be read soon;
+     PS2IopHostAdapter::readHostFile copies from the cache when it has all
+     the bytes, and reads the file as before when it does not. Failed and
+     short loads are never kept: errors and the end of the file come from
+     the caller's own read. Nothing asks for a prefetch by itself; the
+     port's sound driver does (src/iop/alasd_native.cpp).
+     Reads that kept the caller 10 ms or more go to the log, 50 at most.
+  3. PS2Memory gives the buffers of GIF, VIF0, synchronous VIF1 and empty
+     chains back to the pool.
+  Emulated time does not change: the data is there at the same cycle.
+
+How it was tested: on Linux. The old and the new IOP library, sound driver
+and host adapter with the same random calls on a disc of random bytes gave
+the same replies, IOP RAM, sound samples and cycles (findings/76 s.5);
+HostReadAhead has its own tests (tests/runtime/test_host_read_ahead.cpp).
+600 frames of GIF and VIF1 chains gave the same packets, with 2,900
+allocations of 512 KB or more before and none after. The changed files pass
+clang's syntax check for Windows (mingw headers). Not run in the game and
+not run on Windows yet.
+diff --git a/ps2xIOP/include/ps2x/iop/iop_host.h b/ps2xIOP/include/ps2x/iop/iop_host.h
+--- a/ps2xIOP/include/ps2x/iop/iop_host.h
++++ b/ps2xIOP/include/ps2x/iop/iop_host.h
+@@ -105,6 +105,15 @@ namespace ps2x::iop
+                                   void *destination,
+                                   size_t size,
+                                   size_t &bytesRead) = 0;
++        // These bytes will probably be read soon: a host that can load them
++        // meanwhile may. Returns at once and changes no result of
++        // readHostFile, only how long it takes.
++        virtual void prefetchHostFile(uint64_t handle, uint64_t offset, uint64_t size)
++        {
++            (void)handle;
++            (void)offset;
++            (void)size;
++        }
+         virtual void closeHostFile(uint64_t handle) = 0;
+ 
+         virtual int32_t memoryCard(const MemoryCardRequest &request) = 0;
+diff --git a/ps2xIOP/include/ps2x/iop/iop_native_imports.h b/ps2xIOP/include/ps2x/iop/iop_native_imports.h
+--- a/ps2xIOP/include/ps2x/iop/iop_native_imports.h
++++ b/ps2xIOP/include/ps2x/iop/iop_native_imports.h
+@@ -52,6 +52,14 @@ namespace ps2x::iop
+             (void)destination;
+             return false;
+         }
++        // Says that these sectors will be read soon, so that the host can
++        // load them off the emulation thread. No effect on the emulated
++        // machine: readDisc gives the same with or without it.
++        virtual void prefetchDisc(uint32_t lsn, uint32_t sectors)
++        {
++            (void)lsn;
++            (void)sectors;
++        }
+         // IOP RAM from the IOP's allocator (as sysmem's AllocSysMemory /
+         // FreeSysMemory / QueryMaxFreeMemSize serve modules): 0 on failure.
+         [[nodiscard]] virtual uint32_t allocateMemory(uint32_t size)
+diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+@@ -641,31 +641,42 @@ namespace ps2x::iop::detail
+             return nullptr;
+         }
+ 
+-        bool readVirtualSector(uint32_t lsn, uint8_t *destination)
++        // Reads the first sectors of a range that lie together, in a directory
++        // or volume record (one sector) or in one file, and gives their
++        // number, at least 1; 0 when the read failed. A file's sectors are
++        // one read of the host file: sector by sector, each one was a seek
++        // and a trip to the operating system, and up to eight waits for the
++        // disk in a 16 KB stream read.
++        uint32_t readVirtualRun(uint32_t lsn, uint32_t sectors, uint8_t *destination)
+         {
+             const auto metadata = metadataSectors.find(lsn);
+             if (metadata != metadataSectors.end())
+             {
+                 std::memcpy(destination, metadata->second.data(), kSectorSize);
+-                return true;
++                return 1u;
+             }
+ 
+             IsoNode *node = fileForSector(lsn);
+             if (!node)
+             {
+                 std::memset(destination, 0, kSectorSize);
+-                return lsn < volumeSectors;
++                return lsn < volumeSectors ? 1u : 0u;
+             }
+             if (node->handle == 0u)
+                 node->handle = host.openHostFile(node->hostPath.string());
+             if (node->handle == 0u)
+-                return false;
++                return 0u;
+ 
+-            std::memset(destination, 0, kSectorSize);
++            const uint32_t run = std::min(sectors, node->lsn + node->sectors - lsn);
+             const uint64_t offset = static_cast<uint64_t>(lsn - node->lsn) * kSectorSize;
+-            const size_t wanted = static_cast<size_t>(std::min<uint64_t>(kSectorSize, static_cast<uint64_t>(node->size) - offset));
++            const size_t space = static_cast<size_t>(run) * kSectorSize;
++            const size_t wanted = static_cast<size_t>(std::min<uint64_t>(space, static_cast<uint64_t>(node->size) - offset));
+             size_t bytesRead = 0u;
+-            return host.readHostFile(node->handle, offset, destination, wanted, bytesRead) && bytesRead == wanted;
++            if (!host.readHostFile(node->handle, offset, destination, wanted, bytesRead) || bytesRead != wanted)
++                return 0u;
++            // The rest of the file's last sector.
++            std::memset(destination + wanted, 0, space - wanted);
++            return run;
+         }
+ 
+     public:
+@@ -694,19 +705,52 @@ namespace ps2x::iop::detail
+             if (!read && buildVirtualIso())
+             {
+                 read = true;
+-                for (uint32_t sector = 0u; sector < sectors; ++sector)
++                for (uint32_t sector = 0u; sector < sectors;)
+                 {
+-                    if (!readVirtualSector(lsn + sector, bytes + static_cast<size_t>(sector) * kSectorSize))
++                    const uint32_t run = readVirtualRun(lsn + sector, sectors - sector,
++                                                        bytes + static_cast<size_t>(sector) * kSectorSize);
++                    if (run == 0u)
+                     {
+                         read = false;
+                         break;
+                     }
++                    sector += run;
+                 }
+             }
+ 
+             return read;
+         }
+ 
++        // Passes the file parts behind a range of sectors on to the host.
++        // Opens the file if it must, as the read would. Nothing while the
++        // virtual disc is not built: the first read or search does that.
++        void prefetch(uint32_t lsn, uint32_t sectors)
++        {
++            const std::string imagePath = host.hostPath(HostPathKind::CdImage);
++            if (!imagePath.empty())
++            {
++                if (imageHandle == 0u)
++                    imageHandle = host.openHostFile(imagePath);
++                if (imageHandle != 0u)
++                    host.prefetchHostFile(imageHandle, static_cast<uint64_t>(lsn) * kSectorSize,
++                                          static_cast<uint64_t>(sectors) * kSectorSize);
++                return;
++            }
++            if (!virtualIsoValid)
++                return;
++            // One file is enough: a stream does not run into the next one.
++            IsoNode *node = fileForSector(lsn);
++            if (!node)
++                return;
++            if (node->handle == 0u)
++                node->handle = host.openHostFile(node->hostPath.string());
++            if (node->handle == 0u)
++                return;
++            const uint32_t run = std::min(sectors, node->lsn + node->sectors - lsn);
++            host.prefetchHostFile(node->handle, static_cast<uint64_t>(lsn - node->lsn) * kSectorSize,
++                                  static_cast<uint64_t>(run) * kSectorSize);
++        }
++
+     private:
+         bool readSectors(uint32_t lsn, uint32_t sectors, uint32_t destination)
+         {
+@@ -721,39 +765,8 @@ namespace ps2x::iop::detail
+                 lastError = kCdvdErrorRead;
+                 return false;
+             }
+-            const size_t byteCount = static_cast<size_t>(byteCount64);
+-            std::vector<uint8_t> bytes(byteCount, 0u);
+-
+-            bool read = false;
+-            const std::string imagePath = host.hostPath(HostPathKind::CdImage);
+-            if (!imagePath.empty())
+-            {
+-                if (imageHandle == 0u)
+-                    imageHandle = host.openHostFile(imagePath);
+-                if (imageHandle != 0u)
+-                {
+-                    size_t bytesRead = 0u;
+-                    read = host.readHostFile(imageHandle,
+-                                             static_cast<uint64_t>(lsn) * kSectorSize,
+-                                             bytes.data(),
+-                                             byteCount,
+-                                             bytesRead) &&
+-                           bytesRead == byteCount;
+-                }
+-            }
+-
+-            if (!read && buildVirtualIso())
+-            {
+-                read = true;
+-                for (uint32_t sector = 0u; sector < sectors; ++sector)
+-                {
+-                    if (!readVirtualSector(lsn + sector, bytes.data() + static_cast<size_t>(sector) * kSectorSize))
+-                    {
+-                        read = false;
+-                        break;
+-                    }
+-                }
+-            }
++            std::vector<uint8_t> bytes(static_cast<size_t>(byteCount64), 0u);
++            const bool read = readToHost(lsn, sectors, bytes.data(), bytes.size());
+ 
+             if (!read || !memory.writeRam(destination, bytes.data(), bytes.size()))
+             {
+@@ -820,4 +833,10 @@ namespace ps2x::iop::detail
+         return m_impl->readToHost(lsn, sectors, static_cast<uint8_t *>(destination),
+                                   static_cast<size_t>(sectors) * kSectorSize);
+     }
++
++    void IopCdvd::prefetchDisc(uint32_t lsn, uint32_t sectors)
++    {
++        if (sectors != 0u)
++            m_impl->prefetch(lsn, sectors);
++    }
+ }
+diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.h b/ps2xIOP/src/emulator/imports/iop_cdvd.h
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.h
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.h
+@@ -41,6 +41,8 @@ namespace ps2x::iop::detail
+         [[nodiscard]] std::optional<CdFileLocation> findFile(std::string_view guestPath);
+         // Reads sectors into host memory (no IOP RAM involved).
+         [[nodiscard]] bool readDisc(uint32_t lsn, uint32_t sectors, void *destination);
++        // Tells the host that these sectors will be read soon.
++        void prefetchDisc(uint32_t lsn, uint32_t sectors);
+ 
+     private:
+         class Impl;
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -285,6 +285,7 @@ namespace ps2x::iop::detail
+             {
+                 return m_impl.cdvd.readDisc(lsn, sectors, destination);
+             }
++            void prefetchDisc(uint32_t lsn, uint32_t sectors) override { m_impl.cdvd.prefetchDisc(lsn, sectors); }
+             uint32_t allocateMemory(uint32_t size) override { return m_impl.memory.allocate(size, 16u); }
+             bool freeMemory(uint32_t address) override { return m_impl.memory.freeAllocation(address); }
+             uint32_t maxFreeMemory() const override { return m_impl.memory.maxFreeMemory(); }
+diff --git a/ps2xRuntime/src/lib/host_read_ahead.h b/ps2xRuntime/src/lib/host_read_ahead.h
+new file mode 100644
+--- /dev/null
++++ b/ps2xRuntime/src/lib/host_read_ahead.h
+@@ -0,0 +1,311 @@
++#pragma once
++
++// Read-ahead of host files on a thread of its own.
++//
++// The emulated disc is a file on the PC. The IOP's disc reads run on the
++// game thread and need their bytes at a fixed emulated time, so a slow disk
++// used to stop the game for as long as the read took. Whoever knows what
++// will be read next says so with request(); a helper thread loads those
++// parts of the file into a small cache, and read() copies from it.
++//
++// What the guest sees never depends on the cache: read() either gives all
++// the bytes or says no, and the caller then reads the file itself as before.
++// Failed and short loads are not kept, so errors and the end of the file
++// always come from the caller's own read.
++//
++// The helper opens the file a second time: a read through the caller's
++// stream would keep the caller's own reads waiting for its end.
++// Nothing here touches guest memory or emulated time.
++
++#include "ThreadNaming.h"
++
++#include <algorithm>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <deque>
++#include <exception>
++#include <filesystem>
++#include <memory>
++#include <mutex>
++#include <system_error>
++#include <thread>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++class HostReadAhead
++{
++public:
++    // One load, one trip to the disk. Four of the game's 16 KB stream reads.
++    static constexpr uint64_t kBlockSize = 64u * 1024u;
++    // 2 MB: two blocks for each of the game's four streams, and room to spare.
++    static constexpr size_t kMaxBlocks = 32u;
++
++    HostReadAhead() = default;
++    HostReadAhead(const HostReadAhead &) = delete;
++    HostReadAhead &operator=(const HostReadAhead &) = delete;
++
++    // Waits for a load that is running (at most one block); queued ones are
++    // dropped.
++    ~HostReadAhead()
++    {
++        {
++            std::lock_guard<std::mutex> lock(m_mutex);
++            m_quit = true;
++            m_queue.clear();
++        }
++        m_work.notify_all();
++        if (m_thread.joinable())
++            m_thread.join();
++    }
++
++    // Asks for bytes [offset, offset + size) of a file, of which `fileSize`
++    // bytes exist. Returns at once. `file` is any number that names the file
++    // until forget(file).
++    void request(uint64_t file, const std::filesystem::path &path, uint64_t fileSize, uint64_t offset, uint64_t size)
++    {
++        if (size == 0u || offset >= fileSize)
++            return;
++        const uint64_t end = offset + std::min(size, fileSize - offset);
++        try
++        {
++            std::lock_guard<std::mutex> lock(m_mutex);
++            if (m_quit)
++                return;
++            std::shared_ptr<File> &source = m_files[file];
++            if (!source)
++            {
++                source = std::make_shared<File>();
++                source->path = path;
++                source->size = fileSize;
++            }
++            if (source->failed)
++                return;
++            bool queued = false;
++            for (uint64_t start = offset - offset % kBlockSize; start < end; start += kBlockSize)
++            {
++                if (const auto known = find(file, start))
++                {
++                    known->lastUse = ++m_useCount;
++                    continue;
++                }
++                if (m_blocks.size() >= kMaxBlocks && !dropOldest())
++                    break; // everything is on its way: enough asked for
++                auto block = std::make_shared<Block>();
++                block->file = file;
++                block->start = start;
++                block->size = static_cast<size_t>(std::min(kBlockSize, fileSize - start));
++                block->source = source;
++                block->lastUse = ++m_useCount;
++                m_blocks.push_back(block);
++                m_queue.push_back(std::move(block));
++                queued = true;
++            }
++            if (!queued)
++                return;
++            if (!m_thread.joinable())
++                m_thread = std::thread([this]() { run(); });
++        }
++        catch (const std::exception &)
++        {
++            return; // no memory or no thread: the reads happen as without this class
++        }
++        m_work.notify_one();
++    }
++
++    // Copies [offset, offset + size) when all of it was asked for and is
++    // loaded or being loaded (then it waits for that load, which started
++    // before the caller's own read could). False: read the file yourself.
++    bool read(uint64_t file, uint64_t offset, void *destination, size_t size)
++    {
++        if (size == 0u)
++            return false;
++        const uint64_t end = offset + size;
++        std::unique_lock<std::mutex> lock(m_mutex);
++        if (m_blocks.empty())
++            return false;
++        // First see that every block is there, then wait: a block that the
++        // helper has not begun is not worth waiting for (it may be busy with
++        // a slow one). It is left in the queue for the reads after this one.
++        std::vector<std::shared_ptr<Block>> parts;
++        for (uint64_t start = offset - offset % kBlockSize; start < end; start += kBlockSize)
++        {
++            auto block = find(file, start);
++            if (!block || block->state == State::Queued ||
++                std::min(end, start + kBlockSize) > start + block->size)
++                return false;
++            parts.push_back(std::move(block));
++        }
++        uint8_t *out = static_cast<uint8_t *>(destination);
++        for (const auto &block : parts)
++        {
++            m_loaded.wait(lock, [&block]() { return block->state != State::Loading; });
++            if (block->state != State::Ready)
++                return false;
++            block->lastUse = ++m_useCount;
++        }
++        for (const auto &block : parts)
++        {
++            const uint64_t from = std::max(offset, block->start);
++            const uint64_t to = std::min(end, block->start + block->size);
++            std::memcpy(out + (from - offset), block->bytes.data() + (from - block->start),
++                        static_cast<size_t>(to - from));
++        }
++        return true;
++    }
++
++    // The file is closed: nothing of it is kept.
++    void forget(uint64_t file)
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        const auto ofFile = [file](const std::shared_ptr<Block> &block) { return block->file == file; };
++        m_queue.erase(std::remove_if(m_queue.begin(), m_queue.end(), ofFile), m_queue.end());
++        m_blocks.erase(std::remove_if(m_blocks.begin(), m_blocks.end(), ofFile), m_blocks.end());
++        m_files.erase(file);
++    }
++
++    // For the tests: true when no load is queued or running.
++    bool idle()
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        return std::none_of(m_blocks.begin(), m_blocks.end(), [](const std::shared_ptr<Block> &block)
++                            { return block->state == State::Queued || block->state == State::Loading; });
++    }
++
++private:
++    struct File
++    {
++        std::filesystem::path path;
++        uint64_t size = 0u;
++        std::FILE *stream = nullptr; // opened and used by the helper only
++        bool failed = false;         // under m_mutex
++        ~File()
++        {
++            if (stream)
++                std::fclose(stream);
++        }
++    };
++
++    enum class State
++    {
++        Queued,
++        Loading,
++        Ready,
++        Failed,
++    };
++
++    struct Block
++    {
++        uint64_t file = 0u;
++        uint64_t start = 0u; // a multiple of kBlockSize
++        size_t size = 0u;    // less than kBlockSize only at the file's end
++        State state = State::Queued;
++        uint64_t lastUse = 0u;
++        std::vector<uint8_t> bytes; // the helper's until Ready, then constant
++        std::shared_ptr<File> source;
++    };
++
++    std::shared_ptr<Block> find(uint64_t file, uint64_t start) const
++    {
++        for (const auto &block : m_blocks)
++            if (block->file == file && block->start == start)
++                return block;
++        return nullptr;
++    }
++
++    bool dropOldest()
++    {
++        auto oldest = m_blocks.end();
++        for (auto it = m_blocks.begin(); it != m_blocks.end(); ++it)
++            if ((*it)->state == State::Ready && (oldest == m_blocks.end() || (*it)->lastUse < (*oldest)->lastUse))
++                oldest = it;
++        if (oldest == m_blocks.end())
++            return false;
++        m_blocks.erase(oldest); // a read() that copies from it holds it
++        return true;
++    }
++
++    // Helper thread, without the lock.
++    static bool load(Block &block)
++    {
++        File &file = *block.source;
++        if (!file.stream)
++        {
++            std::error_code error;
++            if (std::filesystem::file_size(file.path, error) != file.size || error)
++                return false; // removed or replaced since the caller opened it
++#if defined(_WIN32)
++            file.stream = ::_wfopen(file.path.c_str(), L"rb");
++#else
++            file.stream = std::fopen(file.path.c_str(), "rb");
++#endif
++            if (!file.stream)
++                return false;
++            // Unbuffered: a block is one read of the operating system's.
++            std::setvbuf(file.stream, nullptr, _IONBF, 0u);
++        }
++#if defined(_WIN32)
++        if (_fseeki64(file.stream, static_cast<int64_t>(block.start), SEEK_SET) != 0)
++#else
++        if (fseeko(file.stream, static_cast<off_t>(block.start), SEEK_SET) != 0)
++#endif
++            return false;
++        block.bytes.resize(block.size);
++        const size_t got = std::fread(block.bytes.data(), 1u, block.size, file.stream);
++        std::clearerr(file.stream);
++        return got == block.size;
++    }
++
++    void run()
++    {
++        ThreadNaming::SetCurrentThreadName("DiscReadAhead");
++        std::unique_lock<std::mutex> lock(m_mutex);
++        for (;;)
++        {
++            m_work.wait(lock, [this]() { return m_quit || !m_queue.empty(); });
++            if (m_quit)
++                return;
++            std::shared_ptr<Block> block = std::move(m_queue.front());
++            m_queue.pop_front();
++            block->state = State::Loading;
++            lock.unlock();
++            bool ok = false;
++            try
++            {
++                ok = load(*block);
++            }
++            catch (const std::exception &)
++            {
++                // no memory for the block
++            }
++            lock.lock();
++            block->state = ok ? State::Ready : State::Failed;
++            if (!ok)
++            {
++                if (!block->source->failed)
++                    std::fprintf(stderr, "[disc] a read ahead of time failed: this file's reads hold up the game from now on\n");
++                block->source->failed = true; // later requests of this file do nothing
++                const auto it = std::find(m_blocks.begin(), m_blocks.end(), block);
++                if (it != m_blocks.end())
++                    m_blocks.erase(it);
++            }
++            m_loaded.notify_all();
++            // Closing a forgotten file's stream may block: not under the lock.
++            lock.unlock();
++            block.reset();
++            lock.lock();
++        }
++    }
++
++    std::mutex m_mutex;
++    std::condition_variable m_work;   // for the helper: a block is queued, or quit
++    std::condition_variable m_loaded; // for read(): a load ended
++    std::deque<std::shared_ptr<Block>> m_queue;
++    std::vector<std::shared_ptr<Block>> m_blocks;
++    std::unordered_map<uint64_t, std::shared_ptr<File>> m_files;
++    uint64_t m_useCount = 0u;
++    bool m_quit = false;
++    std::thread m_thread;
++};
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -8,6 +8,8 @@
+ #include "Kernel/Syscalls/Common.h"
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdio>
+ #include <cstring>
+ #include <filesystem>
+ #include <iostream>
+@@ -328,7 +330,7 @@ uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
+     {
+         handle = m_nextHostFileHandle++;
+     }
+-    m_hostFiles.emplace(handle, HostFile{stream, size});
++    m_hostFiles.emplace(handle, HostFile{stream, size, hostPath});
+     return handle;
+ }
+ 
+@@ -357,6 +359,35 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
+         return false;
+     }
+ 
++    // Host time only: a read that the caller, the game thread, had to wait
++    // for is a picture shown late, and the log says so.
++    struct SlowReadReport
++    {
++        uint32_t &count;
++        uint64_t offset;
++        size_t size;
++        const char *how = "read from the file";
++        std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
++        ~SlowReadReport()
++        {
++            constexpr uint32_t kMostReports = 50u;
++            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
++            if (ms < 10.0 || count >= kMostReports)
++                return;
++            ++count;
++            std::fprintf(stderr, "[disc] the game waited %.0f ms for %zu bytes at %llu (%s)%s\n", ms, size,
++                         static_cast<unsigned long long>(offset), how,
++                         count == kMostReports ? "; no more of these lines" : "");
++        }
++    } report{m_slowReadsReported, offset, size};
++
++    if (m_readAhead.read(handle, offset, destination, size))
++    {
++        report.how = "read ahead, still loading";
++        bytesRead = size;
++        return true;
++    }
++
+     std::lock_guard<std::mutex> lock(m_hostFileMutex);
+     const auto it = m_hostFiles.find(handle);
+     if (it == m_hostFiles.end() || !it->second.stream)
+@@ -386,8 +417,19 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
+     return true;
+ }
+ 
++void PS2IopHostAdapter::prefetchHostFile(uint64_t handle, uint64_t offset, uint64_t size)
++{
++    std::lock_guard<std::mutex> lock(m_hostFileMutex);
++    const auto it = m_hostFiles.find(handle);
++    if (it != m_hostFiles.end() && it->second.stream)
++    {
++        m_readAhead.request(handle, it->second.path, it->second.size, offset, size);
++    }
++}
++
+ void PS2IopHostAdapter::closeHostFile(uint64_t handle)
+ {
++    m_readAhead.forget(handle);
+     std::FILE *stream = nullptr;
+     {
+         std::lock_guard<std::mutex> lock(m_hostFileMutex);
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.h b/ps2xRuntime/src/lib/ps2_iop_host.h
+--- a/ps2xRuntime/src/lib/ps2_iop_host.h
++++ b/ps2xRuntime/src/lib/ps2_iop_host.h
+@@ -1,9 +1,11 @@
+ #pragma once
+ 
++#include "host_read_ahead.h"
+ #include "ps2x/iop/iop_host.h"
+ 
+ #include <cstdint>
+ #include <cstdio>
++#include <filesystem>
+ #include <mutex>
+ #include <unordered_map>
+ 
+@@ -70,6 +72,7 @@ public:
+                       void *destination,
+                       size_t size,
+                       size_t &bytesRead) override;
++    void prefetchHostFile(uint64_t handle, uint64_t offset, uint64_t size) override;
+     void closeHostFile(uint64_t handle) override;
+ 
+     int32_t memoryCard(const ps2x::iop::MemoryCardRequest &request) override;
+@@ -101,8 +104,11 @@ private:
+     {
+         std::FILE *stream = nullptr;
+         uint64_t size = 0u;
++        std::filesystem::path path; // the read-ahead thread opens it again
+     };
+     mutable std::mutex m_hostFileMutex;
+     std::unordered_map<uint64_t, HostFile> m_hostFiles;
+     uint64_t m_nextHostFileHandle = 1u;
++    HostReadAhead m_readAhead;
++    uint32_t m_slowReadsReported = 0u;
+ };
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1665,6 +1665,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                             m_pendingVif0Transfers.push_back(std::move(pt));
+                         }
+                     }
++                    else
++                    {
++                        giveBackChainBuffer(std::move(chainBuf)); // a chain of tags without data
++                    }
+                     // else if (channelBase == 0x10009000u)
+                     // {
+ 
+@@ -1859,6 +1863,12 @@ void PS2Memory::processPendingTransfers()
+             }
+         }
+     }
++    // The chains' buffers go back to the pool they were taken from. Freed
++    // here instead, each GIF kick took a buffer of the largest chain's size
++    // from the pool and returned its memory to the system, and a later VIF1
++    // kick had to get as much again (findings/76 s.4).
++    for (auto &p : m_pendingGifTransfers)
++        giveBackChainBuffer(std::move(p.chainData));
+     m_pendingGifTransfers.clear();
+ 
+     const bool hadVif0 = !m_pendingVif0Transfers.empty();
+@@ -1917,6 +1927,8 @@ void PS2Memory::processPendingTransfers()
+             }
+         }
+     }
++    for (auto &p : m_pendingVif0Transfers)
++        giveBackChainBuffer(std::move(p.chainData));
+     m_pendingVif0Transfers.clear();
+ 
+     const bool hadVif1 = !m_pendingVif1Transfers.empty();
+@@ -1980,6 +1992,8 @@ void PS2Memory::processPendingTransfers()
+             }
+         }
+     }
++    for (auto &p : m_pendingVif1Transfers)
++        giveBackChainBuffer(std::move(p.chainData), p.isChain);
+     m_pendingVif1Transfers.clear();
+ 
+     // While a VIF1 transfer is in flight the GIF arbiter belongs to the

@@ -24,10 +24,13 @@
 //   second on average and in the slowest second, the game's speed
 //   (VBlanks per second / 59.94: under 100% is slow motion), the seconds
 //   under full speed, and, with the 60 fps option, the seconds and times it
-//   fell back to 30 fps. The same summary is written for the last level
-//   when the game is closed (a shutdown hook, patch 0117). The counters
-//   come from the hang watch's hooks (frame_counters.h); with
-//   BEN10_HANG_WATCH=0 only the time is given.
+//   fell back to 30 fps. When there were frames that took much longer than
+//   they should, it ends with "3 hitches (longest 123 ms)"; what held them
+//   up is in the [hitch] lines before it (hitch_log.cpp, findings/77).
+//   The same summary is written for the last level when the game is closed
+//   (a shutdown hook, patch 0117). The counters come from the hang watch's
+//   hooks (frame_counters.h); with BEN10_HANG_WATCH=0 only the time and
+//   the hitches are given.
 //
 // How it measures
 //   A thread samples the counters every 250 ms; the frame rate and speed of
@@ -35,6 +38,7 @@
 
 #include "diagnostics/level_log.h"
 #include "diagnostics/frame_counters.h"
+#include "diagnostics/hitch_log.h"
 #include "runtime/ps2_shutdown.h"
 
 #include <algorithm>
@@ -201,6 +205,15 @@ namespace ben10::level_log
                     line += buffer;
                 }
             }
+            uint32_t hitches = 0;
+            double longestMs = 0.0;
+            hitch_log::sectionHitches(hitches, longestMs);
+            if (hitches != 0u)
+            {
+                std::snprintf(buffer, sizeof(buffer), ", %u hitch%s (longest %.0f ms)", hitches,
+                              hitches == 1u ? "" : "es", longestMs);
+                line += buffer;
+            }
             line += "\n";
             std::fputs(line.c_str(), stderr);
             std::fflush(stderr);
@@ -256,6 +269,7 @@ namespace ben10::level_log
         sec.level = level;
         sec.start = Clock::now();
         sec.first = sampleNow();
+        hitch_log::sectionStarts(title.c_str(), level != 99 && level != 5);
         std::string header = "------------------------------------------------------------\n[" + title + "] ";
         header += level == 99 || level == 5 ? "starts\n" : "level " + std::to_string(level) + " starts\n";
         std::fputs(header.c_str(), stderr);

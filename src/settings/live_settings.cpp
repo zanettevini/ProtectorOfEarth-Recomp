@@ -6,6 +6,7 @@
 
 #include "settings/live_settings.h"
 
+#include "diagnostics/hitch_log.h"
 #include "input/controls.h"
 #include "settings/option_table.h"
 
@@ -181,6 +182,9 @@ namespace ben10::settings
 
     bool change(const Option &option, const std::string &value)
     {
+        // The new setting may hold up some frames (a renderer made anew, the
+        // window changed): not a hitch to report (findings/77).
+        hitch_log::excuse(2.0);
         // The variable first: an applier (or a part reading it later)
         // sees the new value.
         setVariable(option.variable, value);

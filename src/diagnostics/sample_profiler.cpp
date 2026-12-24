@@ -24,6 +24,13 @@
 //   distinct stack with its count, each address written as
 //   module-index:offset-from-module-base (hex), leaf first. Module lines
 //   give the index -> file name.
+//   Windows cannot stop a thread inside some system calls (a file read that
+//   waits for the disk, for one): the profiler then waits with it, the
+//   window has fewer samples, and the long call counts as one sample like
+//   any other (findings/76). So when stopping the thread took kBlockedMs or
+//   more, the window also gets a line with the stack that was found then,
+//   which is the call that held the thread:
+//     blocked <ms> at <ms since the start> <stack>
 //   Without the variable nothing is started. On other platforms the
 //   variable only prints that the profiler is not available (on Linux,
 //   gdb sampling is used instead: tools/perf).
@@ -70,6 +77,8 @@ namespace ben10::sample_profiler
 {
     constexpr int kMaxFrames = 48;
     constexpr DWORD kWindowMs = 10000;
+    constexpr double kBlockedMs = 10.0;
+    constexpr size_t kMaxBlockedLines = 200; // per window
 
     using GetThreadDescriptionFn = HRESULT(WINAPI *)(HANDLE, PWSTR *);
 
@@ -160,6 +169,14 @@ namespace ben10::sample_profiler
         return count;
     }
 
+    // A sample that took kBlockedMs or more to get.
+    struct Blocked
+    {
+        double ms = 0.0;
+        ULONGLONG at = 0;
+        std::vector<DWORD64> stack;
+    };
+
     struct Module
     {
         DWORD64 base = 0;
@@ -238,24 +255,35 @@ namespace ben10::sample_profiler
         unsigned samples = 0;
         int window = 0;
         DWORD64 frames[kMaxFrames];
+        std::vector<Blocked> blocked;
+        LARGE_INTEGER ticksPerSecond{};
+        QueryPerformanceFrequency(&ticksPerSecond);
         for (;;)
         {
             Sleep(1);
+            LARGE_INTEGER before{}, after{};
+            QueryPerformanceCounter(&before);
             if (SuspendThread(thread) == static_cast<DWORD>(-1))
                 break; // the thread has ended
             CONTEXT context{};
             context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
             int count = 0;
-            if (GetThreadContext(thread, &context))
+            const BOOL stopped = GetThreadContext(thread, &context); // waits until the thread has stopped
+            QueryPerformanceCounter(&after);
+            if (stopped)
                 count = walk(context, frames);
             ResumeThread(thread);
+            const ULONGLONG now = GetTickCount64();
             if (count > 0)
             {
                 stacks[std::vector<DWORD64>(frames, frames + count)]++;
                 ++samples;
+                const double ms = 1000.0 * static_cast<double>(after.QuadPart - before.QuadPart) /
+                                  static_cast<double>(ticksPerSecond.QuadPart);
+                if (ms >= kBlockedMs && blocked.size() < kMaxBlockedLines)
+                    blocked.push_back({ms, now - start, std::vector<DWORD64>(frames, frames + count)});
             }
 
-            const ULONGLONG now = GetTickCount64();
             if (now - windowStart >= kWindowMs)
             {
                 std::fprintf(out, "window %d start_ms %llu end_ms %llu samples %u\n", window,
@@ -268,8 +296,17 @@ namespace ben10::sample_profiler
                         (line += ' ') += place(address, modules, out);
                     std::fprintf(out, "%s\n", line.c_str());
                 }
+                for (const Blocked &b : blocked)
+                {
+                    std::string line;
+                    for (DWORD64 address : b.stack)
+                        (line += ' ') += place(address, modules, out);
+                    std::fprintf(out, "blocked %.1f at %llu%s\n", b.ms, static_cast<unsigned long long>(b.at),
+                                 line.c_str());
+                }
                 std::fflush(out);
                 stacks.clear();
+                blocked.clear();
                 samples = 0;
                 windowStart = now;
                 ++window;

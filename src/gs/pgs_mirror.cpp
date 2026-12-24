@@ -99,6 +99,7 @@
 // run time BEN10_GS_GPU=native (default), gpu, cpu, mirror, show or record.
 
 #include "settings/live_settings.h"
+#include "diagnostics/hitch_log.h"
 #include "ps2_runtime.h"
 #include "game_overrides.h"
 
@@ -331,6 +332,7 @@ namespace ben10::pgs_mirror
             item.syncOut = &out;
             item.syncDone = &done;
             push(std::move(item));
+            hitch_log::Scope timed(hitch_log::Cause::Renderer); // the log's [hitch] lines (findings/77)
             ready.wait();
             m_stats.vramSyncs.fetch_add(1, std::memory_order_relaxed);
         }
@@ -381,6 +383,7 @@ namespace ben10::pgs_mirror
             if (m_queuedBytes + size > kMaxQueuedBytes && !m_queue.empty())
             {
                 m_stats.producerWaits.fetch_add(1, std::memory_order_relaxed);
+                hitch_log::Scope timed(hitch_log::Cause::Renderer); // the log's [hitch] lines (findings/77)
                 m_spaceFree.wait(lock, [&] {
                     return m_queuedBytes + size <= kMaxQueuedBytes || m_queue.empty() ||
                            m_failed.load(std::memory_order_relaxed);
@@ -965,6 +968,7 @@ namespace ben10::pgs_mirror
                 m_sleeping = false;
                 m_workReady.notify_one();
             }
+            hitch_log::Scope timed(hitch_log::Cause::GsFrontEnd); // the log's [hitch] lines (findings/77)
             m_doneCv.wait(lock, [&] { return m_processed >= target; });
             --m_waiters;
         }

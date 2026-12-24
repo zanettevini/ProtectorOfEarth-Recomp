@@ -18,7 +18,10 @@ Tables:
   - inclusive: samples with the function anywhere on the stack (counted once
     per sample);
   - groups: self time summed by area (recompiled game code, VU1 translated
-    code, VU1 interpreter, GS, IOP, C runtime and system DLLs...).
+    code, VU1 interpreter, GS, IOP, C runtime and system DLLs...);
+  - blocked: the calls that held the thread where the profiler could not
+    stop it, 10 ms or more (file reads that wait for the disk; findings/76).
+    The tables above count such a call as one sample, however long it was.
 
 Function names come from the map's public and static symbols; MSVC names are
 demangled with llvm-undname when it is installed. Addresses outside
@@ -133,6 +136,7 @@ def main():
 
     modules = {}
     windows = []  # (index, start_ms, end_ms, [(count, [frames])])
+    blocked = []  # (window index, ms, at_ms, [frames])
     with open(args.profile, "r", errors="replace") as f:
         for line in f:
             line = line.rstrip("\n")
@@ -142,6 +146,9 @@ def main():
             elif line.startswith("window "):
                 p = line.split()
                 windows.append((int(p[1]), int(p[3]), int(p[5]), []))
+            elif line.startswith("blocked ") and windows:
+                p = line.split()  # blocked <ms> at <ms since the start> <frames>
+                blocked.append((windows[-1][0], float(p[1]), int(p[3]), p[4:]))
             elif line and line[0].isdigit() and windows:
                 p = line.split()
                 windows[-1][3].append((int(p[0]), p[1:]))
@@ -212,6 +219,13 @@ def main():
     print(f"\ninclusive time, top {args.top}:")
     for n, c in incl_t.most_common(args.top):
         print(f"  {100 * c / total:5.1f}%  {n[:150]}")
+    chosen_ids = {w[0] for w in chosen}
+    held = [b for b in blocked if b[0] in chosen_ids]
+    if held:
+        print("\nblocked (the thread could not be stopped for 10 ms or more), longest first:")
+        for _, ms, at, frames in sorted(held, key=lambda b: -b[1])[:args.top]:
+            ours = [name_of(fr) for fr in frames if not name_of(fr).startswith("[")][:3]
+            print(f"  {ms:6.0f} ms at {at / 1000:7.1f} s  {' <- '.join(n[:60] for n in ours) or '(no frame of ours)'}")
     if args.waits:
         inside = sum(waits.values())
         print(f"\ninside system DLLs ({100.0 * inside / total:.1f}%), by the port's caller, top {args.top}:")

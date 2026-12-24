@@ -1,0 +1,47 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] Game override registrations: names from __COUNTER__
+
+Why:
+  PS2_REGISTER_GAME_OVERRIDE made its two names from the line number. The
+  port's sources are compiled as unity batches of 32 files, so two files with
+  a registration on the same line failed to build ("redefinition of
+  kPs2OverrideDesc_85") as soon as they fell into one batch: a new source
+  file moves the batches, and hitch_log.cpp did (findings/77).
+
+The fix:
+  The names come from __COUNTER__ (GCC, Clang, MSVC), which is different for
+  every use in a compilation unit. The registrations stay the same.
+
+How it was tested: the two unity batches with the port's sources compile
+on Linux; before, the first one failed.
+--- a/ps2xRuntime/include/game_overrides.h
++++ b/ps2xRuntime/include/game_overrides.h
+@@ -37,10 +37,15 @@
+ #define PS2_GAME_OVERRIDE_JOIN2(a, b) a##b
+ #define PS2_GAME_OVERRIDE_JOIN(a, b) PS2_GAME_OVERRIDE_JOIN2(a, b)
+ 
+-#define PS2_REGISTER_GAME_OVERRIDE(NAME_LITERAL, ELF_NAME_LITERAL, ENTRY_U32, CRC32_U32, APPLY_FN)      \
++// The names come from __COUNTER__, not from the line number: two files with a
++// registration on the same line can be in one unity batch.
++#define PS2_REGISTER_GAME_OVERRIDE(NAME_LITERAL, ELF_NAME_LITERAL, ENTRY_U32, CRC32_U32, APPLY_FN) \
++    PS2_REGISTER_GAME_OVERRIDE_AS(__COUNTER__, NAME_LITERAL, ELF_NAME_LITERAL, ENTRY_U32, CRC32_U32, APPLY_FN)
++
++#define PS2_REGISTER_GAME_OVERRIDE_AS(ID, NAME_LITERAL, ELF_NAME_LITERAL, ENTRY_U32, CRC32_U32, APPLY_FN) \
+     namespace                                                                                             \
+     {                                                                                                     \
+-        static const ps2_game_overrides::Descriptor PS2_GAME_OVERRIDE_JOIN(kPs2OverrideDesc_, __LINE__) \
++        static const ps2_game_overrides::Descriptor PS2_GAME_OVERRIDE_JOIN(kPs2OverrideDesc_, ID) \
+         {                                                                                                 \
+             NAME_LITERAL,                                                                                 \
+             ELF_NAME_LITERAL,                                                                             \
+@@ -48,8 +53,8 @@
+             static_cast<uint32_t>(CRC32_U32),                                                             \
+             APPLY_FN                                                                                      \
+         };                                                                                                \
+-        static const ps2_game_overrides::AutoRegister PS2_GAME_OVERRIDE_JOIN(kPs2OverrideReg_, __LINE__)\
+-            (PS2_GAME_OVERRIDE_JOIN(kPs2OverrideDesc_, __LINE__));                                       \
++        static const ps2_game_overrides::AutoRegister PS2_GAME_OVERRIDE_JOIN(kPs2OverrideReg_, ID)\
++            (PS2_GAME_OVERRIDE_JOIN(kPs2OverrideDesc_, ID));                                       \
+     }
+ 
+ #endif // PS2_GAME_OVERRIDES_H

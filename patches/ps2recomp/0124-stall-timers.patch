@@ -1,0 +1,200 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] Timers for the places of the runtime that can hold up a frame
+
+Why:
+  The port's log says for every frame that takes much longer than it
+  should where its time went (findings/77). Three of those places are in
+  the runtime and could not be seen from outside: the EE thread's wait for the
+  VIF1 worker in syncVif1 (its total is private and starts again every 600
+  transfers, for the [vif1-async] line), the memory card's files
+  and the reads of the disc's files.
+
+The fix:
+  A new header, runtime/ps2_stall.h: ps2_stall::Timer measures a scope and
+  gives the time to a function the host program sets with
+  ps2_stall::setSink, on the thread that was timed. Without one a Timer is
+  one atomic load. The two waits of syncVif1 and the memory card functions
+  that use the host's files (sceMcClose, Delete, Flush, GetDir, Mkdir,
+  Open, Read, Write) have one each, and so has the IOP side's read of a
+  disc file (readHostFile, after patch 0123). Nothing else changes.
+
+How it was tested: on Linux, the changed files compile (clang; MinGW for
+Windows: syntax only), and the timers were run through the port's hitch log
+with made-up waits. The patched runtime was not yet run with the game.
+diff --git a/ps2xRuntime/include/runtime/ps2_stall.h b/ps2xRuntime/include/runtime/ps2_stall.h
+new file mode 100644
+index 0000000..b6995ca
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_stall.h
+@@ -0,0 +1,51 @@
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++
++// Host time spent in the places of the runtime that can hold up a frame,
++// reported to the host program as it happens: a Timer calls the sink on the
++// thread that was timed. Without a sink a Timer is one atomic load.
++namespace ps2_stall
++{
++    enum class Cause : uint32_t
++    {
++        Vif1Worker, // the EE thread waits for the VIF1 worker (PS2Memory::syncVif1)
++        DiscRead,   // reading the disc's files
++        MemoryCard, // reading or writing the memory card's files
++    };
++
++    using Sink = void (*)(Cause cause, uint64_t nanoseconds);
++    inline std::atomic<Sink> g_sink{nullptr};
++
++    inline void setSink(Sink sink)
++    {
++        g_sink.store(sink, std::memory_order_release);
++    }
++
++    class Timer
++    {
++    public:
++        explicit Timer(Cause cause) : m_sink(g_sink.load(std::memory_order_acquire)), m_cause(cause)
++        {
++            if (m_sink)
++                m_start = std::chrono::steady_clock::now();
++        }
++        ~Timer()
++        {
++            if (!m_sink)
++                return;
++            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - m_start).count();
++            if (ns > 0)
++                m_sink(m_cause, static_cast<uint64_t>(ns));
++        }
++        Timer(const Timer &) = delete;
++        Timer &operator=(const Timer &) = delete;
++
++    private:
++        Sink m_sink;
++        Cause m_cause;
++        std::chrono::steady_clock::time_point m_start{};
++    };
++}
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+index 564d873..9b7589c 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+@@ -1,4 +1,5 @@
+ #include "Common.h"
++#include "runtime/ps2_stall.h"
+ #include "MemoryCard.h"
+ 
+ namespace ps2_stubs
+@@ -563,6 +564,7 @@ namespace ps2_stubs
+ 
+     void sceMcClose(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        ps2_stall::Timer stall(ps2_stall::Cause::MemoryCard);
+         const int32_t fd = static_cast<int32_t>(getRegU32(ctx, 4));
+         int32_t result = kMcResultNoEntry;
+         {
+@@ -583,6 +585,7 @@ namespace ps2_stubs
+ 
+     void sceMcDelete(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        ps2_stall::Timer stall(ps2_stall::Cause::MemoryCard);
+         const int32_t port = static_cast<int32_t>(getRegU32(ctx, 4));
+         const int32_t slot = static_cast<int32_t>(getRegU32(ctx, 5));
+         const std::string path = readPs2CStringBounded(rdram, getRegU32(ctx, 6), kMcMaxPathLen);
+@@ -650,6 +653,7 @@ namespace ps2_stubs
+ 
+     void sceMcFlush(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        ps2_stall::Timer stall(ps2_stall::Cause::MemoryCard);
+         const int32_t fd = static_cast<int32_t>(getRegU32(ctx, 4));
+         int32_t result = kMcResultNoEntry;
+         {
+@@ -696,6 +700,7 @@ namespace ps2_stubs
+ 
+     void sceMcGetDir(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        ps2_stall::Timer stall(ps2_stall::Cause::MemoryCard);
+         const int32_t port = static_cast<int32_t>(getRegU32(ctx, 4));
+         const int32_t slot = static_cast<int32_t>(getRegU32(ctx, 5));
+         const std::string rawPath = readPs2CStringBounded(rdram, getRegU32(ctx, 6), kMcMaxPathLen);
+@@ -938,6 +943,7 @@ namespace ps2_stubs
+ 
+     void sceMcMkdir(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        ps2_stall::Timer stall(ps2_stall::Cause::MemoryCard);
+         const int32_t port = static_cast<int32_t>(getRegU32(ctx, 4));
+         const int32_t slot = static_cast<int32_t>(getRegU32(ctx, 5));
+         const std::string path = readPs2CStringBounded(rdram, getRegU32(ctx, 6), kMcMaxPathLen);
+@@ -982,6 +988,7 @@ namespace ps2_stubs
+ 
+     void sceMcOpen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        ps2_stall::Timer stall(ps2_stall::Cause::MemoryCard);
+         const int32_t port = static_cast<int32_t>(getRegU32(ctx, 4));
+         const int32_t slot = static_cast<int32_t>(getRegU32(ctx, 5));
+         const std::string path = readPs2CStringBounded(rdram, getRegU32(ctx, 6), kMcMaxPathLen);
+@@ -1045,6 +1052,7 @@ namespace ps2_stubs
+ 
+     void sceMcRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        ps2_stall::Timer stall(ps2_stall::Cause::MemoryCard);
+         const int32_t fd = static_cast<int32_t>(getRegU32(ctx, 4));
+         const uint32_t dstAddr = getRegU32(ctx, 5);
+         const int32_t size = static_cast<int32_t>(getRegU32(ctx, 6));
+@@ -1266,6 +1274,7 @@ namespace ps2_stubs
+ 
+     void sceMcWrite(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        ps2_stall::Timer stall(ps2_stall::Cause::MemoryCard);
+         const int32_t fd = static_cast<int32_t>(getRegU32(ctx, 4));
+         const uint32_t srcAddr = getRegU32(ctx, 5);
+         const int32_t size = static_cast<int32_t>(getRegU32(ctx, 6));
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+index c58a3d1..0825dec 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -4,6 +4,7 @@
+ #include "ps2_stubs.h"
+ #include "Kernel/Stubs/SIF.h"
+ #include "runtime/ps2_memory.h"
++#include "runtime/ps2_stall.h"
+ #include "Kernel/Stubs/MemoryCard.h"
+ #include "Kernel/Syscalls/Common.h"
+ 
+@@ -359,6 +360,7 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
+         return false;
+     }
+ 
++    ps2_stall::Timer stall(ps2_stall::Cause::DiscRead);
+     // Host time only: a read that the caller, the game thread, had to wait
+     // for is a picture shown late, and the log says so.
+     struct SlowReadReport
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 62a0008..be2caf5 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime/ps2_memory.h"
++#include "runtime/ps2_stall.h"
+ #include "runtime/ps2_address.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "ps2_log.h"
+@@ -2287,6 +2288,7 @@ void PS2Memory::syncVif1(Vif1SyncReason reason)
+         std::unique_lock<std::mutex> lock(m_vif1Mutex);
+         if (!m_vif1JobDone && m_vif1DoneSerial < target)
+         {
++            ps2_stall::Timer stall(ps2_stall::Cause::Vif1Worker);
+             const auto waitStart = std::chrono::steady_clock::now();
+             m_vif1Cv.wait(lock, [this, target]()
+                           { return m_vif1JobDone || m_vif1DoneSerial >= target; });
+@@ -2301,6 +2303,7 @@ void PS2Memory::syncVif1(Vif1SyncReason reason)
+         {
+             // The EE reached the completion point before the worker
+             // finished: the time it waits is reported below.
++            ps2_stall::Timer stall(ps2_stall::Cause::Vif1Worker);
+             const auto waitStart = std::chrono::steady_clock::now();
+             m_vif1Cv.wait(lock, [this]()
+                           { return m_vif1JobDone; });
