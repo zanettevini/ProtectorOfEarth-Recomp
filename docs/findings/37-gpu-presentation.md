@@ -149,6 +149,9 @@ game frames in 60 VBlanks (longest frame 18-24 ms), the game waited for
 the renderer once per 10 s, and the maintainer reported a large
 improvement over the copy back.
 
+Later (findings/74): a normal close removes the marker, and the copy back
+takes over after two stopped runs in a row instead of one.
+
 ## 7. Open
 
 - The window still waits for the monitor's refresh (raylib's swap); the

@@ -161,7 +161,7 @@ namespace ben10::option_table
         {"fps_log", "BEN10_FPS_LOG", "Diagnostics", "Frame Rate Log", "A line per second with the frame rate", "",
          BEN10_CHOICES(kOnOff), kExperimental},
         {"profile", "BEN10_PROFILE", "Diagnostics", "Profiler",
-         "The game thread and the VIF1 worker, into logs/profile-*.txt (Windows; slower)", "", BEN10_CHOICES(kProfile),
+         "The game, VIF1, GS and renderer threads, into logs/profile-*.txt (Windows; slower)", "", BEN10_CHOICES(kProfile),
          kExperimental},
         {"vulkan_log", "BEN10_VULKAN_LOG", "Diagnostics", "Vulkan Messages", "Every [INFO] line of the Vulkan layer in the log", "",
          BEN10_CHOICES(kOnOff), kExperimental},

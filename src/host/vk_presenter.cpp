@@ -423,6 +423,8 @@ namespace ben10::host
                 if (!m_wsi)
                     return;
                 m_wsi->get_device().wait_idle();
+                if (currentSource())
+                    currentSource()->presenterStopping();
                 g_wsi = nullptr;
                 for (auto &slot : m_slots)
                     slot.image.reset();

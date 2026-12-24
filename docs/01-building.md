@@ -260,7 +260,7 @@ renderer and the only one in the PC Settings menu (findings/51):
 | `BEN10_NATIVE_SHARP=0` | the game's two-line anti-flicker blend (both CRT circuits); unset or `1` (the default): one circuit, a sharp picture. Only in the .ini (`no_flicker_blur`), not in the PC Settings menu |
 | `BEN10_NATIVE_READBACK=async` | the picture is copied back from the GPU without waiting (shown one VBlank later) |
 | `BEN10_NATIVE_PRESENT=readback` | the picture is copied back to the CPU and uploaded to the window, as before findings/37. Default: the window's Vulkan presenter draws the renderer's image straight from the GPU when both are on the same GPU (the log says which: `[gs-native] presentation: ...`) |
-| `BEN10_NATIVE_PRESENT=gpu` | tries presentation from the GPU even when `gpu-presentation-trial.txt` (left in the working folder by a run that died while trying it) is there |
+| `BEN10_NATIVE_PRESENT=gpu` | tries presentation from the GPU even when `gpu-presentation-trial.txt` (left in the working folder by a run that died while trying it) says that two runs in a row did |
 | `BEN10_NATIVE_FULL_COLOUR=1` | the 16-bit display buffer keeps full colour (no dithering) |
 
 `BEN10_WINDOW`, `BEN10_FULLSCREEN` and F11 work the same way with it.

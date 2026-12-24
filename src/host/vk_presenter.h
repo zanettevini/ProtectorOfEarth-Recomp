@@ -52,6 +52,10 @@ namespace ben10::host
 
         // An import failed: pictures are copied back from now.
         virtual void sharingFailed(const std::string &why) = 0;
+
+        // The window is closing normally (called before the presenter's
+        // device goes away).
+        virtual void presenterStopping() = 0;
     };
 
     // Before run(): registers the presenter with the runtime (unless

@@ -53,7 +53,9 @@ namespace ben10::vu
         // NNN_state.bin, the files tools/vu1_replay reads; NNN goes round
         // 000-239, so the folder holds the last 240 when the game closes
         // (play the scene to check, then quit). They are the game's code
-        // and data: keep them out of the repository (AGENTS.md s.2).
+        // and data: keep them out of the repository (AGENTS.md s.2). The
+        // files are written on the VIF1 worker: nearly half of its busy
+        // time in a fight (findings/74 s.2), so not for a speed measurement.
         // findings/66 s.4.
         void captureResume(const VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, const uint8_t *data,
                            uint32_t dataSize, uint32_t top, uint32_t itop)
@@ -96,8 +98,10 @@ namespace ben10::vu
             write("data.bin", data, dataSize);
             write("state.bin", &state, sizeof(state));
             if (saved == 1u)
-                std::fprintf(stderr, "[vu1-capture] saving every %u-th VU1 resume into %s (BEN10_VU1_CAPTURE)\n", every,
-                             folder);
+                std::fprintf(stderr, "[vu1-capture] saving every %u-th VU1 resume into %s (BEN10_VU1_CAPTURE). This slows "
+                                     "the VIF1 worker down a lot: take the line out of ben10_poe.ini to play or to "
+                                     "measure speed\n",
+                             every, folder);
         }
 
         void runnerResume(VU1Interpreter &vu, uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize,

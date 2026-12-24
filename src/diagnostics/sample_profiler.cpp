@@ -11,7 +11,7 @@
 // What this file does
 //   Only when the environment variable BEN10_PROFILE is set: its value is
 //   the output file ("1" means profile.txt in the working directory). A
-//   host thread finds the thread named GameThread (or the name in
+//   host thread finds the threads named in apply() (or the names in
 //   BEN10_PROFILE_THREAD; several names separated by commas sample each
 //   thread into its own file, profile-<name>.txt) and, about every
 //   millisecond:
@@ -287,10 +287,11 @@ namespace ben10::sample_profiler
         std::string path = (std::string(value) == "1" || *value == '\0') ? "profile.txt" : value;
         // BEN10_PROFILE_THREAD: one name, or several separated by commas,
         // each sampled into its own file (profile-<name>.txt for
-        // profile.txt). By default the game thread and the VIF1 worker
-        // (the VU1 programs and the GS packets), the two that limit the
-        // frame rate in busy scenes (findings/61, 64).
-        std::string names = "GameThread,VIF1Worker";
+        // profile.txt). By default the four a frame passes through: the
+        // game thread, the VIF1 worker (the VU1 programs), the GS front end
+        // (the packets) and the native renderer. Any of them can hold the
+        // frame rate (findings/61, 64, 74).
+        std::string names = "GameThread,VIF1Worker,GSFrontEnd,NativeRenderer";
         if (const char *wanted = std::getenv("BEN10_PROFILE_THREAD"); wanted && *wanted)
             names = wanted;
         std::vector<std::string> list;

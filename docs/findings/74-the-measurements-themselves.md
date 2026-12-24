@@ -1,0 +1,80 @@
+# 74. Oil Derrick after findings/71-73: the picture's copy back and the VU1 capture were holding it
+
+The maintainer played the Oil Derrick fight on Windows with 1606b00
+(findings/70-73 in) and the profiler on. The average was 31.5 frames a
+second, 33.4 with ffcbb7e: no better, though both threads now have less to
+do. Two leftovers on that PC explain it, and neither is the code measured.
+
+## 1. What the log and the profiles show
+
+| | ffcbb7e | 1606b00 |
+|---|---|---|
+| game thread busy at 30 fps (`[60fps]` lines) | about 50% | 22-32% |
+| calls on the EE's registers (findings/71) | - | about 9.3 million in 10 s |
+| VBlanks per second when 60 fps was given up | 38-52 | 37-50 |
+
+About 9 ms of work a frame on the game thread fits in a 60 fps frame. At 60
+it was still "100% busy", because the `[60fps]` line counts every wait
+except the one for the next VBlank as work. In the 10-second windows with a
+try at 60, the profile puts the game thread in
+
+- `native::onVBlank`, waiting for the native renderer to take a frame
+  (up to 12.8% of a window), and
+- `PS2Memory::syncVif1`, waiting for the VIF1 worker (up to 10.4%).
+
+Without a try at 60 both are near 0.
+
+## 2. The VU1 capture was still on
+
+`BEN10_VU1_CAPTURE` had stayed in that PC's `ben10_poe.ini` since the
+captures of findings/67. Every 257th resume writes three files, on the VIF1
+worker. Windows 3-14 of the worker's profile:
+
+| What | Share of the thread |
+|---|---|
+| waiting for work | 53% |
+| the VU1 programs, unpacks and packets | about 26% |
+| the capture's files | 20.7% |
+
+So the capture was 44% of the worker's busy time. Without it the worker
+needs about 9 ms a frame. The log line of the capture now says that it is
+not for a speed measurement.
+
+The setting was on in the ffcbb7e session too. Its "about 26%" (findings/70
+s.1) matches the worker's work here without the capture's files, whose
+samples end in system calls like the waits do; that profile was not read
+again.
+
+## 3. The picture was copied back to the CPU
+
+Every log of that PC since 2026-12-19 says `presentation: copied back to
+the CPU (the last run stopped while trying ...)`, while the runs of
+2026-12-18 drew straight from the GPU and passed the trial. The marker file of
+findings/37 s.6 was left on 2026-12-19 and stayed: nothing removed it
+except 300 pictures shown by the shared path, which the marker itself kept
+from starting. A window closed in the first seconds was enough to leave it.
+
+The copy back is 8 MB a picture at 1920x1080, with the renderer waiting for
+the GPU each time. It had already been the limit once (findings/35 s.16,
+60 VBlanks a second after findings/37).
+
+Changed (`src/gs/native/presentation_trial.h`):
+
+- a normal close of the window removes the marker;
+- the marker counts the runs in a row that stopped while trying; the copy
+  back takes over after two, not one;
+- a marker from before this change counts as one, so the shared path is
+  tried once more on every PC that has one.
+
+## 4. The two threads nobody sampled
+
+The profiler followed the game thread and the VIF1 worker only. It now
+follows the GS front end and the native renderer too, each into its own
+file: this limit was on one of them.
+
+## 5. Checks
+
+- ctest: 141 of 141 (5 new, the marker's rule).
+- The changed files compile with clang on Linux.
+- Not checked: the game, Windows. Whether 60 fps holds in this fight without
+  the two leftovers is the next measurement.

@@ -65,8 +65,8 @@
 //   The window's Vulkan presenter (src/host/vk_presenter.cpp, its own
 //   device) asks, once this renderer exists, whether pictures may go to it
 //   straight from GPU memory (decideSharing: both devices can export and
-//   import, the same GPU, no BEN10_NATIVE_PRESENT=readback, no trial marker
-//   left by a crash). When they may, the renderer stops copying pictures
+//   import, the same GPU, no BEN10_NATIVE_PRESENT=readback, no two runs in
+//   a row that stopped while trying, presentation_trial.h). When they may, the renderer stops copying pictures
 //   back: each picture goes into one of kSharedSlots images
 //   (Renderer::presentShared) that the presenter imports and draws. A slot
 //   is in one of four states, all under m_pictureLock:
@@ -88,6 +88,7 @@
 
 #include "gs/native/native_recorder.h"
 #include "gs/native/native_renderer.h"
+#include "gs/native/presentation_trial.h"
 
 #include "ps2_runtime.h"
 #include "ThreadNaming.h"
@@ -102,7 +103,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -202,7 +202,6 @@ namespace ben10::native
                     return false; // asked again with the next frame
                 decided = true;
                 std::string why;
-                std::error_code error;
                 if (!m_gpuWanted)
                     why = "BEN10_NATIVE_PRESENT=readback";
                 else if (!m_sharedDevice.available)
@@ -211,26 +210,19 @@ namespace ben10::native
                     why = "the presenter's Vulkan device cannot import memory and semaphores";
                 else if (std::memcmp(presenter.uuid, m_sharedDevice.uuid, sizeof(presenter.uuid)) != 0)
                     why = "the window's presenter and the native renderer run on different GPUs";
-                else if (!m_gpuForced && std::filesystem::exists(kTrialFile, error))
-                    why = std::string("the last run stopped while trying presentation from the GPU (") + kTrialFile +
-                          " is there; delete it or set BEN10_NATIVE_PRESENT=gpu to try again)";
+                else if (!m_gpuForced && !m_trial.allowed())
+                    why = std::string("the last runs stopped while trying presentation from the GPU; slower. Delete ") +
+                          kTrialFile + " or set BEN10_NATIVE_PRESENT=gpu to try again";
                 if (!why.empty())
                 {
                     std::fprintf(stderr, "[gs-native] presentation: copied back to the CPU (%s)\n", why.c_str());
                     m_gpuPath.store(-1, std::memory_order_release);
                     return false;
                 }
-                // The marker stays until enough pictures were shown: a
-                // driver crash meanwhile leaves it, and the next run copies
-                // pictures back instead (findings/37 s.6).
-                if (std::FILE *trial = std::fopen(kTrialFile, "w"))
-                {
-                    std::fputs("Presentation from the GPU (findings/37) was being tried when the game stopped.\n"
-                               "While this file exists the picture is copied back to the CPU instead.\n"
-                               "Delete it, or set BEN10_NATIVE_PRESENT=gpu, to try again.\n",
-                               trial);
-                    std::fclose(trial);
-                }
+                // The marker stays until enough pictures were shown or the
+                // window closes: a driver crash meanwhile leaves it
+                // (findings/37 s.6, 74).
+                m_trial.start();
                 std::fprintf(stderr, "[gs-native] presentation: straight from the GPU (the renderer's images drawn by "
                                      "the window's Vulkan presenter, no copy back; BEN10_NATIVE_PRESENT=readback "
                                      "turns it off)\n");
@@ -252,10 +244,8 @@ namespace ben10::native
                 m_sharedPictures[slot] = SharedPicture{};
                 m_publishedSlot = -1;
                 m_slotState[slot] = SlotState::Displayed;
-                if (++m_gpuShown == kTrialPictures)
+                if (++m_gpuShown == kTrialPictures && m_trial.passed())
                 {
-                    std::error_code error;
-                    std::filesystem::remove(kTrialFile, error);
                     std::fprintf(stderr, "[gs-native] presentation from the GPU: %u pictures shown, trial passed\n",
                                  kTrialPictures);
                 }
@@ -282,9 +272,17 @@ namespace ben10::native
                 m_gpuPath.store(-1, std::memory_order_release);
             }
 
+            void presenterStopping() override
+            {
+                // The window closes before enough pictures were shown: no
+                // crash, so no marker (findings/74).
+                m_trial.passed();
+            }
+
         private:
             // Written (in the working folder) when presentation from the
-            // GPU starts; removed after kTrialPictures pictures.
+            // GPU starts; removed after kTrialPictures pictures or when the
+            // window closes.
             static constexpr const char *kTrialFile = "gpu-presentation-trial.txt";
             static constexpr uint32_t kTrialPictures = 300;
 
@@ -546,6 +544,7 @@ namespace ben10::native
             bool m_gpuNewest = false;               // the newest picture is a shared one
             bool m_gpuForced = false;               // BEN10_NATIVE_PRESENT=gpu: ignore the trial marker
             uint32_t m_gpuShown = 0;                // pictures the presenter took
+            PresentationTrial m_trial{kTrialFile};  // window thread only
             uint64_t m_gpuPresented = 0;
             uint64_t m_gpuDropped = 0;
 

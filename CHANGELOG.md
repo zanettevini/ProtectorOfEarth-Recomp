@@ -23,6 +23,10 @@
 - **60 fps option**: after a fallback to 30, a lighter scene ends the wait
   early again, and a new level does not inherit the last one's wait
   (findings/73).
+- **Fixed**: closing the game within its first seconds once made it copy
+  every picture through the CPU from then on, which is slower. It now goes
+  back to drawing straight from the GPU by itself (findings/74).
+- **Profiler** follows the graphics threads too (findings/74).
 
 ## 0.1.1 (2026-12-23): launcher fix
 
