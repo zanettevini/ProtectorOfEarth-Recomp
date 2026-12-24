@@ -22,7 +22,7 @@
 <br>
 
 > [!WARNING]
-> **In development: first preview, 0.1.1.** The game is played on Windows from its menus through many of its levels and boss fights, at 60 fps, in widescreen and at high resolutions as options. It has not been played through to the end yet. The release is a launcher that builds the game on your computer from your own disc. See the milestones below.
+> **In development: first preview, 0.1.2.** The game is played on Windows from its menus through many of its levels and boss fights, at 60 fps, in widescreen and at high resolutions as options. It has not been played through to the end yet. The release is a launcher that builds the game on your computer from your own disc. See the milestones below.
 
 > [!IMPORTANT]
 > **No game files are included.** You need your own disc of *Ben 10: Protector of Earth* (PS2, **USA**, SLUS-21661) dumped to an `.iso`. The game is built on your computer from it.

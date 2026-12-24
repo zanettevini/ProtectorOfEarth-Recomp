@@ -110,3 +110,32 @@ A frame at 144 fps is 6.9 ms, so the renderer is now the furthest from it.
 A third of its busy time is `GraniteRenderer::emit` (the draws' vertices), and
 about as much is textures written into and read from the GS memory copy
 (`GSCpuBackend::UploadImage`, `GSMem::Write*`, `ReadTexture`).
+
+## 7. Six more levels
+
+A 16-minute session on the same PC and build and a shorter one, profiler on. The 60 fps option
+never fell back to 30.
+
+| Level | Time | Average | Slowest second |
+|---|---|---|---|
+| Challenge 35 | 1:38 | 59.9 | 53 |
+| Space Needle | 3:13 | 59.9 | 54 |
+| Redwood Forest | 6:07 | 60.0 | 58 |
+| Challenge 55 | 1:05 | 60.0 | 58 |
+| Canyon | 0:47 | 59.7 | 54 |
+| Challenge 36 (a session of its own) | 1:46 | 59.9 | 53 |
+
+The busiest 10 seconds of these levels, in milliseconds a frame: renderer
+8.8, game thread 7.2, VIF1 worker 4.4, GS front end 4.2. So outside the
+Oil Derrick fight all four are near a 120 fps frame (8.3 ms) already.
+
+What is left are single long frames, ten of 47 to 165 ms in the session,
+four of them as a level starts. From the profiles: a graphics pipeline
+compiled when a new effect appeared (147 ms), Granite's shader and pipeline
+tables being reorganised between two frames (about 115 ms, twice), and
+reads of the disc image on the game thread. Three in Space Needle had no
+clear cause; in two of those windows the profiler has about 100 samples of
+the game thread fewer than of the others, as when a thread sits inside a
+system call.
+
+Not played: Mount Rushmore itself (level 32), the slow one of findings/61.

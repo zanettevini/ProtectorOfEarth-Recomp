@@ -1,32 +1,51 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 (2026-12-24): faster fights and fewer hitches
+
+On the maintainer's PC (Ryzen 7 5700X, Radeon RX 6750 XT, 1080p) the Oil
+Derrick boss fight went from 31 to 60 fps with the 60 fps option on, and
+seven levels ran at 60 without falling back to 30 (findings/74). Part of it
+is the first fix below. Building takes longer than with 0.1.1. The two
+hitch fixes have not been measured on Windows yet.
+
+### Fixed
+
+- **Closing the game within its first seconds** once made it copy every
+  picture through the CPU from then on, which is slower. It now goes back
+  to drawing straight from the GPU by itself (findings/74).
+- **Hitches when something fades**: every step of a fade made the graphics
+  driver compile a pipeline and could grow a table to hundreds of MB, with
+  single frames of 100 to 165 ms. Fades no longer do either (findings/75).
+- **Hitches from the disc**: music and ambience are read ahead of time on a
+  thread of their own instead of holding up the game (findings/76, patch
+  0123).
+
+### Faster
 
 - **Fast VU Math** does less work: the PS2's float range comes from the
-  CPU's own rounding mode, and each pass of an effect loop has less
-  bookkeeping. About 30% fewer instructions in the VU1 programs of a
-  heavy fight (findings/67).
-- **VU1 programs**: effect loops run without leaving the fast code between
-  passes, and the packets they send are copied in one go. Together with
-  the change above, about a third of the VU1 instructions of 0.1.0 in a
-  heavy fight (findings/68). Building the game takes longer.
-- **Game thread**: calls to the VU0 (some 31,000 a frame in a heavy fight)
-  no longer clear queues that are already empty, 39% fewer instructions
-  each, and the runtime's scheduler and timers do less work per step
-  (findings/70, patch 0121).
-- **VU0 programs** of the skinning run straight on the game CPU's
-  registers with Fast VU Math: about 460 instructions a call, 2,636
-  before the two changes (findings/71).
-- **Sound and IOP**: the sound chip's mix skips silent voices and does per
-  call what does not change within it, and an idle IOP costs less per step;
-  the same samples come out (findings/72, patch 0122).
+  CPU's own rounding mode, effect loops stay in the fast code between
+  passes and their packets are copied in one go: about a third of the VU1
+  instructions of 0.1.0 in a heavy fight (findings/67, 68).
+- **VU0 programs** of the skinning (some 31,000 calls a frame in a heavy
+  fight) run straight on the game CPU's registers: about 460 instructions a
+  call, 2,636 before (findings/70, 71).
+- The runtime's scheduler and timers, the sound chip's mix, an idle IOP and
+  the DMA buffers cost less, with the same results (findings/70, 72, 76;
+  patches 0121-0123).
+- **The drawing states the game is known to use** are prepared in the
+  background while it starts, and kept with the graphics driver's cache in
+  `pipeline-cache.bin` for the next start (findings/75).
 - **60 fps option**: after a fallback to 30, a lighter scene ends the wait
   early again, and a new level does not inherit the last one's wait
   (findings/73).
-- **Fixed**: closing the game within its first seconds once made it copy
-  every picture through the CPU from then on, which is slower. It now goes
-  back to drawing straight from the GPU by itself (findings/74).
-- **Profiler** follows the graphics threads too (findings/74).
+
+### Log
+
+- One `[hitch]` line for each frame of a level that took much longer than it
+  should, with where its time went, and their number in the level's summary
+  (findings/77; `BEN10_HITCH_LOG=0` turns the lines off).
+- The profiler follows the graphics threads too and lists calls that held a
+  thread for 10 ms or more (findings/74, 76).
 
 ## 0.1.1 (2026-12-23): launcher fix
 
