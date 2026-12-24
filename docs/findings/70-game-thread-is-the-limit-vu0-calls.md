@@ -78,10 +78,12 @@ The rest of the runtime's own work on this thread (patch 0121):
   translated code and interpreter on the VU0 unit (its 4 KB of memory),
   before this change too. The same programs on the VU1 unit, 900 random
   starts: 0 differ. The game does not run them on VU0.
-- Patch 0121, old against new code: 9 random runs of the timers (8 million
-  steps each), 6 million accessor calls, 200 random runs of the scheduler
-  on a simulated clock: the same output. A checkpoint's timer step went
-  from 170 to 12 instructions, and the scheduler runs allocate 82% less.
+- Patch 0121, old against new code: 9 random seeds, each with 8 million
+  timer steps and about 5.5 million accessor calls (not the I/O registers),
+  and 200 random runs of the scheduler on a simulated clock: the same
+  output. A checkpoint's timer step went
+  from 170 to 12 instructions, and the scheduler runs allocate about 82% less
+  (they are heavier on events than the game).
 - ctest with both changes: 131 of 131.
 
 Instructions per VU0 call (callgrind, the two calls the game makes, without

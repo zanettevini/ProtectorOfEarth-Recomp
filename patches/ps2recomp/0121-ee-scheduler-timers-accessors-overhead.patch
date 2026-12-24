@@ -36,14 +36,15 @@ The fix:
 How it was tested: on Linux only. ctest --preset linux-tests: 131 of 131,
 as before. Old and new code gave the same output for: 9 random seeds of
 timer operations (8 million advances each, with register reads, writes and
-jumps around the next interrupt) followed by 6 million accessor calls
-(all sizes, all segments, TLB hits and misses, errors); 200 random runs of
-the scheduler on a simulated host clock (threads, semaphores, event flags,
-alarms, timers, interrupt handlers, posted events; every dispatch and
-snapshot compared). Instructions counted with callgrind (clang -O2 for
+jumps around the next interrupt) followed by about 5.5 million accessor
+calls (all sizes, RAM and its mirrors, scratchpad, VU memory, TLB hits and
+misses, errors; not the I/O registers); 200 random runs of the scheduler
+on a simulated host clock (threads, semaphores, event flags, alarms,
+timers, interrupt handlers, posted events; every dispatch and one snapshot
+in 16 dispatches compared). Instructions counted with callgrind (clang -O2 for
 the timers and accessors): a checkpoint's timer step 170 -> 12 with four
 timers running (65 -> 12 with none), read64/write64/write16/read128
-together 378 -> 222; the scheduler runs made 82% fewer heap allocations.
+together 378 -> 222; the scheduler runs made about 82% fewer heap allocations.
 Not run in the game and not measured on Windows yet.
 diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
 --- a/ps2xRuntime/include/runtime/ee_scheduler.h
