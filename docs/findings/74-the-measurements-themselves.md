@@ -76,5 +76,37 @@ file: this limit was on one of them.
 
 - ctest: 141 of 141 (5 new, the marker's rule).
 - The changed files compile with clang on Linux.
-- Not checked: the game, Windows. Whether 60 fps holds in this fight without
-  the two leftovers is the next measurement.
+
+## 6. The same fight without the two leftovers
+
+The maintainer's next run on the same PC (Radeon RX 6750 XT, Ryzen 7 5700X,
+1920x1080, widescreen, profiler on), with 84e61fd and the capture's line
+taken out:
+
+| Oil Derrick | 0.1.0 | ffcbb7e | 1606b00 | 84e61fd |
+|---|---|---|---|---|
+| average frames per second | 30.9 | 33.4 | 31.5 | 59.9 |
+| slowest second | 30 | 18 | 18 | 59 |
+| fallbacks to 30 fps | 7 | 7 | 7 | 0 |
+
+The log says `presentation: straight from the GPU` and `trial passed`; the
+old marker file is gone. In the fight the game never waited for the
+renderer. The maintainer had heard no wrong sound and seen no deformed
+character in the 1606b00 run (findings/71, 72).
+
+How much of this comes from findings/67-73 and how much from the two
+leftovers was not separated: 0.1.0 without them was not run.
+
+Busy share of each thread at 60 fps, middle of the fight (windows 5-12):
+
+| Thread | Busy | Per frame |
+|---|---|---|
+| native renderer | 63-73% | 11-12 ms |
+| VIF1 worker | 47-53% | about 8.5 ms |
+| game thread | 41-44% | about 7 ms |
+| GS front end | 31-35% | about 5.5 ms |
+
+A frame at 144 fps is 6.9 ms, so the renderer is now the furthest from it.
+A third of its busy time is `GraniteRenderer::emit` (the draws' vertices), and
+about as much is textures written into and read from the GS memory copy
+(`GSCpuBackend::UploadImage`, `GSMem::Write*`, `ReadTexture`).
