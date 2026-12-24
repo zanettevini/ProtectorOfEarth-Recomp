@@ -10,7 +10,7 @@
 //
 // THREADS
 //   A Renderer is used by one thread only, the one that created it
-//   (Granite registers it as its thread index 0).
+//   (Granite registers it as its thread index 0), except for closing().
 
 #pragma once
 
@@ -61,6 +61,14 @@ namespace ben10::native
         // changes, to the "scale ssaa bias" it holds (empty: these options).
         uint64_t scaleFromVBlank = 0;
         std::string scaleFromFile;
+        // The pipelines drawn in earlier runs and the driver's cache of
+        // them (pipeline_store.h, findings/75); empty: no file is read or
+        // written.
+        std::string pipelineFile;
+        // The pipelines the game is known to use (and the file's) compiled
+        // on a thread of their own from create() on, before a draw needs
+        // them.
+        bool pipelinesAhead = false;
     };
 
     // Another resolution while the game runs (the PC Settings menu,
@@ -152,6 +160,11 @@ namespace ben10::native
         // then set).
         virtual bool presentShared(const uint64_t (&regs)[15], uint32_t slot, intptr_t doneHandle,
                                    SharedPicture &out, bool &failed) = 0;
+
+        // The game is being closed normally: the pipeline file is settled
+        // (findings/75). Any thread, while the renderer works; short (a file
+        // write). It may go on drawing.
+        virtual void closing() = 0;
 
         // One line of counters for the log.
         virtual std::string statsLine() const = 0;

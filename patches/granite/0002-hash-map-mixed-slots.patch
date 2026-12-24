@@ -1,0 +1,89 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] Hash map: mix the hash before taking its low bits
+
+Why:
+  IntrusiveHashMapHolder takes the low bits of the hash as the slot, probes a
+  few slots (log2 of the size, minus one) and doubles the whole table until
+  everything fits. Util::Hasher is h = h * prime ^ value: a high bit of a
+  value never reaches the low bits of the hash. Keys that differ only in the
+  high bits of what was hashed (small floats, whose low 16 bits are zero)
+  then share the slot in every table up to 2^16 entries and more, and the
+  table doubles until the high bits are in reach: with one state and the 129
+  blend constants of a fade, 2^25 to 2^27 slots, 256 MB to 1 GB, with stalls
+  of 90 to 380 ms while the vector is resized (promote_read_write_caches_to_
+  read_only in the profile). 0001 removes those keys; this one keeps any
+  other set of keys from doing the same.
+
+The fix:
+  The slot comes from the high half of the mixed hash (folded, times an odd
+  constant). The hashes and the order of the lists stay the same. The same
+  129 keys: 256 to 512 slots.
+
+How it was found and checked: findings/75.
+diff --git a/util/intrusive_hash_map.hpp b/util/intrusive_hash_map.hpp
+index d2f4752..141551d 100644
+--- a/util/intrusive_hash_map.hpp
++++ b/util/intrusive_hash_map.hpp
+@@ -97,7 +97,7 @@ public:
+ 			return nullptr;
+ 
+ 		Hash hash_mask = values.size() - 1;
+-		auto masked = hash & hash_mask;
++		auto masked = first_slot(hash) & hash_mask;
+ 		for (unsigned i = 0; i < load_count; i++)
+ 		{
+ 			if (values[masked] && get_hash(values[masked]) == hash)
+@@ -132,7 +132,7 @@ public:
+ 
+ 		Hash hash_mask = values.size() - 1;
+ 		auto hash = get_hash(value);
+-		auto masked = hash & hash_mask;
++		auto masked = first_slot(hash) & hash_mask;
+ 
+ 		for (unsigned i = 0; i < load_count; i++)
+ 		{
+@@ -162,7 +162,7 @@ public:
+ 
+ 		Hash hash_mask = values.size() - 1;
+ 		auto hash = get_hash(value);
+-		auto masked = hash & hash_mask;
++		auto masked = first_slot(hash) & hash_mask;
+ 
+ 		for (unsigned i = 0; i < load_count; i++)
+ 		{
+@@ -190,7 +190,7 @@ public:
+ 	T *erase(Hash hash)
+ 	{
+ 		Hash hash_mask = values.size() - 1;
+-		auto masked = hash & hash_mask;
++		auto masked = first_slot(hash) & hash_mask;
+ 
+ 		for (unsigned i = 0; i < load_count; i++)
+ 		{
+@@ -239,6 +239,17 @@ public:
+ 	}
+ 
+ private:
++	// Where the search for a hash starts. Util::Hasher never carries a high
++	// bit of its input down (xor and an odd multiplier), so keys that differ
++	// only in the high bits of what was hashed end in the same low bits, and
++	// the table doubled until their high bits were in reach. Mixed here, not
++	// in Hasher: the hashes themselves stay the same.
++	static inline Hash first_slot(Hash hash)
++	{
++		hash ^= hash >> 32;
++		hash *= 0x9e3779b97f4a7c15ull;
++		return hash >> 32;
++	}
+ 
+ 	inline bool compare_key(Hash masked, Hash hash) const
+ 	{
+@@ -259,7 +270,7 @@ private:
+ 	{
+ 		Hash hash_mask = values.size() - 1;
+ 		auto hash = get_hash(value);
+-		auto masked = hash & hash_mask;
++		auto masked = first_slot(hash) & hash_mask;
+ 
+ 		for (unsigned i = 0; i < load_count; i++)
+ 		{

@@ -47,6 +47,7 @@ CMakeUserPresets.json
 /user/
 /logs/
 /captures/
+/pipeline-cache.bin*
 
 # Raw captures and dumps (frames, memory, GS)
 *.ppm

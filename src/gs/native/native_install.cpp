@@ -45,6 +45,11 @@
 //   BEN10_NATIVE_SHARP=0          the game's two-line anti-flicker merge
 //                                 (both CRT circuits); unset or 1: one
 //                                 circuit, the default since 2026-12-18
+//   BEN10_NATIVE_PIPELINE_CACHE=0 no pipeline-cache.bin (the pipelines of
+//                                 earlier runs and the driver's cache of
+//                                 them, pipeline_store.h, findings/75)
+//   BEN10_NATIVE_PIPELINES_AHEAD=0  no pipelines compiled ahead of time
+//                                 while the game starts (findings/75)
 //   BEN10_NATIVE_FULL_COLOUR=1    the 16-bit display buffer keeps full
 //                                 colour (no dithering)
 //   BEN10_NATIVE_PRESENT=readback the picture is copied back to the CPU
@@ -82,6 +87,7 @@
 //   to copying pictures back, with a log line saying why.
 
 #include "gs/native/native_install.h"
+#include "diagnostics/hitch_log.h"
 #include "settings/live_settings.h"
 
 #include "host/vk_presenter.h"
@@ -93,6 +99,7 @@
 #include "ps2_runtime.h"
 #include "ThreadNaming.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/ps2_shutdown.h"
 
 #include <algorithm>
 #include <atomic>
@@ -171,6 +178,7 @@ namespace ben10::native
                     if (m_queue.size() >= kMaxQueued)
                     {
                         ++m_gameWaits;
+                        hitch_log::Scope timed(hitch_log::Cause::Renderer); // the log's [hitch] lines (findings/77)
                         m_spaceFree.wait(lock, [&] { return m_queue.size() < kMaxQueued; });
                     }
                     m_queue.push_back(std::move(job));
@@ -277,6 +285,16 @@ namespace ben10::native
                 // The window closes before enough pictures were shown: no
                 // crash, so no marker (findings/74).
                 m_trial.passed();
+                closing();
+            }
+
+            // The program ends normally (the window's presenter, then a
+            // shutdown hook for the runs without it): main() leaves with
+            // std::_Exit, so the renderer is never destroyed. Once or more.
+            void closing()
+            {
+                if (Renderer *renderer = m_renderer.load(std::memory_order_acquire))
+                    renderer->closing();
             }
 
         private:
@@ -385,6 +403,7 @@ namespace ben10::native
                 }
                 std::fprintf(stderr, "[gs-native] native renderer on %s\n", renderer->description().c_str());
                 m_sharedDevice = renderer->sharedDevice(); // the presenter checks it (decideSharing)
+                m_renderer.store(renderer.get(), std::memory_order_release); // lives until the process ends
                 m_rendererReady.store(true, std::memory_order_release);
                 m_ready.set_value(true);
 
@@ -535,6 +554,7 @@ namespace ben10::native
             bool m_gpuWanted = true;                // false: BEN10_NATIVE_PRESENT=readback or no export
             SharedDevice m_sharedDevice;            // set before m_rendererReady
             std::atomic<bool> m_rendererReady{false};
+            std::atomic<Renderer *> m_renderer{nullptr}; // for closing()
             std::atomic<int> m_gpuPath{0};          // 0 not decided yet, 1 on, -1 off
             intptr_t m_doneHandles[kSharedSlots] = {-1, -1, -1}; // Released slots' done semaphores
             SlotState m_slotState[kSharedSlots] = {SlotState::Free, SlotState::Free, SlotState::Free};
@@ -705,6 +725,12 @@ namespace ben10::native
         if (const char *readback = std::getenv("BEN10_NATIVE_READBACK"); readback && std::strcmp(readback, "async") == 0)
             options.asyncReadback = true;
         options.sixteenBitBuffers = !envFlag("BEN10_NATIVE_FULL_COLOUR");
+        // findings/75: in the working folder, beside ben10_poe.ini.
+        const char *pipelines = std::getenv("BEN10_NATIVE_PIPELINE_CACHE");
+        if (!pipelines || std::strcmp(pipelines, "0") != 0)
+            options.pipelineFile = "pipeline-cache.bin";
+        const char *ahead = std::getenv("BEN10_NATIVE_PIPELINES_AHEAD");
+        options.pipelinesAhead = !ahead || std::strcmp(ahead, "0") != 0;
 
         auto recorder = std::make_unique<Recorder>();
         auto installation = std::make_unique<Installation>(runtime, *recorder, options);
@@ -724,6 +750,7 @@ namespace ben10::native
         else if (present && std::strcmp(present, "gpu") == 0)
             g_installation->forceGpu();
         host::setSharedPictureSource(g_installation);
+        ps2_shutdown::add([] { g_installation->closing(); });
         std::fprintf(stderr,
                      "[gs-native] the native renderer is ready (decision D19): scale %s (BEN10_NATIVE_SCALE), "
                      "super-sampling %ux%u (BEN10_NATIVE_SSAA), %s (BEN10_NATIVE_SHARP), %s (BEN10_NATIVE_FULL_COLOUR)\n",

@@ -363,13 +363,78 @@ if(BEN10_PARALLEL_GS)
         SOURCE_SUBDIR  no-cmake-here) # populate only; added by hand below
     FetchContent_MakeAvailable(parallel_gs)
     # Granite at the commit paraLLEl-GS records for its submodule.
+    set(BEN10_GRANITE_COMMIT 16e7395f6a4858c1783dbf6f521f90b9d5f82ac5)
+    set(BEN10_GRANITE_DIR "${parallel_gs_SOURCE_DIR}/Granite")
+    set(BEN10_GRANITE_STAMP "${BEN10_GRANITE_DIR}/.ben10_patches_applied")
+    # A download at another commit still has our patches (below) in it. They
+    # are taken out first: FetchContent would stash them and stop when they
+    # do not fit the new commit ("Failed to unstash changes").
+    if(EXISTS "${BEN10_GRANITE_DIR}/.git")
+        execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+            WORKING_DIRECTORY "${BEN10_GRANITE_DIR}" OUTPUT_VARIABLE BEN10_GRANITE_HEAD
+            OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if(BEN10_GRANITE_HEAD AND NOT BEN10_GRANITE_HEAD STREQUAL BEN10_GRANITE_COMMIT)
+            execute_process(COMMAND "${GIT_EXECUTABLE}" checkout -- . WORKING_DIRECTORY "${BEN10_GRANITE_DIR}")
+            file(REMOVE "${BEN10_GRANITE_STAMP}")
+        endif()
+    endif()
     FetchContent_Declare(pgs_granite
         GIT_REPOSITORY https://github.com/Themaister/Granite.git
-        GIT_TAG        16e7395f6a4858c1783dbf6f521f90b9d5f82ac5
+        GIT_TAG        ${BEN10_GRANITE_COMMIT}
         GIT_SUBMODULES ""
         SOURCE_DIR     "${parallel_gs_SOURCE_DIR}/Granite"
         SOURCE_SUBDIR  no-cmake-here)
     FetchContent_MakeAvailable(pgs_granite)
+    # Our Granite fixes (patches/granite/, findings/75), applied to the
+    # download. As with PS2Recomp above, a stamp holds the SHA-256 of the set
+    # last applied; when the set changes, the files are reset and patched
+    # again. The stamp is in Granite's folder: a new download has none.
+    file(GLOB BEN10_GRANITE_PATCHES "${CMAKE_SOURCE_DIR}/patches/granite/*.patch")
+    list(SORT BEN10_GRANITE_PATCHES)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${BEN10_GRANITE_PATCHES})
+    # The commit is part of the set: with another one the download changes.
+    set(BEN10_GRANITE_SET "")
+    execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+        WORKING_DIRECTORY "${BEN10_GRANITE_DIR}" OUTPUT_VARIABLE BEN10_GRANITE_SET)
+    foreach(BEN10_PATCH IN LISTS BEN10_GRANITE_PATCHES)
+        get_filename_component(BEN10_PATCH_NAME "${BEN10_PATCH}" NAME)
+        file(SHA256 "${BEN10_PATCH}" BEN10_PATCH_HASH)
+        string(APPEND BEN10_GRANITE_SET "${BEN10_PATCH_NAME} ${BEN10_PATCH_HASH}\n")
+    endforeach()
+    string(SHA256 BEN10_GRANITE_SET_HASH "${BEN10_GRANITE_SET}")
+    set(BEN10_GRANITE_STAMP_VALUE "")
+    if(EXISTS "${BEN10_GRANITE_STAMP}")
+        file(READ "${BEN10_GRANITE_STAMP}" BEN10_GRANITE_STAMP_VALUE)
+        string(STRIP "${BEN10_GRANITE_STAMP_VALUE}" BEN10_GRANITE_STAMP_VALUE)
+    endif()
+    if(NOT BEN10_GRANITE_STAMP_VALUE STREQUAL BEN10_GRANITE_SET_HASH)
+        # Granite lies inside paraLLEl-GS's own git folder: without its .git,
+        # git would take the outer one, reset that, and skip the patches
+        # without an error.
+        execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --show-prefix
+            WORKING_DIRECTORY "${BEN10_GRANITE_DIR}"
+            RESULT_VARIABLE BEN10_GRANITE_RESULT OUTPUT_VARIABLE BEN10_GRANITE_PREFIX
+            OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if(NOT BEN10_GRANITE_RESULT EQUAL 0 OR NOT BEN10_GRANITE_PREFIX STREQUAL "")
+            message(FATAL_ERROR "Granite's download in ${BEN10_GRANITE_DIR} is damaged. Delete the build folder's _deps and configure again.")
+        endif()
+        execute_process(COMMAND "${GIT_EXECUTABLE}" checkout -- .
+            WORKING_DIRECTORY "${BEN10_GRANITE_DIR}" RESULT_VARIABLE BEN10_GRANITE_RESULT ERROR_VARIABLE BEN10_PATCH_ERROR)
+        if(NOT BEN10_GRANITE_RESULT EQUAL 0)
+            message(FATAL_ERROR "Could not reset Granite in ${BEN10_GRANITE_DIR}: ${BEN10_PATCH_ERROR}")
+        endif()
+        foreach(BEN10_PATCH IN LISTS BEN10_GRANITE_PATCHES)
+            get_filename_component(BEN10_PATCH_NAME "${BEN10_PATCH}" NAME)
+            execute_process(COMMAND "${GIT_EXECUTABLE}" apply "${BEN10_PATCH}"
+                WORKING_DIRECTORY "${BEN10_GRANITE_DIR}"
+                RESULT_VARIABLE BEN10_GRANITE_RESULT ERROR_VARIABLE BEN10_PATCH_ERROR)
+            if(NOT BEN10_GRANITE_RESULT EQUAL 0)
+                message(FATAL_ERROR "Patch ${BEN10_PATCH_NAME} did not apply to Granite: ${BEN10_PATCH_ERROR}")
+            endif()
+            message(STATUS "Granite: applied ${BEN10_PATCH_NAME}")
+        endforeach()
+        file(WRITE "${BEN10_GRANITE_STAMP}" "${BEN10_GRANITE_SET_HASH}\n")
+    endif()
     # Granite's Vulkan loader and headers, at the commits Granite records.
     FetchContent_Declare(pgs_volk
         GIT_REPOSITORY https://github.com/zeux/volk.git

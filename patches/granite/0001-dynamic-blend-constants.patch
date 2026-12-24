@@ -1,0 +1,149 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] Blend constants are dynamic state
+
+Why:
+  Granite writes the blend constants (set_blend_constants) into the pipeline
+  and into its hash. The native renderer gives the GS's FIX (ALPHA register,
+  0-255) as a blend constant, and the game fades things by stepping FIX: each
+  step was a pipeline of its own, compiled in the middle of a level. In a log
+  from Windows a 147 ms compile (081155733239f5a0) is the textured 3D state
+  with blend FIX*src + (1-FIX)*dst and FIX 122. Those pipelines were also
+  what made Granite's table of pipelines grow to hundreds of MB (0002).
+
+  The hash also left the constants out when only the ONE_MINUS_CONSTANT
+  factors use them ((0-Cs)*FIX+Cs and (0-Cd)*FIX+Cd): a second FIX value then
+  drew with the first one's pipeline, so with the wrong constant.
+
+The fix:
+  VK_DYNAMIC_STATE_BLEND_CONSTANTS (Vulkan 1.0) in every pipeline whose
+  factors read a constant, vkCmdSetBlendConstants before a draw when the
+  value changed, and no constants in the hash. The values reach the GPU
+  unchanged. device_fossilize.cpp (not built here) is not adapted.
+
+How it was found and checked: findings/75.
+diff --git a/vulkan/command_buffer.cpp b/vulkan/command_buffer.cpp
+index 9f2534d..1551f50 100644
+--- a/vulkan/command_buffer.cpp
++++ b/vulkan/command_buffer.cpp
+@@ -1020,6 +1020,18 @@ void CommandBuffer::end_render_pass()
+ 	begin_compute();
+ }
+ 
++// Whether the pipeline blends with vkCmdSetBlendConstants' values.
++static bool uses_blend_constants(const PipelineState &static_state)
++{
++	const auto is_constant = [](uint32_t factor) {
++		return factor == VK_BLEND_FACTOR_CONSTANT_COLOR || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR ||
++		       factor == VK_BLEND_FACTOR_CONSTANT_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
++	};
++	const auto &state = static_state.state;
++	return state.blend_enable && (is_constant(state.src_color_blend) || is_constant(state.dst_color_blend) ||
++	                              is_constant(state.src_alpha_blend) || is_constant(state.dst_alpha_blend));
++}
++
+ static void log_compile_time(const char *tag, Hash hash,
+                              int64_t time_ns, VkResult result,
+                              CommandBuffer::CompileMode mode)
+@@ -1292,7 +1304,7 @@ Pipeline CommandBuffer::build_graphics_pipeline(Device *device, const DeferredPi
+ 	// Dynamic state
+ 	VkPipelineDynamicStateCreateInfo dyn = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+ 	dyn.dynamicStateCount = 2;
+-	VkDynamicState states[7] = {
++	VkDynamicState states[8] = {
+ 		VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_VIEWPORT,
+ 	};
+ 	dyn.pDynamicStates = states;
+@@ -1313,6 +1325,12 @@ Pipeline CommandBuffer::build_graphics_pipeline(Device *device, const DeferredPi
+ 		dynamic_mask |= COMMAND_BUFFER_DIRTY_STENCIL_REFERENCE_BIT;
+ 	}
+ 
++	if (uses_blend_constants(compile.static_state))
++	{
++		states[dyn.dynamicStateCount++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
++		dynamic_mask |= COMMAND_BUFFER_DIRTY_BLEND_CONSTANTS_BIT;
++	}
++
+ 	// Blend state
+ 	VkPipelineColorBlendAttachmentState blend_attachments[VULKAN_NUM_ATTACHMENTS];
+ 	VkPipelineColorBlendStateCreateInfo blend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+@@ -1699,19 +1717,7 @@ void CommandBuffer::update_hash_graphics_pipeline(DeferredPipelineCompile &compi
+ 	h.u64(compile.layout->get_hash());
+ 	h.data(compile.static_state.words, sizeof(compile.static_state.words));
+ 
+-	if (compile.static_state.state.blend_enable)
+-	{
+-		const auto needs_blend_constant = [](VkBlendFactor factor) {
+-			return factor == VK_BLEND_FACTOR_CONSTANT_COLOR || factor == VK_BLEND_FACTOR_CONSTANT_ALPHA;
+-		};
+-		bool b0 = needs_blend_constant(static_cast<VkBlendFactor>(compile.static_state.state.src_color_blend));
+-		bool b1 = needs_blend_constant(static_cast<VkBlendFactor>(compile.static_state.state.src_alpha_blend));
+-		bool b2 = needs_blend_constant(static_cast<VkBlendFactor>(compile.static_state.state.dst_color_blend));
+-		bool b3 = needs_blend_constant(static_cast<VkBlendFactor>(compile.static_state.state.dst_alpha_blend));
+-		if (b0 || b1 || b2 || b3)
+-			h.data(reinterpret_cast<const uint32_t *>(compile.potential_static_state.blend_constants),
+-			       sizeof(compile.potential_static_state.blend_constants));
+-	}
++	// The blend constants are dynamic state (uses_blend_constants), not part of the pipeline.
+ 
+ 	// Spec constants.
+ 	uint32_t combined_spec_constant = layout.combined_spec_constant_mask;
+@@ -1917,6 +1923,8 @@ VkPipeline CommandBuffer::flush_render_state(bool synchronous)
+ 
+ 	if (pipeline_state.static_state.state.depth_bias_enable && get_and_clear(COMMAND_BUFFER_DIRTY_DEPTH_BIAS_BIT))
+ 		table.vkCmdSetDepthBias(cmd, dynamic_state.depth_bias_constant, 0.0f, dynamic_state.depth_bias_slope);
++	if (uses_blend_constants(pipeline_state.static_state) && get_and_clear(COMMAND_BUFFER_DIRTY_BLEND_CONSTANTS_BIT))
++		table.vkCmdSetBlendConstants(cmd, pipeline_state.potential_static_state.blend_constants);
+ 	if (pipeline_state.static_state.state.stencil_test && get_and_clear(COMMAND_BUFFER_DIRTY_STENCIL_REFERENCE_BIT))
+ 	{
+ 		table.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, dynamic_state.front_compare_mask);
+@@ -4361,7 +4369,7 @@ void CommandBuffer::restore_state(const CommandBufferSavedState &state)
+ 		if (memcmp(&state.potential_static_state, &potential_static_state, sizeof(potential_static_state)) != 0)
+ 		{
+ 			memcpy(&potential_static_state, &state.potential_static_state, sizeof(potential_static_state));
+-			set_dirty(COMMAND_BUFFER_DIRTY_STATIC_STATE_BIT);
++			set_dirty(COMMAND_BUFFER_DIRTY_STATIC_STATE_BIT | COMMAND_BUFFER_DIRTY_BLEND_CONSTANTS_BIT);
+ 		}
+ 
+ 		if (memcmp(&state.dynamic_state, &dynamic_state, sizeof(dynamic_state)) != 0)
+diff --git a/vulkan/command_buffer.hpp b/vulkan/command_buffer.hpp
+index 4c631f9..a835c98 100644
+--- a/vulkan/command_buffer.hpp
++++ b/vulkan/command_buffer.hpp
+@@ -123,9 +123,12 @@ enum CommandBufferDirtyBits
+ 
+ 	COMMAND_BUFFER_DIRTY_PUSH_CONSTANTS_BIT = 1 << 7,
+ 
++	COMMAND_BUFFER_DIRTY_BLEND_CONSTANTS_BIT = 1 << 8,
++
+ 	COMMAND_BUFFER_DYNAMIC_BITS = COMMAND_BUFFER_DIRTY_VIEWPORT_BIT | COMMAND_BUFFER_DIRTY_SCISSOR_BIT |
+ 	                              COMMAND_BUFFER_DIRTY_DEPTH_BIAS_BIT |
+-	                              COMMAND_BUFFER_DIRTY_STENCIL_REFERENCE_BIT
++	                              COMMAND_BUFFER_DIRTY_STENCIL_REFERENCE_BIT |
++	                              COMMAND_BUFFER_DIRTY_BLEND_CONSTANTS_BIT
+ };
+ using CommandBufferDirtyFlags = uint32_t;
+ 
+@@ -706,12 +709,19 @@ public:
+ 		SET_STATIC_STATE(cull_mode);
+ 	}
+ 
++	// Dynamic state in every pipeline whose blend factors read it, so that a
++	// new value is a command, not a new pipeline.
+ 	inline void set_blend_constants(const float blend_constants[4])
+ 	{
+-		SET_POTENTIALLY_STATIC_STATE(blend_constants[0]);
+-		SET_POTENTIALLY_STATIC_STATE(blend_constants[1]);
+-		SET_POTENTIALLY_STATIC_STATE(blend_constants[2]);
+-		SET_POTENTIALLY_STATIC_STATE(blend_constants[3]);
++		auto &constants = pipeline_state.potential_static_state.blend_constants;
++		for (unsigned i = 0; i < 4; i++)
++		{
++			if (constants[i] != blend_constants[i])
++			{
++				constants[i] = blend_constants[i];
++				set_dirty(COMMAND_BUFFER_DIRTY_BLEND_CONSTANTS_BIT);
++			}
++		}
+ 	}
+ 
+ 	inline void set_specialization_constant_mask(uint32_t spec_constant_mask)

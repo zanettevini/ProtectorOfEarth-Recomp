@@ -29,6 +29,9 @@
 
 #include "gs/native/native_renderer.h"
 
+#include "diagnostics/hitch_log.h"
+#include "gs/native/pipeline_store.h"
+
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_memory.h"
 
@@ -47,13 +50,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ben10::native
@@ -497,6 +504,455 @@ namespace ben10::native
             return hash;
         }
 
+        // The primitives' vertex layout (prim.vert).
+        void setVertexFormat(Vulkan::CommandBuffer &cmd)
+        {
+            cmd.set_vertex_attrib(0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, x));
+            cmd.set_vertex_attrib(1, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, depth));
+            cmd.set_vertex_attrib(2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, rgba));
+            cmd.set_vertex_attrib(3, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, s));
+            cmd.set_vertex_attrib(4, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, u));
+        }
+
+        // A primitive's pipeline state in two halves: what every draw with
+        // the program shares, then the key's part. Draws and the pipelines
+        // compiled ahead both go through here, so a key always means the
+        // same pipeline.
+        void setBaseState(Vulkan::CommandBuffer &cmd, Vulkan::Program *program)
+        {
+            cmd.set_opaque_state();
+            cmd.set_cull_mode(VK_CULL_MODE_NONE);
+            cmd.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+            cmd.set_program(program);
+            setVertexFormat(cmd);
+        }
+        void setKeyState(Vulkan::CommandBuffer &cmd, const PipelineKey &key)
+        {
+            cmd.set_depth_test(key.depthTest, key.depthWrite);
+            cmd.set_depth_compare(static_cast<VkCompareOp>(key.depthCompare));
+            cmd.set_blend_enable(key.blend);
+            // Alpha is written as As, unblended (the GS writes the source
+            // alpha). Without blending too: Granite's hash takes the factors
+            // either way, and a draw's first pass (alpha test) must not
+            // leave its own for the second.
+            cmd.set_blend_factors(static_cast<VkBlendFactor>(key.src), key.blend ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO,
+                                  static_cast<VkBlendFactor>(key.dst), VK_BLEND_FACTOR_ZERO);
+            cmd.set_blend_op(static_cast<VkBlendOp>(key.op), VK_BLEND_OP_ADD);
+            cmd.set_color_write_mask(key.writeMask);
+        }
+
+        double steadySeconds()
+        {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+
+        // Pipelines compiled before a draw needs them, and the pipeline file
+        // (pipeline_store.h, findings/75). Its thread compiles the states of
+        // the file and then the common ones while the game starts, then
+        // writes the file a few seconds after new states were drawn. The
+        // renderer never waits for it: a draw whose pipeline is not there
+        // yet compiles it itself, as before.
+        class PipelineKeeper
+        {
+        public:
+            ~PipelineKeeper() { stop(); }
+
+            // Before the first command buffer: they take the device's
+            // pipeline cache with them. `file` empty: no file.
+            void openFile(Vulkan::Device &device, const std::string &file)
+            {
+                m_device = &device;
+                if (file.empty())
+                    return;
+                const VkPhysicalDeviceProperties &gpu = device.get_gpu_properties();
+                const uint32_t ids[3] = {gpu.vendorID, gpu.deviceID, gpu.driverVersion};
+                m_deviceTag = fnv1a(ids, sizeof(ids));
+                m_deviceTag = fnv1a(gpu.pipelineCacheUUID, sizeof(gpu.pipelineCacheUUID), m_deviceTag);
+                m_deviceTag = fnv1a(kPrimVert, sizeof(kPrimVert), m_deviceTag);
+                m_deviceTag = fnv1a(kPrimFrag, sizeof(kPrimFrag), m_deviceTag);
+                m_deviceTag = fnv1a(kPrimFragTextured, sizeof(kPrimFragTextured), m_deviceTag);
+                m_deviceTag = fnv1a(kPresentVert, sizeof(kPresentVert), m_deviceTag);
+                m_deviceTag = fnv1a(kPresentFrag, sizeof(kPresentFrag), m_deviceTag);
+                m_file = std::make_unique<PipelineFile>(file);
+                m_trial = std::make_unique<PipelineTrial>(file + ".starting");
+                PipelineFile::Contents contents;
+                m_fileThere = m_file->read(m_deviceTag, contents);
+                m_fileKeys = std::move(contents.keys);
+                m_driverData = std::move(contents.driverData);
+                m_verdict = m_trial->start(m_deviceTag, !m_driverData.empty());
+                // The driver checks its data too (Granite: the cache's UUID
+                // and a hash); data it does not want gives an empty cache.
+                const bool use = m_verdict == PipelineTrial::Verdict::Everything;
+                m_driverBytes = use ? m_driverData.size() : 0u;
+                m_haveCache = (use && device.init_pipeline_cache(m_driverData.data(), m_driverData.size())) ||
+                              device.init_pipeline_cache(nullptr, 0);
+                if (!m_haveCache)
+                    std::fprintf(stderr, "[gs-native] no pipeline cache from this driver\n");
+            }
+
+            // `ahead` false: nothing is compiled ahead (the file is still kept).
+            void start(Vulkan::Program *program, Vulkan::Program *programTextured, bool ahead)
+            {
+                m_keysRead = m_fileKeys.size();
+                if (m_verdict == PipelineTrial::Verdict::Nothing || m_verdict == PipelineTrial::Verdict::OtherCopy)
+                    ahead = false;
+                if (m_verdict == PipelineTrial::Verdict::Nothing)
+                    std::fprintf(stderr, "[gs-native] pipelines: the last %u runs stopped while they were being made: none "
+                                         "ahead of time until the driver changes. Delete %s to try again\n",
+                                 PipelineTrial::kStoppedRuns, m_trial->name().c_str());
+                else if (m_verdict == PipelineTrial::Verdict::OtherCopy)
+                    std::fprintf(stderr, "[gs-native] pipelines: none ahead of time in this run (another copy of the game "
+                                         "is starting, or one stopped seconds ago while making them)\n");
+                else if (m_verdict == PipelineTrial::Verdict::NoDriverData)
+                    std::fprintf(stderr, "[gs-native] pipelines: the last run stopped while they were being made: this "
+                                         "time without the driver's cache in %s\n",
+                                 m_file->name().c_str());
+                else if (m_verdict == PipelineTrial::Verdict::NeverDriverData)
+                    std::fprintf(stderr, "[gs-native] pipelines: without a driver's cache until the driver changes (%u runs "
+                                         "stopped while it was read). Delete %s to try again\n",
+                                 PipelineTrial::kStoppedRuns, m_trial->name().c_str());
+                if (ahead)
+                    describe(program, programTextured);
+                m_known.insert(m_fileKeys.begin(), m_fileKeys.end());
+                for (const Ahead &a : m_ahead)
+                    m_covered.insert(a.key);
+                if (m_file || !m_ahead.empty())
+                    m_thread = std::thread([this] { run(); });
+            }
+
+            // The renderer goes away (tools; the game's never does).
+            void stop()
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m_lock);
+                    m_quit = true;
+                }
+                m_wake.notify_all();
+                if (m_thread.joinable())
+                {
+                    m_thread.join();
+                    write(true);
+                }
+                closing();
+            }
+
+            // The game is being closed normally: any thread, once or more.
+            // The program ends soon and may end in the middle of a
+            // compilation, so nobody waits for the thread: it finds the file
+            // closed when it gets there. Waits at most for a write of the
+            // file in progress. New states are saved with the driver data
+            // the file had.
+            void closing()
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m_lock);
+                    m_quit = true;
+                }
+                m_wake.notify_all();
+                std::lock_guard<std::mutex> lock(m_fileLock);
+                if (!m_file || m_closed)
+                    return;
+                m_trial->finish(false); // nothing when the thread got through
+                takeNewKeys();
+                if (m_unsaved)
+                    writeFile();
+                m_closed = true;
+            }
+
+            // The renderer's thread, before each draw: true when no draw
+            // used this pipeline before.
+            bool drawing(uint32_t key)
+            {
+                uint32_t &recent = m_recent[(key * 0x9E3779B1u) >> 24];
+                if (recent == key + 1u)
+                    return false;
+                recent = key + 1u;
+                if (!m_drawn.insert(key).second)
+                    return false;
+                std::lock_guard<std::mutex> lock(m_lock);
+                m_taken.insert(key); // the thread below need not compile it any more
+                m_newKeys.push_back(key);
+                return true;
+            }
+
+            // The first draw with a key took this long: most of it is the
+            // driver, when the pipeline was not there.
+            void firstDraw(uint32_t key, double milliseconds)
+            {
+                if (milliseconds < 4.0 || m_slowLogged >= 32u)
+                    return;
+                ++m_slowLogged;
+                std::fprintf(stderr, "[gs-native] pipeline made while drawing: %.1f ms (%s; key %07x)\n", milliseconds,
+                             PipelineKey::unpack(key).text().c_str(), key);
+            }
+
+        private:
+            struct Ahead
+            {
+                uint32_t key;
+                Vulkan::DeferredPipelineCompile state;
+            };
+
+            // The states to compile, as Granite describes a pipeline: read
+            // from a command buffer that is thrown away. No pipeline is made
+            // here.
+            void describe(Vulkan::Program *program, Vulkan::Program *programTextured)
+            {
+                std::vector<uint32_t> keys = m_fileKeys;
+                std::unordered_set<uint32_t> seen(keys.begin(), keys.end());
+                for (const uint32_t key : commonPipelines())
+                    if (seen.insert(key).second)
+                        keys.push_back(key);
+                // A pipeline depends on its targets' formats, not on their size.
+                const auto colour = m_device->create_image(
+                    Vulkan::ImageCreateInfo::render_target(16, 16, VK_FORMAT_R16G16B16A16_SFLOAT));
+                const auto depth =
+                    m_device->create_image(Vulkan::ImageCreateInfo::render_target(16, 16, VK_FORMAT_D32_SFLOAT));
+                if (!colour || !depth)
+                    return;
+                auto cmd = m_device->request_command_buffer();
+                m_ahead.reserve(keys.size());
+                for (uint32_t targets = 1; targets <= 3u; ++targets)
+                {
+                    Vulkan::RenderPassInfo rp;
+                    if (targets & 1u)
+                    {
+                        rp.num_color_attachments = 1;
+                        rp.color_attachments[0] = &colour->get_view();
+                        rp.store_attachments = 1u;
+                    }
+                    if (targets & 2u)
+                    {
+                        rp.depth_stencil = &depth->get_view();
+                        rp.op_flags = Vulkan::RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
+                    }
+                    cmd->begin_render_pass(rp);
+                    cmd->allocate_vertex_data(0, sizeof(Vertex), sizeof(Vertex)); // the vertex stride is part of the state
+                    for (size_t i = 0; i < keys.size(); ++i)
+                    {
+                        const PipelineKey key = PipelineKey::unpack(keys[i]);
+                        if ((key.colour ? 1u : 0u) + (key.depth ? 2u : 0u) != targets)
+                            continue;
+                        setBaseState(*cmd, key.textured ? programTextured : program);
+                        setKeyState(*cmd, key);
+                        Ahead ahead;
+                        ahead.key = keys[i];
+                        cmd->extract_pipeline_state(ahead.state);
+                        m_ahead.push_back(ahead);
+                    }
+                    cmd->end_render_pass();
+                }
+                m_device->submit_discard(cmd);
+                // The file's states first: this player's game draws them.
+                std::stable_partition(m_ahead.begin(), m_ahead.end(), [&](const Ahead &a) {
+                    return std::find(m_fileKeys.begin(), m_fileKeys.end(), a.key) != m_fileKeys.end();
+                });
+            }
+
+            void run()
+            {
+                vulkan_log::filterThisThread();
+                // Only for Granite's log lines: this thread records nothing.
+                Util::register_thread_index(0);
+                const double begin = steadySeconds();
+                size_t compiled = 0;
+                double longest = 0.0;
+                for (const Ahead &ahead : m_ahead)
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(m_lock);
+                        if (m_quit)
+                            break;
+                        if (!m_taken.insert(ahead.key).second)
+                            continue; // a draw needed it first
+                    }
+                    const double from = steadySeconds();
+                    Vulkan::CommandBuffer::build_graphics_pipeline(m_device, ahead.state,
+                                                                   Vulkan::CommandBuffer::CompileMode::AsyncThread);
+                    longest = std::max(longest, steadySeconds() - from);
+                    ++compiled;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(m_fileLock);
+                    bool quit = false;
+                    {
+                        std::lock_guard<std::mutex> inner(m_lock);
+                        quit = m_quit;
+                    }
+                    if (m_trial && !m_closed)
+                        m_trial->finish(!quit);
+                }
+                if (compiled != 0u)
+                    std::fprintf(stderr, "[gs-native] pipelines: %zu made ahead of time in %.0f ms (longest %.1f ms), beside "
+                                         "the game; %zu known from earlier runs, %zu KB of driver cache read\n",
+                                 compiled, (steadySeconds() - begin) * 1000.0, longest * 1000.0, m_keysRead,
+                                 m_driverBytes >> 10);
+                // The driver's cache holds something else than the file: the
+                // first run, a file made without it, or states whose
+                // pipelines it had not (an update added them to the list).
+                if (m_file)
+                    keepFile(compiled != 0u && writesDriverData() && m_device->get_pipeline_cache_size() != m_driverBytes);
+            }
+
+            // Writes the file after new states were drawn, until the end.
+            void keepFile(bool writeNow)
+            {
+                PipelineSaveRule rule;
+                if (writeNow)
+                    rule.added(steadySeconds());
+                for (;;)
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(m_fileLock);
+                        if (m_closed)
+                            return;
+                        if (takeNewKeys())
+                            rule.added(steadySeconds());
+                    }
+                    if (rule.isDue(steadySeconds()))
+                    {
+                        write(false);
+                        rule.saved();
+                    }
+                    // New keys do not wake it: it looks once a second.
+                    std::unique_lock<std::mutex> lock(m_lock);
+                    if (m_wake.wait_for(lock, std::chrono::seconds(1), [this] { return m_quit; }))
+                        return; // closing() or stop() writes what is left
+                }
+            }
+
+            // The states drawn since the last call into the file's list
+            // (m_fileLock held). True when one is not compiled at every
+            // start already.
+            bool takeNewKeys()
+            {
+                std::vector<uint32_t> keys;
+                {
+                    std::lock_guard<std::mutex> lock(m_lock);
+                    keys.swap(m_newKeys);
+                }
+                bool added = false;
+                for (const uint32_t key : keys)
+                {
+                    if (!m_known.insert(key).second || m_fileKeys.size() >= PipelineFile::kMaxKeys)
+                        continue;
+                    m_fileKeys.push_back(key);
+                    if (!m_covered.count(key))
+                        added = true;
+                    if (added || !m_fileThere)
+                        m_unsaved = true;
+                }
+                return added;
+            }
+
+            bool writesDriverData() const
+            {
+                return m_haveCache && (m_verdict == PipelineTrial::Verdict::Everything ||
+                                       m_verdict == PipelineTrial::Verdict::NoDriverData);
+            }
+
+            // The file with the driver's cache as it is now. `onlyNew`: only
+            // when it holds states the file does not.
+            void write(bool onlyNew)
+            {
+                if (!m_file)
+                    return;
+                {
+                    std::lock_guard<std::mutex> lock(m_fileLock);
+                    takeNewKeys();
+                    if (m_closed || (onlyNew && !m_unsaved))
+                        return;
+                }
+                // Not under the lock: the driver may be busy, and closing()
+                // must not wait for it.
+                std::vector<uint8_t> driverData;
+                if (writesDriverData())
+                    readDriverData(driverData);
+                std::lock_guard<std::mutex> lock(m_fileLock);
+                if (m_closed)
+                    return;
+                if (!driverData.empty())
+                    m_driverData = std::move(driverData);
+                writeFile();
+            }
+
+            // m_fileLock held. The driver data is the last that was good.
+            void writeFile()
+            {
+                PipelineFile::Contents contents;
+                contents.keys = m_fileKeys;
+                if (m_verdict != PipelineTrial::Verdict::NeverDriverData && m_verdict != PipelineTrial::Verdict::Nothing)
+                    contents.driverData = m_driverData;
+                const bool written = m_file->write(m_deviceTag, contents);
+                m_unsaved = false; // a failed write is tried again with the next new state
+                m_fileThere = m_fileThere || written;
+                bool &logged = written ? m_writeLogged : m_failureLogged;
+                if (logged)
+                    return;
+                logged = true;
+                std::fprintf(stderr, "[gs-native] pipelines: %zu states and %zu KB of driver cache %s %s\n",
+                             contents.keys.size(), contents.driverData.size() >> 10,
+                             written ? "written to" : "could not be written to", m_file->name().c_str());
+            }
+
+            // The driver's cache in Granite's wrapping (16 bytes of UUID, 8
+            // of hash, the data). Empty when it cannot be had now.
+            void readDriverData(std::vector<uint8_t> &out)
+            {
+                constexpr size_t kWrap = VK_UUID_SIZE + sizeof(Util::Hash);
+                const size_t size = m_device->get_pipeline_cache_size();
+                if (size <= kWrap || size > PipelineFile::kMaxDriverData)
+                    return;
+                out.resize(size);
+                Util::Hash stored = 0;
+                Util::Hasher hasher;
+                if (m_device->get_pipeline_cache_data(out.data(), size))
+                {
+                    // A driver may give fewer bytes than it said before; the
+                    // hash is then of those, and the file would be refused.
+                    std::memcpy(&stored, out.data() + VK_UUID_SIZE, sizeof(stored));
+                    hasher.data(out.data() + kWrap, size - kWrap);
+                    if (hasher.get() == stored)
+                        return;
+                }
+                out.clear();
+            }
+
+            Vulkan::Device *m_device = nullptr;
+            // Set before the thread starts, then only read.
+            uint64_t m_deviceTag = 0;
+            size_t m_driverBytes = 0; // the file's driver data, given to the driver
+            size_t m_keysRead = 0;
+            bool m_haveCache = false;
+            PipelineTrial::Verdict m_verdict = PipelineTrial::Verdict::Everything;
+            std::vector<Ahead> m_ahead;
+            std::unordered_set<uint32_t> m_covered; // m_ahead's keys
+            std::thread m_thread;
+
+            std::mutex m_fileLock; // the file and the ones below; taken before m_lock
+            std::unique_ptr<PipelineFile> m_file; // (the pointers: set before the thread starts)
+            std::unique_ptr<PipelineTrial> m_trial;
+            std::vector<uint32_t> m_fileKeys;
+            std::unordered_set<uint32_t> m_known; // m_fileKeys as a set
+            std::vector<uint8_t> m_driverData;    // the last good one, read or written
+            bool m_fileThere = false;
+            bool m_unsaved = false; // states worth a write that the file does not hold
+            bool m_closed = false;  // the file is not touched any more
+            bool m_writeLogged = false;
+            bool m_failureLogged = false;
+
+            std::mutex m_lock; // the four below
+            std::condition_variable m_wake;
+            bool m_quit = false;
+            std::unordered_set<uint32_t> m_taken; // compiled, or being compiled, by either thread
+            std::vector<uint32_t> m_newKeys;      // drawn for the first time in this run
+
+            // The renderer's thread only.
+            uint32_t m_recent[256] = {}; // key + 1: most draws find their key here
+            std::unordered_set<uint32_t> m_drawn;
+            uint32_t m_slowLogged = 0;
+        };
+
         // requestScale's request, taken by the renderer's next execute().
         struct ScaleRequest
         {
@@ -557,6 +1013,7 @@ namespace ben10::native
                 m_device = std::make_unique<Vulkan::Device>();
                 m_device->set_context(*m_context);
                 m_device->init_frame_contexts(3);
+                m_pipelines.openFile(*m_device, options.pipelineFile);
 
                 const Vulkan::ResourceLayout vertex = vertexLayout();
                 const Vulkan::ResourceLayout fragment = fragmentLayout(false);
@@ -581,6 +1038,7 @@ namespace ben10::native
                     error = "the native renderer's shaders did not load";
                     return false;
                 }
+                m_pipelines.start(m_program, m_programTextured, options.pipelinesAhead);
 
                 // The renderer's own copy of GS memory, written by replaying
                 // the uploads through PS2Recomp's CPU backend (its swizzling).
@@ -619,6 +1077,7 @@ namespace ben10::native
 
             ~GraniteRenderer() override
             {
+                m_pipelines.stop();
                 if (m_device)
                     m_device->wait_idle();
                 m_surfaces.clear();
@@ -626,6 +1085,8 @@ namespace ben10::native
             }
 
             std::string description() const override { return m_description; }
+
+            void closing() override { m_pipelines.closing(); }
 
             // Another scale from now on (tools: BEN10_NATIVE_SCALE_FROM; the
             // PC Settings menu: requestScale); the surfaces start again from
@@ -762,7 +1223,10 @@ namespace ben10::native
                 else
                     m_device->submit(m_cmd);
                 m_cmd.reset();
-                m_device->next_frame_context();
+                {
+                    hitch_log::Scope timed(hitch_log::Cause::GpuWait); // the log's [hitch] lines (findings/77)
+                    m_device->next_frame_context();
+                }
                 evictUnused();
             }
 
@@ -1955,15 +2419,6 @@ namespace ben10::native
                 return b;
             }
 
-            void setVertexFormat()
-            {
-                m_cmd->set_vertex_attrib(0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, x));
-                m_cmd->set_vertex_attrib(1, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, depth));
-                m_cmd->set_vertex_attrib(2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, rgba));
-                m_cmd->set_vertex_attrib(3, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, s));
-                m_cmd->set_vertex_attrib(4, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, u));
-            }
-
             // Uploads `count` vertices and draws them; `depthFromColour`
             // replaces each vertex's depth by its colour read as a depth
             // value of format `zpsm` (colour drawn at a depth buffer's
@@ -1995,7 +2450,28 @@ namespace ben10::native
                         dst[i].depth = static_cast<float>(double(z) * (1.0 / 4294967296.0));
                     }
                 }
-                m_cmd->draw(count);
+                if (m_newPipeline == 0u)
+                {
+                    m_cmd->draw(count);
+                    return;
+                }
+                const double from = steadySeconds();
+                {
+                    hitch_log::Scope timed(hitch_log::Cause::ShaderCompile); // the log's [hitch] lines (findings/77)
+                    m_cmd->draw(count);
+                }
+                m_pipelines.firstDraw(m_newPipeline - 1u, (steadySeconds() - from) * 1000.0);
+                m_newPipeline = 0u;
+            }
+
+            // The pipeline of the next emit().
+            void usePipeline(const PipelineKey &state)
+            {
+                const PipelineKey key = state.canonical();
+                setKeyState(*m_cmd, key);
+                const uint32_t packed = key.pack();
+                if (m_pipelines.drawing(packed))
+                    m_newPipeline = packed + 1u;
             }
 
             void setScissor(const DrawKey &k, uint32_t rowOffset)
@@ -2068,9 +2544,10 @@ namespace ben10::native
                     Surface *target = colour;
                     beginPass(nullptr, target);
                     prepareDraw(k, target, colourRow, false, false);
-                    m_cmd->set_depth_test(true, true);
-                    m_cmd->set_depth_compare(VK_COMPARE_OP_ALWAYS);
-                    m_cmd->set_color_write_mask(0u);
+                    PipelineKey clear;
+                    clear.colour = false;
+                    clear.depth = clear.depthTest = clear.depthWrite = true;
+                    usePipeline(clear);
                     pushFlags(0u, 0.0f);
                     emit(vertices, c.count, true, target->psm);
                     // The draw's own depth write, if any, follows below
@@ -2192,18 +2669,23 @@ namespace ben10::native
                 }
 
                 // Pipeline state: depth, blend, colour mask.
-                m_cmd->set_depth_test(depth != nullptr, depth != nullptr && depthWrite);
+                PipelineKey key;
+                key.textured = k.tme != 0u;
+                key.colour = colour != nullptr;
+                key.depth = key.depthTest = depth != nullptr;
+                key.depthWrite = depthWrite;
                 static const VkCompareOp kZtst[4] = {VK_COMPARE_OP_NEVER, VK_COMPARE_OP_ALWAYS,
                                                      VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_GREATER};
-                m_cmd->set_depth_compare(depthTest ? kZtst[ztst] : VK_COMPARE_OP_ALWAYS);
+                key.depthCompare = static_cast<uint8_t>(depthTest ? kZtst[ztst] : VK_COMPARE_OP_ALWAYS);
                 const BlendSetup b = blend(k);
-                m_cmd->set_blend_enable(b.enable);
+                key.blend = b.enable;
+                key.src = static_cast<uint8_t>(b.src);
+                key.dst = static_cast<uint8_t>(b.dst);
+                key.op = static_cast<uint8_t>(b.op);
                 if (b.enable)
                 {
-                    // Alpha is written as As, unblended (the GS writes the
-                    // source alpha).
-                    m_cmd->set_blend_factors(b.src, VK_BLEND_FACTOR_ONE, b.dst, VK_BLEND_FACTOR_ZERO);
-                    m_cmd->set_blend_op(b.op, VK_BLEND_OP_ADD);
+                    // FIX: a command, not part of the pipeline
+                    // (patches/granite/0001, findings/75).
                     const float constants[4] = {b.constant, b.constant, b.constant, b.constant};
                     m_cmd->set_blend_constants(constants);
                 }
@@ -2220,7 +2702,8 @@ namespace ben10::native
                     if (k.fpsm == 0x01u)
                         mask &= ~8u;
                 }
-                m_cmd->set_color_write_mask(mask);
+                key.writeMask = static_cast<uint8_t>(mask);
+                usePipeline(key);
 
                 // Alpha test (TEST ATE/ATST/AREF/AFAIL): one draw, or two
                 // when failing pixels still write something.
@@ -2244,15 +2727,15 @@ namespace ben10::native
                 // The failing pixels: FB_ONLY writes colour without depth,
                 // ZB_ONLY depth without colour, RGB_ONLY colour without
                 // alpha or depth.
-                if (afail == 1u)
-                    m_cmd->set_depth_test(depth != nullptr, false);
-                else if (afail == 2u)
-                    m_cmd->set_color_write_mask(0u);
+                if (afail == 2u)
+                    key.writeMask = 0u;
                 else
                 {
-                    m_cmd->set_depth_test(depth != nullptr, false);
-                    m_cmd->set_color_write_mask(mask & 7u);
+                    key.depthWrite = false;
+                    if (afail == 3u)
+                        key.writeMask = static_cast<uint8_t>(mask & 7u);
                 }
+                usePipeline(key);
                 pushFlags(atstFlags | FLAG_ATST_INVERT, aref);
                 emit(vertices, c.count, false, 0u, closeGaps);
             }
@@ -2260,11 +2743,7 @@ namespace ben10::native
             void prepareDraw(const DrawKey &k, Surface *target, uint32_t rowOffset, bool textured, bool)
             {
                 target->usedLines = std::min(target->lines, std::max(target->usedLines, k.scissorY1 + 1u + rowOffset));
-                m_cmd->set_opaque_state();
-                m_cmd->set_cull_mode(VK_CULL_MODE_NONE);
-                m_cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-                m_cmd->set_program(textured ? m_programTextured : m_program);
-                setVertexFormat();
+                setBaseState(*m_cmd, textured ? m_programTextured : m_program);
                 setScissor(k, rowOffset);
                 std::memset(&m_push, 0, sizeof(m_push));
                 m_push.scale[0] = m_scaleX;
@@ -2414,6 +2893,8 @@ namespace ben10::native
             std::filesystem::file_time_type m_scaleFileStamp{}; // tools: BEN10_NATIVE_SCALE_FROM=<file>'s last change
             std::unique_ptr<Vulkan::Context> m_context;
             std::unique_ptr<Vulkan::Device> m_device;
+            PipelineKeeper m_pipelines;   // findings/75
+            uint32_t m_newPipeline = 0;   // the next emit()'s key + 1 when it is its first draw
             Vulkan::Program *m_program = nullptr;
             Vulkan::Program *m_programTextured = nullptr;
             Vulkan::Program *m_presentProgram = nullptr;

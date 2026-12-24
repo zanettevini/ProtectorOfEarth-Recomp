@@ -211,6 +211,7 @@ claiming something works that wasn't run is not (master prompt s.10).
 | `tools/analyzer/` | ELF audit, per-function call/string map, RPC call map, IRX imports/exports, VU microcode disassembler |
 | `tools/native_progress.py` | the README board and milestones |
 | `patches/ps2recomp/` | our PS2Recomp fixes |
+| `patches/granite/` | our fixes to Granite (applied to the download) |
 | `thirdparty/PS2Recomp/` | submodule: recompiler + runtime |
 | `docs/findings/` | the investigation notes |
 | `docs/PROJECT_STATUS.md`, `NEXT_TASK.md`, `DECISIONS.md`, `KNOWN_ISSUES.md` | tracking (master prompt s.9) |
