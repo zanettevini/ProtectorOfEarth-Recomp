@@ -123,13 +123,36 @@ namespace ben10::vu
         // ITOP, the state back into the context. EE thread only.
         Core *g_vu0Direct = nullptr;
 
+        // ps2_vu0::contextToState without clearing the state first: every
+        // field it leaves at 0 is set by execute() (pc, TOP, the E bit and
+        // branch fields) or at the end of the run (cycles).
+        void loadRegisters(const R5900Context *ctx, VU1State &state)
+        {
+            static_assert(sizeof(ctx->vu0_vf) == sizeof(state.vf));
+            std::memcpy(state.vf, ctx->vu0_vf, sizeof(state.vf));
+            for (uint32_t i = 0; i < 16u; ++i)
+                state.vi[i] = static_cast<int16_t>(ctx->vi[i]);
+            state.vi[0] = 0;
+            _mm_storeu_ps(state.acc, ctx->vu0_acc);
+            state.q = ctx->vu0_q;
+            state.p = ctx->vu0_p;
+            state.i = ctx->vu0_i;
+            state.r = 0x3F800000u |
+                      (static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_castps_si128(ctx->vu0_r))) & 0x007FFFFFu);
+            state.mac = ctx->vu0_mac_flags;
+            state.clip = ctx->vu0_clip_flags;
+            state.status = ctx->vu0_status;
+            state.dBitEnabled = (ctx->vu0_fbrst & (1u << 2)) != 0u;
+            state.tBitEnabled = (ctx->vu0_fbrst & (1u << 3)) != 0u;
+        }
+
         void runVu0Direct(R5900Context *ctx, uint8_t *code, uint32_t codeSize, uint8_t *data, uint32_t dataSize, GS &gs,
                           PS2Memory *memory, uint32_t startPC, uint32_t maxCycles)
         {
             if (g_vu0Direct == nullptr)
                 g_vu0Direct = new Core(Core::Unit::VU0); // lives as long as the program
             Core &core = *g_vu0Direct;
-            ps2_vu0::contextToState(ctx, core.state());
+            loadRegisters(ctx, core.state());
             core.execute(code, codeSize, data, dataSize, gs, memory, startPC, 0u, ctx->vu0_itop, maxCycles);
             ps2_vu0::stateToContext(core.state(), ctx);
         }

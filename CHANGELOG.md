@@ -10,6 +10,10 @@
   passes, and the packets they send are copied in one go. Together with
   the change above, about a third of the VU1 instructions of 0.1.0 in a
   heavy fight (findings/68). Building the game takes longer.
+- **Game thread**: calls to the VU0 (some 31,000 a frame in a heavy fight)
+  no longer clear queues that are already empty, 39% fewer instructions
+  each, and the runtime's scheduler and timers do less work per step
+  (findings/70, patch 0121).
 
 ## 0.1.1 (2026-12-23): launcher fix
 

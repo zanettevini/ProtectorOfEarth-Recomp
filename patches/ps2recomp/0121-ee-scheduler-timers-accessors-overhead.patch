@@ -1,0 +1,396 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] EE scheduler, timers and memory accessors: less work per checkpoint
+
+Why:
+  A sampling profile of the game thread in a heavy boss fight on Windows
+  (the scheduler's vector insert was already seen in findings/65 s.2)
+  showed the EE runtime's own bookkeeping, as a share of the thread's busy
+  time:
+  1. processPendingEvents 10.6% inclusive, with `operator new` at 3.9%.
+     Each pass over due deadlines, each interrupt dispatch and each kernel
+     snapshot (one per semaphore or thread call) made new vectors, and the
+     pass over posted events made a new deque.
+  2. advanceEeTimers 3.3%: every checkpoint (32 EE cycles) advanced each
+     running timer with two 64-bit divisions (findings/50 s.5, point 5).
+  3. translateAddress and inRange 1.9% and 1.8%: the code of their rare
+     throws and of the TLB search kept both from being inlined into the
+     accessors.
+
+The fix:
+  1. The vectors keep their capacity in members. A pass swaps the buffer
+     into a local and gives it back empty, so a nested pass would allocate
+     its own and never touch the outer pass's entries (no nested pass
+     exists today: only run() calls processPendingEvents, and processEvent
+     queues guest handlers without running them). The snapshot is built in
+     a second object and swapped in under the same mutex. Order of events
+     and locking are unchanged.
+  2. The cycle at which the first running timer reaches its compare value
+     or wraps is computed once; until then advanceEeTimers only adds the
+     cycles up. A register read, a register write and
+     cyclesUntilNextEeTimerInterrupt take the added cycles into account.
+     No match or wrap lies inside the added cycles, so the sum gives the
+     same COUNT, clock remainder, flags and interrupts, in the same call.
+  3. The throw of inRange and the TLB search of translateAddress are
+     functions of their own; same checks, same results, same messages.
+
+How it was tested: on Linux only. ctest --preset linux-tests: 131 of 131,
+as before. Old and new code gave the same output for: 9 random seeds of
+timer operations (8 million advances each, with register reads, writes and
+jumps around the next interrupt) followed by 6 million accessor calls
+(all sizes, all segments, TLB hits and misses, errors); 200 random runs of
+the scheduler on a simulated host clock (threads, semaphores, event flags,
+alarms, timers, interrupt handlers, posted events; every dispatch and
+snapshot compared). Instructions counted with callgrind (clang -O2 for
+the timers and accessors): a checkpoint's timer step 170 -> 12 with four
+timers running (65 -> 12 with none), read64/write64/write16/read128
+together 378 -> 222; the scheduler runs made 82% fewer heap allocations.
+Not run in the game and not measured on Windows yet.
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -451,8 +451,16 @@ private:
+ 
+     mutable std::mutex m_eventMutex;
+     std::condition_variable m_eventCv;
+-    std::deque<EeEvent> m_events;
++    std::vector<EeEvent> m_events;
+     std::vector<ScheduledEvent> m_deadlines;
++    // Empty vectors that keep their capacity between passes, so the event
++    // passes and dispatchIrq do not allocate each time. Executor thread
++    // only. A pass swaps the buffer into a local and gives it back when it
++    // is done with it: a nested pass would find an empty buffer and
++    // allocate, never the outer pass's entries.
++    std::vector<EeEvent> m_eventBuffer;
++    std::vector<ScheduledEvent> m_dueBuffer;
++    std::vector<EeIrqHandler> m_irqBuffer;
+     std::deque<GuestInvocation> m_pendingInvocations;
+     uint64_t m_eventSequence = 0;
+     uint64_t m_invocationSequence = 0;
+@@ -467,5 +475,6 @@ private:
+ 
+     mutable std::mutex m_snapshotMutex;
+     EeKernelSnapshot m_snapshot;
++    EeKernelSnapshot m_nextSnapshot; // publishSnapshot builds here (executor only), then swaps
+     uint64_t m_snapshotSequence = 0;
+ };
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -312,7 +312,19 @@ public:
+ 
+     // EE timers advance from the scheduler's emulated EE-cycle clock. The
+     // returned mask uses bits 0..3 for newly raised TIM0..TIM3 interrupts.
+-    uint32_t advanceEeTimers(uint64_t eeCycles) noexcept;
++    uint32_t advanceEeTimers(uint64_t eeCycles) noexcept
++    {
++        // Called for every few dozen EE cycles. While no running timer can
++        // reach its compare value or wrap, the cycles are only added up;
++        // reads and writes of the registers take them into account.
++        const uint64_t pending = m_eeTimerPendingCycles + eeCycles;
++        if (pending < m_eeTimerQuietCycles && !m_gifFqcShown)
++        {
++            m_eeTimerPendingCycles = pending;
++            return 0u;
++        }
++        return advanceEeTimersDue(eeCycles);
++    }
+     [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() const noexcept;
+     void resetEeTimers() noexcept;
+ 
+@@ -609,6 +621,7 @@ public:
+     void markVU0CodeModified() { m_vu0CodeGeneration.fetch_add(1, std::memory_order_relaxed); }
+     void markVU1CodeModified() { m_vu1CodeGeneration.fetch_add(1, std::memory_order_relaxed); }
+     bool isScratchpad(uint32_t address) const;
++    uint32_t translateTlbAddress(uint32_t virtualAddress) const;
+     uint8_t *mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit);
+     const uint8_t *mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit) const;
+     struct EeTimer
+@@ -620,7 +633,17 @@ public:
+         uint64_t clockRemainder = 0;
+     };
+ 
++    // The timers as of m_eeTimerPendingCycles ago. Use eeTimerNow to read
++    // one, and settleEeTimers + updateEeTimerQuietCycles around a change.
+     std::array<EeTimer, 4> m_eeTimers{};
++    uint64_t m_eeTimerPendingCycles = 0; // always < m_eeTimerQuietCycles
++    // From m_eeTimers' state, the first cycle count at which a running timer
++    // reaches its compare value or wraps (all ones: no timer runs).
++    uint64_t m_eeTimerQuietCycles = ~0ull;
++    uint32_t advanceEeTimersDue(uint64_t eeCycles) noexcept;
++    [[nodiscard]] EeTimer eeTimerNow(size_t index) const noexcept;
++    void settleEeTimers() noexcept;
++    void updateEeTimerQuietCycles() noexcept;
+     bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
+     void completeDmacChannel(uint32_t channelBase, uint32_t cause);
+     void queueCompletedDmacCause(uint32_t cause);
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1356,6 +1356,7 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
+     }
+     const auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;
+     std::vector<EeIrqHandler> matching;
++    matching.swap(m_irqBuffer);
+     for (const auto &[id, handler] : handlers)
+     {
+         (void)id;
+@@ -1379,6 +1380,8 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
+         SET_GPR_U32(&invocation.context, 31, 0u);
+         queueInvocation(std::move(invocation));
+     }
++    matching.clear();
++    matching.swap(m_irqBuffer);
+ }
+ 
+ void EeScheduler::setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress)
+@@ -1578,7 +1581,13 @@ EeKernelSnapshot EeScheduler::snapshot() const
+ 
+ void EeScheduler::publishSnapshot()
+ {
+-    EeKernelSnapshot next{};
++    // The previous snapshot's vectors are used again: this runs at every
++    // semaphore and thread call, and made three new ones each time. Readers
++    // copy m_snapshot under the mutex and never see m_nextSnapshot.
++    EeKernelSnapshot &next = m_nextSnapshot;
++    next.threads.clear();
++    next.semaphores.clear();
++    next.eventFlags.clear();
+     next.sequence = ++m_snapshotSequence;
+     next.eeCycle = m_eeCycle;
+     next.sliceEndCycle = m_sliceEndCycle;
+@@ -1637,7 +1646,7 @@ void EeScheduler::publishSnapshot()
+               { return left.id < right.id; });
+     {
+         std::lock_guard lock(m_snapshotMutex);
+-        m_snapshot = std::move(next);
++        std::swap(m_snapshot, next);
+     }
+ }
+ 
+@@ -1865,7 +1874,8 @@ void EeScheduler::processPendingEvents()
+             dispatchIrq(false, 9u + timer);
+         }
+     }
+-    std::deque<EeEvent> pending;
++    std::vector<EeEvent> pending;
++    pending.swap(m_eventBuffer);
+     {
+         std::lock_guard lock(m_eventMutex);
+         pending.swap(m_events);
+@@ -1874,6 +1884,8 @@ void EeScheduler::processPendingEvents()
+     {
+         processEvent(event);
+     }
++    pending.clear();
++    pending.swap(m_eventBuffer);
+ 
+     {
+         std::lock_guard lock(m_eventMutex);
+@@ -1928,6 +1940,7 @@ void EeScheduler::processDueDeadlines()
+                                               [this, pacedNow](const ScheduledEvent &item)
+                                               { return item.deadlineCycle <= m_eeCycle &&
+                                                        item.hostDeadline <= pacedNow; });
++            due.swap(m_dueBuffer);
+             due.insert(due.end(),
+                        std::make_move_iterator(m_deadlines.begin()),
+                        std::make_move_iterator(firstFuture));
+@@ -1977,6 +1990,8 @@ void EeScheduler::processDueDeadlines()
+             }
+             processEvent(scheduled.event);
+         }
++        due.clear();
++        due.swap(m_dueBuffer);
+     }
+ }
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -15,11 +15,18 @@
+ 
+ namespace
+ {
++    // Apart from inRange, so that the check itself is small enough to be
++    // inlined into every accessor.
++    [[noreturn]] void throwOutOfBounds(const char *op, uint32_t address)
++    {
++        throw std::runtime_error(std::string(op) + " out-of-bounds at address: 0x" + std::to_string(address));
++    }
++
+     inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
+     {
+         if (static_cast<uint64_t>(offset) + static_cast<uint64_t>(bytes) > static_cast<uint64_t>(regionSize))
+         {
+-            throw std::runtime_error(std::string(op) + " out-of-bounds at address: 0x" + std::to_string(address));
++            throwOutOfBounds(op, address);
+         }
+     }
+ 
+@@ -406,9 +413,56 @@ bool PS2Memory::initialize(size_t ramSize)
+ void PS2Memory::resetEeTimers() noexcept
+ {
+     m_eeTimers = {};
++    m_eeTimerPendingCycles = 0u;
++    updateEeTimerQuietCycles();
++}
++
++PS2Memory::EeTimer PS2Memory::eeTimerNow(size_t index) const noexcept
++{
++    EeTimer timer = m_eeTimers[index];
++    if ((timer.mode & kEeTimerModeCue) != 0u)
++    {
++        // Fewer cycles than the first compare match or wrap of any running
++        // timer (updateEeTimerQuietCycles), so COUNT only counts up. That is
++        // at most 0x10000 ticks of the slowest clock, about 1.2e9 cycles:
++        // the product fits in 64 bits.
++        const uint64_t scaled = m_eeTimerPendingCycles * kEeTimerClockHz[timer.mode & kEeTimerModeClksMask] +
++                                timer.clockRemainder;
++        timer.count = static_cast<uint32_t>(((timer.count & 0xFFFFu) + scaled / kEeClockHz) & 0xFFFFu);
++        timer.clockRemainder = scaled % kEeClockHz;
++    }
++    return timer;
++}
++
++void PS2Memory::settleEeTimers() noexcept
++{
++    for (size_t index = 0; index < m_eeTimers.size(); ++index)
++    {
++        m_eeTimers[index] = eeTimerNow(index);
++    }
++    m_eeTimerPendingCycles = 0u;
++}
++
++void PS2Memory::updateEeTimerQuietCycles() noexcept
++{
++    uint64_t nearest = std::numeric_limits<uint64_t>::max();
++    for (const EeTimer &timer : m_eeTimers)
++    {
++        if ((timer.mode & kEeTimerModeCue) == 0u)
++        {
++            continue;
++        }
++        // Every match and wrap counts, with its interrupt enabled or not:
++        // a match also restarts COUNT in ZRET mode.
++        const uint32_t count = timer.count & 0xFFFFu;
++        const uint64_t ticks = std::min<uint64_t>(ticksUntilMatch(count, timer.compare & 0xFFFFu), 0x10000ull - count);
++        const uint64_t clockHz = kEeTimerClockHz[timer.mode & kEeTimerModeClksMask];
++        nearest = std::min(nearest, (ticks * kEeClockHz - timer.clockRemainder + clockHz - 1u) / clockHz);
++    }
++    m_eeTimerQuietCycles = nearest;
+ }
+ 
+-uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
++uint32_t PS2Memory::advanceEeTimersDue(uint64_t eeCycles) noexcept
+ {
+     if (eeCycles == 0u)
+     {
+@@ -429,6 +483,17 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
+         m_gifFqcShown = false;
+     }
+ 
++    // The cycles added up so far reach no match or wrap by themselves, so
++    // advancing by the sum gives the same state and the same interrupts, in
++    // this call, as advancing by each part in turn.
++    eeCycles += m_eeTimerPendingCycles;
++    if (eeCycles < m_eeTimerQuietCycles)
++    {
++        m_eeTimerPendingCycles = eeCycles;
++        return 0u;
++    }
++    m_eeTimerPendingCycles = 0u;
++
+     uint32_t interruptMask = 0u;
+     for (size_t index = 0; index < m_eeTimers.size(); ++index)
+     {
+@@ -489,14 +554,16 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
+             interruptMask |= 1u << index;
+         }
+     }
++    updateEeTimerQuietCycles();
+     return interruptMask;
+ }
+ 
+ uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
+ {
+     uint64_t nearest = std::numeric_limits<uint64_t>::max();
+-    for (const EeTimer &timer : m_eeTimers)
++    for (size_t index = 0; index < m_eeTimers.size(); ++index)
+     {
++        const EeTimer timer = eeTimerNow(index);
+         if ((timer.mode & kEeTimerModeCue) == 0u)
+         {
+             continue;
+@@ -607,26 +674,33 @@ uint32_t PS2Memory::translateAddress(uint32_t virtualAddress)
+     // KSEG2/KSEG3 are TLB mapped.
+     if (Ps2IsKseg23Address(virtualAddress))
+     {
+-        for (const auto &entry : m_tlbEntries)
++        return translateTlbAddress(virtualAddress);
++    }
++
++    return virtualAddress;
++}
++
++// The KSEG2/KSEG3 part of translateAddress, apart from it so that the
++// common part is small enough to be inlined into the accessors.
++uint32_t PS2Memory::translateTlbAddress(uint32_t virtualAddress) const
++{
++    for (const auto &entry : m_tlbEntries)
++    {
++        if (entry.valid)
+         {
+-            if (entry.valid)
++            // PageMask uses bits [24:13]. Build an address-level mask (plus 4KB base page bits).
++            const uint32_t mask = entry.mask & 0x01FFE000u;
++            const uint32_t compareMask = ~(mask | 0xFFFu);
++            if ((virtualAddress & compareMask) == (entry.vpn & compareMask))
+             {
+-                // PageMask uses bits [24:13]. Build an address-level mask (plus 4KB base page bits).
+-                const uint32_t mask = entry.mask & 0x01FFE000u;
+-                const uint32_t compareMask = ~(mask | 0xFFFu);
+-                if ((virtualAddress & compareMask) == (entry.vpn & compareMask))
+-                {
+-                    // TLB hit
+-                    const uint32_t pageOffsetMask = mask | 0xFFFu;
+-                    const uint32_t physBase = entry.pfn << 12;
+-                    return physBase | (virtualAddress & pageOffsetMask);
+-                }
++                // TLB hit
++                const uint32_t pageOffsetMask = mask | 0xFFFu;
++                const uint32_t physBase = entry.pfn << 12;
++                return physBase | (virtualAddress & pageOffsetMask);
+             }
+         }
+-        throw std::runtime_error("TLB miss for address: 0x" + std::to_string(virtualAddress));
+     }
+-
+-    return virtualAddress;
++    throw std::runtime_error("TLB miss for address: 0x" + std::to_string(virtualAddress));
+ }
+ 
+ bool PS2Memory::tlbRead(uint32_t index, uint32_t &vpn, uint32_t &pfn, uint32_t &mask, bool &valid) const
+@@ -1152,6 +1226,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+     uint32_t timerOffset = 0u;
+     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
+     {
++        settleEeTimers();
+         EeTimer &timer = m_eeTimers[timerIndex];
+         switch (timerOffset)
+         {
+@@ -1179,6 +1254,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+         default:
+             return false;
+         }
++        updateEeTimerQuietCycles();
+         return true;
+     }
+ 
+@@ -2670,7 +2746,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+     uint32_t timerOffset = 0u;
+     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
+     {
+-        const EeTimer &timer = m_eeTimers[timerIndex];
++        const EeTimer timer = eeTimerNow(timerIndex);
+         switch (timerOffset)
+         {
+         case kEeTimerCountOffset:

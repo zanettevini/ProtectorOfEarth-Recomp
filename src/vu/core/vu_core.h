@@ -392,6 +392,8 @@ private:
     uint32_t m_viValid = 0;
     uint32_t m_accValid = 0;
     uint64_t m_nextWriteSequence = 0;
+    // The last run ended its program and flushed: nothing is queued.
+    bool m_quiet = false;
     uint64_t m_efuResourceReady = 0;
     uint32_t m_workingClip = 0;
     uint32_t m_currentUpperInstruction = 0;
@@ -599,6 +601,12 @@ private:
     void recomputeFlagStickyIssued() noexcept;
     // Whether a flag entry is still not due, and the first such due cycle.
     bool flagEntryPending() const noexcept;
+    // An entry in the EFU, store or register queues (the m_*Valid masks
+    // follow the entries' valid flags).
+    bool queuesPending() const noexcept
+    {
+        return (m_efuValid | m_storeValid | m_vfValid | m_viValid | m_accValid) != 0u;
+    }
     uint64_t firstPendingFlagCycle() const noexcept;
     void queueFcset(uint32_t clip);
     void queueQ(float value, uint32_t latency, uint32_t statusDi);
@@ -616,6 +624,9 @@ private:
     void startXgkick(uint32_t qwordAddress);
 
     void resetScheduler();
+    // The same for a unit whose last program was flushed (m_quiet), without
+    // clearing the queues (execute).
+    void restartScheduler();
     void commitReadyPipelines();
     void notePipelineReady(uint64_t readyCycle) noexcept
     {

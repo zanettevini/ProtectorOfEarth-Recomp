@@ -246,6 +246,7 @@ int main(int argc, char **argv)
                 std::vector<uint8_t> code2 = workloads[i].code, data2 = workloads[i].data;
                 VU1State state{};
                 ps2_vu0::contextToState(viaUnit, state);
+                vu.reset(); // the full clear, against the direct runner's light restart (findings/70)
                 vu.state() = state;
                 vu.execute(code1.data(), 4096u, data1.data(), 4096u, gs, nullptr, workloads[i].startPC, 0u, viaUnit->vu0_itop, 4096u);
                 ps2_vu0::stateToContext(vu.state(), viaUnit);

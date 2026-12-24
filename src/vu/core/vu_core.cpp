@@ -116,6 +116,33 @@ void Core::resetScheduler()
     m_pendingHaltT = false;
 }
 
+void Core::restartScheduler()
+{
+    // The last program ended with its pipelines flushed (m_quiet): every
+    // queue is empty, so only what a new program could still see is set.
+    // - The entries' other fields are written when they are queued.
+    // - The ready cycles left in m_*Ready are at most kMaxPipelineLatency
+    //   after the last pair, so from here on they are all past, as the
+    //   zeros of resetScheduler would be. (The cycle count itself only
+    //   matters as a difference.)
+    // - m_*LatestWrite are compared with the sequence of a queued write,
+    //   and the sequence goes on counting.
+    m_cycle += kMaxPipelineLatency;
+    m_fdiv = {};
+    m_nextCommitCycle = 0;
+    m_nextEventCycle = 0;
+    m_immediatePendingUntil = 0;
+    m_flagHead = 0;
+    m_flagCount = 0;
+    m_workingClip = m_state.clip;
+    m_viBranchBackupValue = 0;
+    m_viBranchBackupReg = 0;
+    m_viBranchBackupValid = false;
+    m_stopRequested = false;
+    m_pendingHaltD = false;
+    m_pendingHaltT = false;
+}
+
 void Core::reset()
 {
     std::memset(&m_state, 0, sizeof(m_state));
@@ -123,6 +150,7 @@ void Core::reset()
     m_state.q = 1.0f;
     m_state.r = 0x3F800000u;
     m_cycle = 0;
+    m_quiet = false;
     resetScheduler();
 }
 
@@ -844,24 +872,7 @@ bool Core::pipelinesPending() const
     // until they would have committed (writeVfNow).
     if (m_cycle < m_immediatePendingUntil)
         return true;
-    for (const ScalarPipelineEntry &entry : m_efu)
-        if (entry.valid)
-            return true;
-    if (flagEntryPending())
-        return true;
-    for (const PendingStore &store : m_storePipeline)
-        if (store.valid)
-            return true;
-    for (const PendingVfWrite &write : m_vfWritePipeline)
-        if (write.valid)
-            return true;
-    for (const PendingViWrite &write : m_viWritePipeline)
-        if (write.valid)
-            return true;
-    for (const PendingAccWrite &write : m_accWritePipeline)
-        if (write.valid)
-            return true;
-    return false;
+    return flagEntryPending() || queuesPending();
 }
 
 void Core::flushPipelines()
@@ -882,6 +893,15 @@ void Core::flushPipelines()
                 if (m_cycle >= m_xgkickNextCycle)
                     xgkickEvent();
             }
+            continue;
+        }
+        if (!m_xgkick.active && !m_fdiv.valid && !queuesPending() && !m_stopRequested)
+        {
+            // Only marks are left (results already written, flags that are
+            // applied when they are read): on to the last one's cycle.
+            m_cycle = std::max(m_cycle, m_immediatePendingUntil);
+            if (flagEntryPending())
+                m_cycle = m_flagPipeline[(m_flagHead + m_flagCount - 1u) & (kMaxFlagEntries - 1u)].readyCycle;
             continue;
         }
         advanceOneCycle();
@@ -1484,7 +1504,13 @@ void Core::execute(uint8_t *vuCode, uint32_t codeSize,
                              uint32_t maxCycles)
 {
     noteStart(m_unit == Unit::VU1, startPC, m_cycle, false);
-    resetScheduler();
+    // VU0 programs are a few dozen pairs and run thousands of times a frame:
+    // clearing the queues each time cost more than the programs' own maths
+    // (findings/70). (VU0 has no EFU and no XGKICK.)
+    if (m_quiet && m_unit == Unit::VU0)
+        restartScheduler();
+    else
+        resetScheduler();
     m_state.pc = startPC & microAddressMask();
     m_state.ebit = false;
     m_state.haltAfterDelaySlot = false;
@@ -1617,6 +1643,7 @@ void Core::run(uint8_t *vuCode, uint32_t codeSize,
                          uint8_t *vuData, uint32_t dataSize,
                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
 {
+    m_quiet = false;
     m_activeVuData = vuData;
     m_activeVuDataSize = dataSize;
     m_activeGs = &gs;
@@ -1658,6 +1685,7 @@ void Core::run(uint8_t *vuCode, uint32_t codeSize,
     }
 
     const bool programEnded = frame.programEnded;
+    m_quiet = programEnded;
     if (programEnded)
     {
         flushPipelines();
