@@ -103,8 +103,18 @@ namespace ben10::audio::spu2
         int32_t value = 0;   // the current volume, -0x8000..0x7FFF
         uint32_t counter = 0;
 
+        bool sliding() const { return (reg & 0x8000u) != 0u; }
+
         void write(uint16_t value);
-        void tick(); // one 48 kHz step of a slide
+        // One 48 kHz step. A fixed volume (the usual case) has nothing to do.
+        void tick()
+        {
+            if (sliding())
+                slide();
+        }
+
+    private:
+        void slide();
     };
 
     // The ADSR envelope generator.
@@ -122,6 +132,12 @@ namespace ben10::audio::spu2
         void keyOff();
         // One 48 kHz step. Returns false when the envelope ends the voice.
         bool tick();
+        // While counter + quietStep() stays below kCounterEnd, tick() only
+        // adds quietStep() to the counter and returns true. kCounterEnd when
+        // the next tick may do more (or the phase is Stopped). Valid until
+        // the level, the phase or the ADSR registers change.
+        uint32_t quietStep() const;
+        static constexpr uint32_t kCounterEnd = 0x8000u;
     };
 
     struct Voice
@@ -238,13 +254,34 @@ namespace ben10::audio::spu2
         const Core &core(int index) const { return m_cores[index & 1]; }
 
     private:
+        // What stays the same for a voice during one mix() call: registers
+        // are only written between calls. Only the voices that have work to
+        // do get one (gatherVoices).
+        struct VoiceRun
+        {
+            int index = 0;
+            int32_t pitch = 0;       // without pitch modulation
+            bool modulated = false;  // PMON
+            bool noise = false;      // NON
+            // All ones where the voice goes into a mix (VMIX), else 0.
+            int32_t dryL = 0, dryR = 0, wetL = 0, wetR = 0;
+            uint32_t envelopeStep = 0; // Envelope::quietStep, kept current
+        };
+        struct CoreRun
+        {
+            std::array<VoiceRun, kVoicesPerCore> voices;
+            int count = 0;
+            uint32_t noiseLevel = 0, noiseAdd = 0; // from ATTR bits 8-13
+        };
+
+        void gatherVoices(Core &core, size_t frames, CoreRun &run);
         void keyOn(Core &core, int voice);
         void loadBlock(Voice &voice, uint32_t address);
         bool nextSample(Core &core, int index, int16_t &sample);
         void advance(Core &core, int index);
-        void tickNoise(Core &core);
+        void tickNoise(Core &core, const CoreRun &run);
         void popInput(Core &core, int32_t &left, int32_t &right);
-        void mixCore(int index, int32_t &dryL, int32_t &dryR, int32_t &wetL, int32_t &wetR);
+        void mixCore(int index, CoreRun &run, int32_t &dryL, int32_t &dryR, int32_t &wetL, int32_t &wetR);
         void reverbTick(int index, int32_t inL, int32_t inR, int32_t &outL, int32_t &outR);
         int16_t readWord(uint32_t word) const;
         void writeWord(uint32_t word, int32_t value);

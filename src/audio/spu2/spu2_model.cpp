@@ -9,6 +9,8 @@
 //      the voice's position; every whole step consumes one source sample,
 //      decoding the next ADPCM block when one is used up and following the
 //      block's loop flags.
+// A stopped voice with fixed volumes has none of that to do and is left out
+// for the whole mix() call (gatherVoices, findings/72).
 // Then the voices are summed into each core's dry and wet mixes (the VMIX
 // switches), each core's wet mix goes through its reverb (reverbTick) and
 // comes back scaled by EVOL, core 0's output goes through its master volume
@@ -67,6 +69,10 @@ namespace ben10::audio::spu2
             return inc;
         }
 
+        // How much each noise clock step (ATTR bits 8-9) adds; the last entry
+        // is the wrap (PCSX2 Mixer.cpp UpdateNoise).
+        constexpr uint16_t kNoiseFreqAdd[5] = {0, 84, 140, 180, 210};
+
         // Reverb resampling (PCSX2 ReverbResample.cpp): the reverb runs at
         // half rate, left on even ticks and right on odd ones. Its input goes
         // through a 39-tap half-band low-pass first; its output (one channel
@@ -123,10 +129,8 @@ namespace ben10::audio::spu2
             value = static_cast<int16_t>(static_cast<uint16_t>(newValue << 1));
     }
 
-    void VolumeSlide::tick()
+    void VolumeSlide::slide()
     {
-        if ((reg & 0x8000u) == 0u)
-            return;
         // Bits: 0-1 step, 2-6 shift, 12 phase (negative), 13 decrease, 14 exponential.
         const int step = reg & 3;
         const int shift = (reg >> 2) & 0x1F;
@@ -179,43 +183,69 @@ namespace ben10::audio::spu2
         }
     }
 
+    namespace
+    {
+        // The rate of the envelope's phase, and the level that ends the phase
+        // (Sustain has none). Not for Stopped.
+        Rate envelopeRate(const Envelope &env, int32_t &target)
+        {
+            const uint16_t adsr1 = env.adsr1, adsr2 = env.adsr2;
+            target = 0;
+            switch (env.phase)
+            {
+            case Envelope::Phase::Attack:
+                // ADSR1 bit 15 exponential, bits 10-14 shift, bits 8-9 step (7 - n).
+                target = 0x7FFF;
+                return {false, ((adsr1 >> 15) & 1) != 0, (adsr1 >> 10) & 0x1F, 7 - ((adsr1 >> 8) & 3)};
+            case Envelope::Phase::Decay:
+                // ADSR1 bits 4-7 shift; always exponential, step -8; down to the
+                // sustain level (bits 0-3 + 1) * 0x800.
+                target = ((adsr1 & 0x0F) + 1) << 11;
+                return {true, true, (adsr1 >> 4) & 0x0F, -8};
+            case Envelope::Phase::Sustain:
+            {
+                // ADSR2 bit 15 exponential, bit 14 decrease, bits 8-12 shift, bits 6-7 step.
+                const bool decrease = ((adsr2 >> 14) & 1) != 0;
+                const int step = 7 - ((adsr2 >> 6) & 3);
+                return {decrease, ((adsr2 >> 15) & 1) != 0, (adsr2 >> 8) & 0x1F, decrease ? ~step : step};
+            }
+            case Envelope::Phase::Release:
+            default:
+                // ADSR2 bit 5 exponential, bits 0-4 shift, step -8.
+                return {true, ((adsr2 >> 5) & 1) != 0, adsr2 & 0x1F, -8};
+            }
+        }
+
+        bool reached(const Rate &rate, int32_t level, int32_t target)
+        {
+            return rate.decrease ? level <= target : level >= target;
+        }
+    }
+
+    uint32_t Envelope::quietStep() const
+    {
+        if (phase == Phase::Stopped)
+            return kCounterEnd;
+        int32_t target = 0;
+        const Rate rate = envelopeRate(*this, target);
+        // tick() ends the phase (or the voice) also when the level did not
+        // move, so a level that is already there is not quiet.
+        if (phase == Phase::Sustain ? level == 0 : reached(rate, level, target))
+            return kCounterEnd;
+        return std::max<uint32_t>(1u, counterStep(rate, level));
+    }
+
     bool Envelope::tick()
     {
-        Rate rate{};
-        int32_t target = 0;
-        switch (phase)
-        {
-        case Phase::Stopped:
+        if (phase == Phase::Stopped)
             return false;
-        case Phase::Attack:
-            // ADSR1 bit 15 exponential, bits 10-14 shift, bits 8-9 step (7 - n).
-            rate = {false, ((adsr1 >> 15) & 1) != 0, (adsr1 >> 10) & 0x1F, 7 - ((adsr1 >> 8) & 3)};
-            target = 0x7FFF;
-            break;
-        case Phase::Decay:
-            // ADSR1 bits 4-7 shift; always exponential, step -8; down to the
-            // sustain level (bits 0-3 + 1) * 0x800.
-            rate = {true, true, (adsr1 >> 4) & 0x0F, -8};
-            target = ((adsr1 & 0x0F) + 1) << 11;
-            break;
-        case Phase::Sustain:
-        {
-            // ADSR2 bit 15 exponential, bit 14 decrease, bits 8-12 shift, bits 6-7 step.
-            const bool decrease = ((adsr2 >> 14) & 1) != 0;
-            const int step = 7 - ((adsr2 >> 6) & 3);
-            rate = {decrease, ((adsr2 >> 15) & 1) != 0, (adsr2 >> 8) & 0x1F, decrease ? ~step : step};
-            break;
-        }
-        case Phase::Release:
-            // ADSR2 bit 5 exponential, bits 0-4 shift, step -8.
-            rate = {true, ((adsr2 >> 5) & 1) != 0, adsr2 & 0x1F, -8};
-            break;
-        }
+        int32_t target = 0;
+        const Rate rate = envelopeRate(*this, target);
 
         const uint32_t inc = std::max<uint32_t>(1u, counterStep(rate, level));
         const int32_t delta = levelStep(rate, level);
         counter += inc;
-        if (counter >= 0x8000u)
+        if (counter >= kCounterEnd)
         {
             counter = 0;
             level = std::clamp<int32_t>(level + delta, 0, 0x7FFF);
@@ -225,7 +255,7 @@ namespace ben10::audio::spu2
         // ends the voice.
         if (phase == Phase::Sustain)
             return level != 0;
-        if ((!rate.decrease && level >= target) || (rate.decrease && level <= target))
+        if (reached(rate, level, target))
         {
             if (phase == Phase::Release)
             {
@@ -328,10 +358,15 @@ namespace ben10::audio::spu2
         const ReverbRegs &r = c.reverb;
         const uint32_t start = c.esaWords & 0x3FFFFFu;
         const uint64_t size = static_cast<uint64_t>(c.eeaWords | 0xFFFFu) - start + 1u;
+        const int64_t now = static_cast<int64_t>((m_tick >> 1) % size);
         auto at = [&](int64_t offset) -> uint32_t {
-            int64_t x = (static_cast<int64_t>(m_tick >> 1) + offset) % static_cast<int64_t>(size);
-            if (x < 0)
-                x += static_cast<int64_t>(size);
+            int64_t x = now + offset;
+            if (x < 0 || x >= static_cast<int64_t>(size)) // around the end: divide only then
+            {
+                x %= static_cast<int64_t>(size);
+                if (x < 0)
+                    x += static_cast<int64_t>(size);
+            }
             return static_cast<uint32_t>((static_cast<uint64_t>(x) + start) & 0xFFFFFu);
         };
         auto off = [](uint32_t v) { return static_cast<int64_t>(v); };
@@ -622,51 +657,92 @@ namespace ben10::audio::spu2
         v.window[0] = v.window[1];
         v.window[1] = v.window[2];
         v.window[2] = v.window[3];
+        // Inside a block (27 of 28 times) there are no flags to follow.
+        if (v.sampleInBlock < 28 && v.env.phase != Envelope::Phase::Stopped)
+        {
+            v.window[3] = v.decoded[v.sampleInBlock++];
+            return;
+        }
         int16_t sample = 0;
         v.window[3] = nextSample(core, index, sample) ? sample : 0;
     }
 
     // The noise generator (PCSX2 Mixer.cpp UpdateNoise): the core's clock
     // (ATTR bits 8-13) sets how often a 16-bit shift register steps.
-    void Model::tickNoise(Core &core)
+    void Model::tickNoise(Core &core, const CoreRun &run)
     {
         static const uint8_t kNoiseAdd[64] = {
             1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0,
             0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1};
-        static const uint16_t kFreqAdd[5] = {0, 84, 140, 180, 210};
-        const uint32_t clock = (core.attr >> 8) & 0x3Fu;
-        const uint32_t level = (0x8000u >> (clock >> 2)) << 16;
         core.noiseCount += 0x10000u;
-        core.noiseCount += kFreqAdd[clock & 3];
-        if ((core.noiseCount & 0xFFFFu) >= kFreqAdd[4])
+        core.noiseCount += run.noiseAdd;
+        if ((core.noiseCount & 0xFFFFu) >= kNoiseFreqAdd[4])
         {
             core.noiseCount += 0x10000u;
-            core.noiseCount -= kFreqAdd[clock & 3];
+            core.noiseCount -= run.noiseAdd;
         }
-        if (core.noiseCount >= level)
+        if (core.noiseCount >= run.noiseLevel)
         {
-            while (core.noiseCount >= level)
-                core.noiseCount -= level;
+            while (core.noiseCount >= run.noiseLevel)
+                core.noiseCount -= run.noiseLevel;
             core.noiseOut = static_cast<uint16_t>((core.noiseOut << 1) | kNoiseAdd[(core.noiseOut >> 10) & 63]);
         }
     }
 
-    void Model::mixCore(int index, int32_t &dryL, int32_t &dryR, int32_t &wetL, int32_t &wetR)
+    // Before a run of "frames" ticks (at least one): the voices that have
+    // work to do in it, with what stays the same during the run.
+    void Model::gatherVoices(Core &core, size_t frames, CoreRun &run)
     {
-        Core &core = m_cores[index];
-        const auto &gauss = gaussTable();
-        dryL = dryR = wetL = wetR = 0;
+        run.count = 0;
         for (int i = 0; i < kVoicesPerCore; ++i)
         {
             Voice &v = core.voices[i];
             const uint32_t bit = 1u << i;
+            // At most 0x3FFF: four source samples per tick.
+            const int32_t pitch = std::min<int32_t>(v.pitch, 0x3FFF);
+            // A stopped voice stays stopped until a key on, which comes
+            // between runs. If its volumes do not slide, all its ticks do is
+            // give 0 and move the fraction of its position (modulated: by
+            // the previous voice's output, so those stay in).
+            if (v.env.phase == Envelope::Phase::Stopped && !v.volL.sliding() && !v.volR.sliding() &&
+                (core.pmon & bit) == 0u)
+            {
+                v.out = 0;
+                v.position = (v.position + static_cast<uint32_t>(frames) * static_cast<uint32_t>(pitch)) & 0x0FFFu;
+                continue;
+            }
+            VoiceRun &r = run.voices[run.count++];
+            r.index = i;
+            r.pitch = pitch;
+            r.modulated = (core.pmon & bit) != 0u && i > 0;
+            r.noise = (core.non & bit) != 0u;
+            r.dryL = (core.vmixL & bit) ? -1 : 0;
+            r.dryR = (core.vmixR & bit) ? -1 : 0;
+            r.wetL = (core.vmixEL & bit) ? -1 : 0;
+            r.wetR = (core.vmixER & bit) ? -1 : 0;
+            r.envelopeStep = v.env.quietStep();
+        }
+        const uint32_t clock = (core.attr >> 8) & 0x3Fu;
+        run.noiseLevel = (0x8000u >> (clock >> 2)) << 16;
+        run.noiseAdd = kNoiseFreqAdd[clock & 3];
+    }
+
+    void Model::mixCore(int index, CoreRun &run, int32_t &dryL, int32_t &dryR, int32_t &wetL, int32_t &wetR)
+    {
+        Core &core = m_cores[index];
+        const auto &gauss = gaussTable();
+        int32_t sumDryL = 0, sumDryR = 0, sumWetL = 0, sumWetR = 0;
+        for (int n = 0; n < run.count; ++n)
+        {
+            VoiceRun &r = run.voices[n];
+            Voice &v = core.voices[r.index];
             v.volL.tick();
             v.volR.tick();
 
             int32_t value = 0;
             if (v.env.phase != Envelope::Phase::Stopped)
             {
-                if (core.non & bit)
+                if (r.noise)
                 {
                     value = static_cast<int16_t>(core.noiseOut);
                 }
@@ -676,26 +752,35 @@ namespace ben10::audio::spu2
                     value = ((w[0] * v.window[0]) >> 15) + ((w[1] * v.window[1]) >> 15) +
                             ((w[2] * v.window[2]) >> 15) + ((w[3] * v.window[3]) >> 15);
                 }
-                if (!v.env.tick())
+                // Most envelope ticks only count towards the next step.
+                const uint32_t counter = v.env.counter + r.envelopeStep;
+                if (counter < Envelope::kCounterEnd)
                 {
-                    v.env.phase = Envelope::Phase::Stopped;
-                    v.env.level = 0;
+                    v.env.counter = counter;
+                }
+                else
+                {
+                    if (!v.env.tick())
+                    {
+                        v.env.phase = Envelope::Phase::Stopped;
+                        v.env.level = 0;
+                    }
+                    r.envelopeStep = v.env.quietStep();
                 }
                 value = applyVolume(value, v.env.level);
                 const int32_t left = applyVolume(value, v.volL.value);
                 const int32_t right = applyVolume(value, v.volR.value);
-                if (core.vmixL & bit) dryL += left;
-                if (core.vmixR & bit) dryR += right;
-                if (core.vmixEL & bit) wetL += left;
-                if (core.vmixER & bit) wetR += right;
+                sumDryL += left & r.dryL;
+                sumDryR += right & r.dryR;
+                sumWetL += left & r.wetL;
+                sumWetR += right & r.wetR;
             }
             v.out = value;
 
             // Pitch: 0x1000 = one source sample per tick, at most 0x3FFF.
-            int32_t pitch = v.pitch;
-            if ((core.pmon & bit) && i > 0)
-                pitch = std::clamp<int32_t>((pitch * (32768 + core.voices[i - 1].out)) >> 15, 0, 0x3FFF);
-            pitch = std::min<int32_t>(pitch, 0x3FFF);
+            int32_t pitch = r.pitch;
+            if (r.modulated)
+                pitch = std::clamp<int32_t>((v.pitch * (32768 + core.voices[r.index - 1].out)) >> 15, 0, 0x3FFF);
             v.position += static_cast<uint32_t>(pitch);
             if (v.env.phase == Envelope::Phase::Stopped)
             {
@@ -705,13 +790,13 @@ namespace ben10::audio::spu2
             while (v.position >= 0x1000u)
             {
                 v.position -= 0x1000u;
-                advance(core, i);
+                advance(core, r.index);
             }
         }
-        dryL = clamp16(dryL);
-        dryR = clamp16(dryR);
-        wetL = clamp16(wetL);
-        wetR = clamp16(wetR);
+        dryL = clamp16(sumDryL);
+        dryR = clamp16(sumDryR);
+        wetL = clamp16(sumWetL);
+        wetR = clamp16(sumWetR);
     }
 
     size_t Model::pushInput(int index, const int16_t *left, const int16_t *right, size_t frames)
@@ -755,11 +840,18 @@ namespace ben10::audio::spu2
     {
         Core &core0 = m_cores[0];
         Core &core1 = m_cores[1];
+        if (frames == 0u)
+            return;
+        // Registers are only written between calls, so what they decide is
+        // worked out once here.
+        CoreRun run0, run1;
+        gatherVoices(core0, frames, run0);
+        gatherVoices(core1, frames, run1);
         for (size_t f = 0; f < frames; ++f)
         {
             int32_t dry[2][2], wet[2][2];
-            mixCore(0, dry[0][0], dry[0][1], wet[0][0], wet[0][1]);
-            mixCore(1, dry[1][0], dry[1][1], wet[1][0], wet[1][1]);
+            mixCore(0, run0, dry[0][0], dry[0][1], wet[0][0], wet[0][1]);
+            mixCore(1, run1, dry[1][0], dry[1][1], wet[1][0], wet[1][1]);
 
             // The PCM input of each core, through its BVOL.
             int32_t in[2][2];
@@ -776,7 +868,7 @@ namespace ben10::audio::spu2
             // 0x8/0x4 and 0x2/0x1 the external input (core 1 only).
             core0.mvolL.tick();
             core0.mvolR.tick();
-            tickNoise(core0);
+            tickNoise(core0, run0);
             const uint16_t mmix0 = core0.mmix & 0x0FF0u;
             int32_t rev0L = 0, rev0R = 0;
             reverbTick(0, ((mmix0 & 0x200u) ? wet[0][0] : 0) + ((mmix0 & 0x20u) ? in[0][0] : 0),
@@ -794,7 +886,7 @@ namespace ben10::audio::spu2
 
             core1.mvolL.tick();
             core1.mvolR.tick();
-            tickNoise(core1);
+            tickNoise(core1, run1);
             const uint16_t mmix1 = core1.mmix;
             int32_t rev1L = 0, rev1R = 0;
             reverbTick(1, ((mmix1 & 0x200u) ? wet[1][0] : 0) + ((mmix1 & 0x20u) ? in[1][0] : 0) + ((mmix1 & 0x2u) ? extL : 0),

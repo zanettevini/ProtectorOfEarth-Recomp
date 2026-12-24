@@ -1,0 +1,332 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] IOP: no scheduler pass while nothing is due
+
+Why:
+  In a sampling profile of the game thread in a heavy fight on Windows,
+  IopEmulator::runEeCycles took 0.9% of the thread's busy time by itself:
+  EeScheduler::accountCycles goes through three calls in three source files
+  for every checkpoint (32 EE cycles), only to add the cycles up. Once per
+  batch (128 IOP cycles, patch 0100) IopEmulator::runCycles then looks at
+  the DMA interrupts, the callbacks, the timers and every thread, mostly
+  to find nothing to do (the native sound driver's tick, for one, comes
+  every 10 ms, some 2,900 batches apart).
+
+The fix:
+  1. The EE cycles are added up in IopSubsystem, and runEeCycles is inline.
+     The batches start at the same EE cycles and have the same length.
+     PS2Runtime::advanceIopEeCycles moves to EeScheduler.cpp, next to its
+     only caller, so the compiler can inline it there.
+  2. runCycles already worked out when the next thing is due (delayed
+     threads, DMA interrupts, callbacks, timers) while no thread is ready.
+     It now keeps that cycle (idleUntil). A batch that ends at or before it
+     only moves the clock: the loop would have serviced nothing, found no
+     thread and set the clock to the same value. The clock is never behind,
+     so whoever reads it (libsd, the RPC servers) sees the same cycle.
+     Every entry point that can change what is due forgets idleUntil
+     (module load and stop, reset, RPC, SIF command and transfer), and a
+     runCycles inside one of them, or inside another runCycles, does not
+     set it. The remaining entry points only touch IOP RAM, the allocator
+     or the disc's file table, which the idle loop does not look at.
+
+How it was tested: on Linux only. Old and new library in one program, 600
+random seeds of 400 steps each: 0 to 6 guest threads with random sequences
+of kernel, semaphore, event flag, vblank and timer calls, SPU2 DMA
+interrupts, guest and native callbacks, RPCs, SIF commands, module stop and
+load, reset, checkpoints of 32 cycles and random jumps, and EE cycles
+accounted inside the IOP's own callbacks. The same trace (every native
+call with its IOP cycle), log, instruction count and IOP RAM. The same
+comparison finds five deliberate mistakes (one cycle late, timers or DMA
+left out, entry points or nested runs not handled). PS2Recomp's four IOP
+test programs give the same results before and after (two of them already
+failed one case each). Callgrind, clang -O2, an idle IOP with three sleeping
+threads: 25.2 -> 9.1 instructions per checkpoint.
+The two changed runtime files compile; not run in the game and not measured
+on Windows yet.
+diff --git a/ps2xIOP/include/ps2x/iop/iop_subsystem.h b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+--- a/ps2xIOP/include/ps2x/iop/iop_subsystem.h
++++ b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+@@ -3,6 +3,7 @@
+ #include "ps2x/iop/iop_host.h"
+ #include "ps2x/iop/iop_types.h"
+ 
++#include <cstdint>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -27,7 +28,18 @@
+         [[nodiscard]] ModuleLoadResult loadModule(std::string_view path, const void *arguments = nullptr, uint32_t argumentSize = 0);
+         [[nodiscard]] ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments = nullptr, uint32_t argumentSize = 0);
+         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result = nullptr);
+-        void runEeCycles(uint64_t eeCycles) noexcept;
++        // Called by the EE scheduler for every few dozen EE cycles; running
++        // the IOP's scheduler pass (interrupts, callbacks, timers, the ready
++        // threads) for 4 IOP cycles at a time cost about 8% of the EE
++        // thread. The cycles are only added up until at least kEeBatchCycles
++        // are due (128 IOP cycles, about 3.5 microseconds of IOP time), the
++        // same total.
++        void runEeCycles(uint64_t eeCycles) noexcept
++        {
++            m_eeCycles += eeCycles;
++            if (m_eeCycles >= kEeBatchCycles)
++                runBatch();
++        }
+ 
+         [[nodiscard]] RpcAbi selectRpcAbi(const RpcAbiRequest &request) const;
+         [[nodiscard]] bool canBindRpc(uint32_t sid) const noexcept;
+@@ -53,7 +65,12 @@
+         [[nodiscard]] DebugSnapshot debugSnapshot() const;
+ 
+     private:
++        static constexpr uint64_t kEeCyclesPerIopCycle = 8u;
++        static constexpr uint64_t kEeBatchCycles = 128u * kEeCyclesPerIopCycle;
++        void runBatch() noexcept;
++
+         class Impl;
+         std::unique_ptr<Impl> m_impl;
++        uint64_t m_eeCycles = 0u; // not given to the IOP yet
+     };
+ }
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -377,8 +377,28 @@
+             reset();
+         }
+ 
++        // Held while anything may change what runCycles looks at (threads,
++        // timers, callbacks, DMA interrupts): runCycles itself and every
++        // entry point that runs guest or native code or queues a callback.
++        // It forgets idleUntil, and a runCycles inside another activity does
++        // not set it, so it only stands from the end of a runCycles to the
++        // next activity.
++        struct Activity
++        {
++            explicit Activity(Impl &implRef) : impl(implRef)
++            {
++                impl.idleUntil = 0u;
++                ++impl.activityDepth;
++            }
++            ~Activity() { --impl.activityDepth; }
++            Activity(const Activity &) = delete;
++            Activity &operator=(const Activity &) = delete;
++            Impl &impl;
++        };
++
+         void reset()
+         {
++            const Activity activity(*this);
+             memory.reset();
+             kernel.reset();
+             modules.clear();
+@@ -394,7 +414,6 @@
+             moduleCursor = kModuleLoadBase;
+             totalCycles = 0;
+             totalInstructions = 0;
+-            eeCycleCarry = 0;
+             activeCpu = nullptr;
+             lastError.clear();
+             servicingDmaInterrupts = false;
+@@ -834,9 +853,18 @@
+ 
+         void runCycles(uint64_t cycles) noexcept
+         {
++            const uint64_t target = totalCycles + cycles;
++            if (target <= idleUntil)
++            {
++                // The loop below would service nothing, find no ready
++                // thread and set the clock to the target.
++                totalCycles = target;
++                return;
++            }
++            const Activity activity(*this);
++            uint64_t due = 0u;
+             try
+             {
+-                const uint64_t target = totalCycles + cycles;
+                 while (totalCycles < target)
+                 {
+                     servicePendingDmaInterrupts();
+@@ -846,16 +874,17 @@
+                     IopThread *next = kernel.beginNextReady(totalCycles, &delayedWake);
+                     if (!next)
+                     {
+-                        // = kernel.nextWakeCycle(target), from the same pass
+-                        uint64_t nextWake = std::min(target, delayedWake);
++                        // = kernel.nextWakeCycle(UINT64_MAX), from the same pass
++                        due = delayedWake;
+                         for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
+-                            nextWake = std::min(nextWake, completionCycle);
++                            due = std::min(due, completionCycle);
+                         if (!pendingGuestCallbacks.empty())
+-                            nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
+-                        nextWake = timrman.nextEventCycle(nextWake);
+-                        totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
++                            due = std::min(due, pendingGuestCallbacks.begin()->first);
++                        due = timrman.nextEventCycle(due);
++                        totalCycles = std::max(totalCycles + 1u, std::min(target, due));
+                         continue;
+                     }
++                    due = 0u;
+                     const uint64_t before = totalCycles;
+                     runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
+                     kernel.endTimeslice(*next, kThreadReturnSentinel);
+@@ -866,7 +895,10 @@
+             catch (...)
+             {
+                 // Runtime scheduling must never throw through EeScheduler::accountCycles().
++                due = 0u;
+             }
++            if (activityDepth == 1u)
++                idleUntil = due;
+         }
+ 
+         ModuleLoadResult loadImage(std::string path, std::span<const uint8_t> image, const void *arguments, uint32_t argumentSize)
+@@ -1068,7 +1100,10 @@
+         uint32_t moduleCursor = kModuleLoadBase;
+         uint64_t totalCycles = 0;
+         uint64_t totalInstructions = 0;
+-        uint64_t eeCycleCarry = 0;
++        // Nothing is due before this cycle and no thread is ready, as the last
++        // runCycles found them; 0 when not known. See Activity.
++        uint64_t idleUntil = 0;
++        uint32_t activityDepth = 0u;
+         CpuState *activeCpu = nullptr;
+         std::string lastError;
+         bool servicingDmaInterrupts = false;
+@@ -1093,40 +1128,30 @@
+ 
+     ModuleLoadResult IopEmulator::loadModule(std::string_view path, const void *arguments, uint32_t argumentSize)
+     {
++        const Impl::Activity activity(*m_impl);
+         return m_impl->loadModule(path, arguments, argumentSize);
+     }
+ 
+     ModuleLoadResult IopEmulator::loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
+     {
++        const Impl::Activity activity(*m_impl);
+         return m_impl->loadModuleBuffer(guestAddress, arguments, argumentSize);
+     }
+ 
+     bool IopEmulator::stopModule(int32_t moduleId, int32_t *result)
+     {
++        const Impl::Activity activity(*m_impl);
+         return m_impl->stopModule(moduleId, result);
+     }
+ 
+-    void IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
++    void IopEmulator::runCycles(uint64_t iopCycles) noexcept
+     {
+-        // The EE scheduler accounts every few dozen EE cycles; running the
+-        // IOP's scheduler pass (interrupts, callbacks, timers, the ready
+-        // threads) for 4 IOP cycles at a time cost about 8% of the EE
+-        // thread. The IOP runs once at least kIopBatchCycles are due
+-        // (about 3.5 microseconds of IOP time), the same total.
+-        constexpr uint64_t kIopBatchCycles = 128u;
+-        const uint64_t total = m_impl->eeCycleCarry + eeCycles;
+-        if (total < kIopBatchCycles * 8u)
+-        {
+-            m_impl->eeCycleCarry = total;
+-            return;
+-        }
+-        const uint64_t iopCycles = total / 8u;
+-        m_impl->eeCycleCarry = total % 8u;
+         m_impl->runCycles(iopCycles);
+     }
+ 
+     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
+     {
++        const Impl::Activity activity(*m_impl);
+         // A native server for the SID wins over a guest module's server.
+         if (const NativeRpcHandler native = detail::findNativeRpcServer(request.sid))
+             return m_impl->handleNativeRpc(request, native);
+@@ -1142,11 +1167,13 @@
+ 
+     void IopEmulator::onSifTransfer(const SifTransfer &transfer)
+     {
++        const Impl::Activity activity(*m_impl);
+         m_impl->rpc.onSifTransfer(transfer);
+     }
+ 
+     bool IopEmulator::receiveEeCommand(uint32_t commandId, const void *packet, size_t packetSize)
+     {
++        const Impl::Activity activity(*m_impl);
+         if (NativeSifCommandHandler native = findNativeSifCommandHandler(commandId))
+         {
+             // A native module's handler (setNativeSifCommandHandler): run
+diff --git a/ps2xIOP/src/emulator/iop_emulator.h b/ps2xIOP/src/emulator/iop_emulator.h
+--- a/ps2xIOP/src/emulator/iop_emulator.h
++++ b/ps2xIOP/src/emulator/iop_emulator.h
+@@ -25,7 +25,7 @@
+         [[nodiscard]] ModuleLoadResult loadModule(std::string_view path, const void *arguments, uint32_t argumentSize);
+         [[nodiscard]] ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize);
+         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result);
+-        void runEeCycles(uint64_t eeCycles) noexcept;
++        void runCycles(uint64_t iopCycles) noexcept;
+         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
+         [[nodiscard]] bool hasRpcServer(uint32_t sid) const noexcept;
+         void onSifTransfer(const SifTransfer &transfer);
+diff --git a/ps2xIOP/src/iop_subsystem.cpp b/ps2xIOP/src/iop_subsystem.cpp
+--- a/ps2xIOP/src/iop_subsystem.cpp
++++ b/ps2xIOP/src/iop_subsystem.cpp
+@@ -112,6 +112,7 @@
+             }
+         }
+         m_impl->emulator.reset();
++        m_eeCycles = 0u;
+         m_impl->refreshServiceModuleKeys();
+         m_impl->rebuildRoutes();
+     }
+@@ -169,9 +170,11 @@
+         return true;
+     }
+ 
+-    void IopSubsystem::runEeCycles(uint64_t eeCycles) noexcept
++    void IopSubsystem::runBatch() noexcept
+     {
+-        m_impl->emulator.runEeCycles(eeCycles);
++        const uint64_t iopCycles = m_eeCycles / kEeCyclesPerIopCycle;
++        m_eeCycles %= kEeCyclesPerIopCycle;
++        m_impl->emulator.runCycles(iopCycles);
+     }
+ 
+     RpcAbi IopSubsystem::selectRpcAbi(const RpcAbiRequest &request) const
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "ps2_log.h"
+ #include "ps2_runtime_macros.h"
++#include "ps2x/iop/iop_subsystem.h"
+ 
+ #include <algorithm>
+ #include <cassert>
+@@ -482,6 +483,13 @@
+     return false;
+ }
+ 
++// Here and not in ps2_runtime.cpp so that it is inlined into accountCycles,
++// its only caller.
++void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
++{
++    m_iopSubsystem->runEeCycles(eeCycles);
++}
++
+ void EeScheduler::accountCycles(uint32_t cycles) noexcept
+ {
+     const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -648,11 +648,6 @@
+     m_iopSubsystem->onSifTransfer(transfer);
+ }
+ 
+-void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
+-{
+-    m_iopSubsystem->runEeCycles(eeCycles);
+-}
+-
+ void PS2Runtime::resetIop()
+ {
+     m_iopSubsystem->reset();

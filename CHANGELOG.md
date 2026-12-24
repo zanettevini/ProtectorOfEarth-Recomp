@@ -17,6 +17,9 @@
 - **VU0 programs** of the skinning run straight on the game CPU's
   registers with Fast VU Math: about 460 instructions a call, 2,636 in
   0.1.0 (findings/71).
+- **Sound and IOP**: the sound chip's mix skips silent voices and does per
+  call what does not change within it, and an idle IOP costs less per step;
+  the same samples come out (findings/72, patch 0122).
 
 ## 0.1.1 (2026-12-23): launcher fix
 

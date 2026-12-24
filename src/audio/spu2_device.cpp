@@ -40,6 +40,7 @@ namespace ben10::audio
         {
             std::mutex mutex; // the model
             spu2::Model model;
+            // Only spu2AdvanceTo uses these two, on the IOP's thread.
             bool clockStarted = false;
             uint64_t lastCycle = 0;
             std::vector<int16_t> scratch;
@@ -207,6 +208,10 @@ namespace ben10::audio
     void spu2AdvanceTo(uint64_t iopCycle)
     {
         Device &d = device();
+        // Every libsd call comes here first, many of them in the same IOP
+        // cycle: less than one sample since the last time, nothing to do.
+        if (d.clockStarted && iopCycle >= d.lastCycle && iopCycle - d.lastCycle < kIopCyclesPerSample)
+            return;
         size_t frames = 0;
         {
             std::lock_guard<std::mutex> lock(d.mutex);
