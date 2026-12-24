@@ -98,6 +98,8 @@ namespace ben10::frame_rate_60
     uint64_t g_measureStartWaitedNs = 0;
     const Clock::time_point g_clockZero = Clock::now();
     PaceRule g_rule;
+    constexpr double kRuleKeptSeconds = 60.0;     // a level set up sooner after the last one keeps its rule
+    double g_ruleSince = -1.0;                    // when g_rule was last started anew, seconds since g_clockZero
     uint32_t g_fallbacks = 0;
     uint32_t g_resumes = 0;
     bool g_fallback = true;                       // BEN10_60FPS_FALLBACK=0 (tests): never fall back
@@ -136,8 +138,16 @@ namespace ben10::frame_rate_60
             FAST_WRITE32(kOnTimeFrames, 0u);
             frame_counters::holdingThirty.store(true, std::memory_order_relaxed);
             if (g_fallbacks++ < 32u)
-                std::fprintf(stderr, "[60fps] %.1f VBlanks per second (game thread %.0f%% busy): 30 fps for up to %.0f s\n",
-                             rate, busy * 100.0, g_rule.holdSeconds());
+            {
+                // The share at 30 fps before this try: with the speed 60
+                // reached, how well the first predicts the second (findings/73).
+                char before[32] = "";
+                if (g_rule.triedFromBusy() >= 0.0)
+                    std::snprintf(before, sizeof(before), ", %.0f%% at 30 fps before", g_rule.triedFromBusy() * 100.0);
+                std::fprintf(stderr, "[60fps] %.1f VBlanks per second (game thread %.0f%% busy%s): 30 fps for up to %.0f s, "
+                                     "less after 2 s under %.0f%% busy\n",
+                             rate, busy * 100.0, before, g_rule.holdSeconds(), g_rule.retryBusyShare() * 100.0);
+            }
             break;
         case PaceRule::Action::Resume:
             frame_counters::holdingThirty.store(false, std::memory_order_relaxed);
@@ -205,12 +215,26 @@ namespace ben10::frame_rate_60
         if (base == 2u)
         {
             g_sixtyMode = true;
+            // The game set up a level (or the option was turned on): the hold
+            // and the failed tries of the scene before do not count for it.
+            // The Oil Derrick boss's 30 s hold went on through the map and
+            // the first 14 s of the next level (findings/73). Whether the
+            // game also comes here on a retry or a checkpoint is not known,
+            // so the rule is kept when it is younger than kRuleKeptSeconds:
+            // restarts in the middle of a heavy fight cannot add up to
+            // switching back and forth.
+            const double nowSeconds = std::chrono::duration<double>(Clock::now() - g_clockZero).count();
+            if (g_ruleSince < 0.0 || nowSeconds - g_ruleSince >= kRuleKeptSeconds)
+            {
+                g_rule = PaceRule{};
+                g_ruleSince = nowSeconds;
+            }
             FAST_WRITE32(kBaseInterval, 1u);
             const float step = 1.0f / 60.0f;
             uint32_t bits;
             std::memcpy(&bits, &step, sizeof(bits));
             FAST_WRITE32(kTimeStep, bits);
-            if (g_reported++ < 4u)
+            if (g_reported++ < 32u) // often enough to see in a log when the game does this
                 std::fprintf(stderr, "[60fps] base flip interval 2 -> 1 VBlank, logic step 1/60 s (BEN10_60FPS)\n");
         }
         else if (base != 1u)

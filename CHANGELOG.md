@@ -20,6 +20,9 @@
 - **Sound and IOP**: the sound chip's mix skips silent voices and does per
   call what does not change within it, and an idle IOP costs less per step;
   the same samples come out (findings/72, patch 0122).
+- **60 fps option**: after a fallback to 30, a lighter scene ends the wait
+  early again, and a new level does not inherit the last one's wait
+  (findings/73).
 
 ## 0.1.1 (2026-12-23): launcher fix
 
