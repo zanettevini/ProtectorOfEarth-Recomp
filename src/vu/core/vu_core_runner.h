@@ -18,6 +18,10 @@
 #include "vu/core/vu_core.h"
 
 struct R5900Context; // ps2_runtime.h
+namespace ben10::vu1_native
+{
+    struct Vu0Program; // vu/vu0_programs.h
+}
 
 namespace ben10::vu
 {
@@ -33,4 +37,11 @@ namespace ben10::vu
     // (patch 0118); also for tools (ben10_vu1_replay --vu0 --direct).
     void runVu0Program(R5900Context *ctx, uint8_t *code, uint32_t codeSize, uint8_t *data, uint32_t dataSize, GS &gs,
                        PS2Memory *memory, uint32_t startPC, uint32_t maxCycles);
+
+    // Lets the direct runner run whole VU0 programs on the EE's registers
+    // (vu/vu0_programs.h): ben10::vu1_native::findVu0Program, or nullptr.
+    using Vu0ProgramFinder = const vu1_native::Vu0Program *(*)(const uint8_t *code, uint32_t codeSize, uint32_t pc);
+    void setVu0ProgramFinder(Vu0ProgramFinder finder);
+    // How many calls ran that way.
+    uint64_t vu0ProgramRuns();
 }

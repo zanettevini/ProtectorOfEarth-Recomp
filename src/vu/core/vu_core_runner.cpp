@@ -1,8 +1,13 @@
 // vu_core_runner.cpp: see vu_core_runner.h.
 
 #include "vu/core/vu_core_runner.h"
+#include "vu/core/vu_rounding.h"
+#include "vu/vu0_programs.h"
+#include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu0_state.h"
 
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -146,11 +151,68 @@ namespace ben10::vu
             state.tBitEnabled = (ctx->vu0_fbrst & (1u << 3)) != 0u;
         }
 
+        // The program straight on the EE's registers, if the translator made
+        // it (vu/vu0_programs.h, findings/71): no VU model in between.
+        Vu0ProgramFinder g_findVu0Program = nullptr;
+        std::atomic<uint64_t> g_vu0ProgramRuns{0}; // the EE thread's; read by the log
+
+        bool runOnContext(R5900Context *ctx, const uint8_t *code, uint32_t codeSize, uint8_t *data, uint32_t dataSize,
+                          PS2Memory *memory, uint32_t startPC)
+        {
+#if BEN10_VU1_LEAN
+            // Fast VU math and the sticky Z and S bits: what the lean bodies
+            // these programs come from need (NativeLean::canEnter).
+            if (g_findVu0Program == nullptr || (ctx->vu0_status & 0xC0u) != 0xC0u || !NativeLean::fastMath())
+                return false;
+            // Found once per start address and upload of VU0 code. Other
+            // code memory (tools) has no upload count: looked up each time.
+            static std::array<const vu1_native::Vu0Program *, 512> found{};
+            static std::array<bool, 512> known{};
+            static uint64_t generation = 0;
+            const uint32_t slot = (startPC >> 3) & 511u;
+            const bool tracked = memory != nullptr && code == memory->getVU0Code();
+            if (!tracked || memory->getVU0CodeGeneration() != generation)
+            {
+                known.fill(false);
+                generation = tracked ? memory->getVU0CodeGeneration() : UINT64_MAX;
+            }
+            if (!known[slot])
+            {
+                found[slot] = g_findVu0Program(code, codeSize, slot * 8u);
+                known[slot] = true;
+            }
+            const vu1_native::Vu0Program *program = found[slot];
+            if (program == nullptr)
+                return false;
+            {
+                const VuRoundingScope rounding;
+                program->run(*ctx, data, dataSize);
+            }
+            // The rest of what ps2_vu0::stateToContext leaves.
+            ctx->vu0_r = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(
+                0x3F800000u | (static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_castps_si128(ctx->vu0_r))) & 0x007FFFFFu))));
+            ctx->vu0_clip_flags2 = ctx->vu0_clip_flags;
+            ctx->vu0_pc = slot * 8u + program->count * 8u;
+            ctx->vu0_tpc = ctx->vu0_pc;
+            ctx->vu0_vpu_stat &= 0xFF00u;
+            ctx->vu0_vpu_stat2 = 0;
+            ctx->vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
+            ctx->vi[0] = 0;
+            g_vu0ProgramRuns.store(g_vu0ProgramRuns.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+            return true;
+#else
+            (void)ctx, (void)code, (void)codeSize, (void)data, (void)dataSize, (void)memory, (void)startPC;
+            return false; // no lean bodies on this machine
+#endif
+        }
+
         void runVu0Direct(R5900Context *ctx, uint8_t *code, uint32_t codeSize, uint8_t *data, uint32_t dataSize, GS &gs,
                           PS2Memory *memory, uint32_t startPC, uint32_t maxCycles)
         {
             if (g_vu0Direct == nullptr)
                 g_vu0Direct = new Core(Core::Unit::VU0); // lives as long as the program
+            if (runOnContext(ctx, code, codeSize, data, dataSize, memory, startPC))
+                return;
             Core &core = *g_vu0Direct;
             loadRegisters(ctx, core.state());
             core.execute(code, codeSize, data, dataSize, gs, memory, startPC, 0u, ctx->vu0_itop, maxCycles);
@@ -163,6 +225,9 @@ namespace ben10::vu
     {
         runVu0Direct(ctx, code, codeSize, data, dataSize, gs, memory, startPC, maxCycles);
     }
+
+    void setVu0ProgramFinder(Vu0ProgramFinder finder) { g_findVu0Program = finder; }
+    uint64_t vu0ProgramRuns() { return g_vu0ProgramRuns.load(std::memory_order_relaxed); }
 
     void installRunner(bool vu1, bool vu0)
     {

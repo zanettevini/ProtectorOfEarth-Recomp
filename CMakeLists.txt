@@ -235,7 +235,8 @@ if(TARGET ps2_runtime AND EXISTS "${BEN10_GAME_ELF}")
     add_executable(ben10_vu1_translate EXCLUDE_FROM_ALL tools/vu1_translate/vu1_translate.cpp)
     target_link_libraries(ben10_vu1_translate PRIVATE ben10_vu_core ps2_runtime)
 
-    set(BEN10_VU1_GENERATED_SOURCES "${BEN10_VU1_GENERATED_DIR}/vu1_native_index.cpp")
+    set(BEN10_VU1_GENERATED_SOURCES "${BEN10_VU1_GENERATED_DIR}/vu1_native_index.cpp"
+        "${BEN10_VU1_GENERATED_DIR}/vu0_programs.cpp")
     # 32 files of pairs and 32 of blocks (findings/21 s.24), as kFileCount
     # in tools/vu1_translate/vu1_translate.cpp.
     foreach(BEN10_VU1_FILE RANGE 0 31)

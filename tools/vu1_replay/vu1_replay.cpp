@@ -56,6 +56,7 @@
 #include "runtime/ps2_vu1.h"
 #include "runtime/gs/gs_frontend.h"
 #if defined(BEN10_HAVE_VU1_NATIVE)
+#include "vu/vu0_programs.h"
 #include "vu/vu1_native.h"
 #include "vu/core/vu_core_runner.h"
 #include "runtime/ps2_vu0_state.h"
@@ -168,6 +169,7 @@ int main(int argc, char **argv)
             if (vu0Mode)
             {
                 ben10::vu::Core::setNativeResolverVu0(&ben10::vu1_native::resolveVu0);
+                ben10::vu::setVu0ProgramFinder(&ben10::vu1_native::findVu0Program); // (--direct)
                 std::fprintf(stderr, "translated VU0 code: %zu pairs\n", ben10::vu1_native::vu0PairCount());
             }
             else
@@ -241,6 +243,14 @@ int main(int argc, char **argv)
             {
                 std::memset(static_cast<void *>(viaUnit), 0, sizeof(R5900Context));
                 ps2_vu0::stateToContext(workloads[i].state, viaUnit);
+                // (other values where the end of a program sets them)
+                viaUnit->vu0_r = _mm_set_ps(1.5f, -2.0f, 3.0f, workloads[i].state.vf[1][0]);
+                viaUnit->vu0_vpu_stat = 0x5A07u;
+                viaUnit->vu0_vpu_stat2 = 0x77u;
+                viaUnit->vu0_clip_flags2 ^= 0x15u;
+                viaUnit->vu0_pc = viaUnit->vu0_tpc = 0x123u;
+                viaUnit->vu0_vf[0] = _mm_set1_ps(7.0f);
+                viaUnit->vi[0] = 9u;
                 std::memcpy(static_cast<void *>(viaDirect), viaUnit, sizeof(R5900Context));
                 std::vector<uint8_t> code1 = workloads[i].code, data1 = workloads[i].data;
                 std::vector<uint8_t> code2 = workloads[i].code, data2 = workloads[i].data;
@@ -251,17 +261,55 @@ int main(int argc, char **argv)
                 vu.execute(code1.data(), 4096u, data1.data(), 4096u, gs, nullptr, workloads[i].startPC, 0u, viaUnit->vu0_itop, 4096u);
                 ps2_vu0::stateToContext(vu.state(), viaUnit);
                 ben10::vu::runVu0Program(viaDirect, code2.data(), 4096u, data2.data(), 4096u, gs, nullptr, workloads[i].startPC, 4096u);
-                VU1State a{}, b{};
-                ps2_vu0::contextToState(viaUnit, a);
-                ps2_vu0::contextToState(viaDirect, b);
-                const bool same = stateSum(a, 0u, data1) == stateSum(b, 0u, data2) && data1 == data2;
+                // Every byte of the EE's registers, VU0's and the others.
+                const bool same = std::memcmp(viaUnit, viaDirect, sizeof(R5900Context)) == 0 && data1 == data2;
                 differ += same ? 0u : 1u;
                 ++runs;
                 if (!same && differ <= 5u)
                     std::printf("workload %03zu: the direct runner differs\n", i);
             }
-        std::printf("direct runner: %zu of %zu runs differ from the unit path\n", differ, runs);
-        return differ == 0u ? 0 : 1;
+        std::printf("direct runner: %zu of %zu runs differ from the unit path (%llu on the EE's registers)\n", differ, runs,
+                    static_cast<unsigned long long>(ben10::vu::vu0ProgramRuns()));
+        // The lookup as the game uses it: once per upload of VU0 code, by
+        // PS2Memory's count of writes to it (the runs above have no
+        // PS2Memory, so they look the program up every time).
+        bool lookupGood = true;
+        size_t looked = 0;
+        const auto memory = std::make_unique<PS2Memory>();
+        if (!memory->initialize())
+            lookupGood = false;
+        for (size_t i = 0; lookupGood && i < workloads.size() && looked < 20u; ++i)
+        {
+            const uint32_t pc = workloads[i].startPC;
+            const auto runsHere = [&]
+            {
+                std::memset(static_cast<void *>(viaDirect), 0, sizeof(R5900Context));
+                ps2_vu0::stateToContext(workloads[i].state, viaDirect);
+                const uint64_t before = ben10::vu::vu0ProgramRuns();
+                ben10::vu::runVu0Program(viaDirect, memory->getVU0Code(), 4096u, memory->getVU0Data(), 4096u, gs, memory.get(), pc, 4096u);
+                return ben10::vu::vu0ProgramRuns() != before;
+            };
+            for (uint32_t at = 0; at < 4096u; at += 4u)
+            {
+                uint32_t word = 0;
+                std::memcpy(&word, workloads[i].code.data() + at, 4);
+                memory->write32(0x11000000u + at, word);
+            }
+            if (!runsHere())
+                continue; // not one of the whole programs
+            ++looked;
+            // Again from the cache, then with one word changed by a store,
+            // then put back.
+            uint32_t word = 0;
+            std::memcpy(&word, workloads[i].code.data() + pc + 12u, 4);
+            const bool cached = runsHere();
+            memory->write32(0x11000000u + pc + 12u, word ^ 0x40u);
+            const bool changed = runsHere();
+            memory->write32(0x11000000u + pc + 12u, word);
+            lookupGood = cached && !changed && runsHere();
+        }
+        std::printf("program lookup after writes to VU0 code: %s (%zu programs)\n", lookupGood ? "good" : "WRONG", looked);
+        return differ == 0u && lookupGood ? 0 : 1;
     }
 #endif
 

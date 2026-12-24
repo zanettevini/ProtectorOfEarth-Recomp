@@ -6,6 +6,7 @@
 // into ben10_poe's own sources, so the offline replay (tools/vu1_replay) can
 // use it too.
 
+#include "vu/vu0_programs.h"
 #include "vu/vu1_native.h"
 
 #include <cstring>
@@ -134,5 +135,17 @@ namespace ben10::vu1_native
                  ben10::vu::Core::NativePairFn *table, uint32_t entries)
     {
         resolveFor(vuCode, codeSize, table, entries, false);
+    }
+
+    const Vu0Program *findVu0Program(const uint8_t *code, uint32_t codeSize, uint32_t pc)
+    {
+        for (size_t i = 0; i < kVu0ProgramCount; ++i)
+        {
+            const Vu0Program &p = kVu0Programs[i];
+            // (one that ended at the top of memory would leave its PC at 0)
+            if (p.pc == pc && p.pc + p.count * 8u < codeSize && std::memcmp(code + p.pc, p.words, p.count * 8u) == 0)
+                return &p;
+        }
+        return nullptr;
     }
 }

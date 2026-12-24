@@ -858,6 +858,11 @@ int main(int argc, char **argv)
     std::map<std::string, size_t> leanTailNot; // why blocks run the exact tail
     size_t leanFull = 0;
     constexpr size_t kLeanStraightMinPairs = 6;
+    // A VU0 program in one straight line, from the lean body emitted last
+    // (vu/vu0_programs.h, findings/71): the body's pairs only, between the
+    // EE's registers.
+    std::ostringstream vu0Programs, vu0ProgramTable;
+    size_t vu0ProgramCount = 0;
     const auto emitLean = [&](const Block &block, size_t count, const char *bid, bool selfLoop, const std::vector<LeanPair> &lp,
                               const std::vector<LeanEdge> &edges, uint64_t bound, bool fast) -> std::string
     {
@@ -1402,8 +1407,64 @@ int main(int argc, char **argv)
                   << "                }\n";
             }
         };
+        const size_t pairsAt = c.str().size();
         for (size_t i = 0; i < n; ++i)
             emitPair(i);
+        // The E bit's pair and its delay slot, both without an instruction,
+        // after a body that does not need the VU's own state (memory stores,
+        // flags or Q from before, TOP): a whole program on its own.
+        const auto nop = [&](size_t i, uint32_t bits)
+        {
+            return block.words[i].first == 0x8000033Cu && block.words[i].second == (0x2FFu | bits);
+        };
+        if (fast && !full && !loop && block.vu0 && block.words.size() == n + 2u && nop(n, 0x40000000u) && nop(n + 1u, 0u) &&
+            fdivPairs.empty() && stores == 0u && !anyClip)
+        {
+            const std::string pairs = c.str().substr(pairsAt);
+            bool alone = true;
+            for (const char *state : {"(vu", "vu,", "fdv", "qState", "wc", "return", "goto"})
+                alone = alone && pairs.find(state) == std::string::npos;
+            if (alone)
+            {
+                auto &o = vu0Programs;
+                o << "\n    const uint32_t kWords" << vu0ProgramCount << "[] = {" << std::hex;
+                for (const auto &[lower, upper] : block.words)
+                    o << "0x" << lower << "u, 0x" << upper << "u, ";
+                o << "};\n    // VU0 0x" << block.pc << std::dec << ", " << block.words.size() << " pairs\n"
+                  << "    void program" << vu0ProgramCount << "(R5900Context &ctx, uint8_t *data, uint32_t dataSize)\n    {\n"
+                  << "                Core::RunFrame frame;\n                frame.vuData = data;\n"
+                  << "                frame.dataSize = dataSize;\n                uint32_t guard = 0u;\n";
+                for (uint32_t r : vfUsed)
+                    o << "                [[maybe_unused]] " << (r == 0u || !vfWritten.count(r) ? "const " : "") << "__m128 " << V(r) << " = "
+                      << (r == 0u ? std::string("_mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f)") : "ctx.vu0_vf[" + std::to_string(r) + "]") << ";\n";
+                for (uint32_t r : viUsed)
+                    o << "                [[maybe_unused]] " << (r == 0u || !viWritten.count(r) ? "const " : "") << "int32_t " << I(r) << " = "
+                      << (r == 0u ? std::string("0") : "static_cast<int16_t>(ctx.vi[" + std::to_string(r) + "])") << ";\n";
+                o << "                [[maybe_unused]] __m128 vacc = ctx.vu0_acc;\n"
+                  << "                [[maybe_unused]] float fi = ctx.vu0_i;\n" << pairs;
+                for (uint32_t r : vfWritten)
+                    o << "                ctx.vu0_vf[" << r << "] = " << V(r) << ";\n";
+                for (uint32_t r : viWritten)
+                    o << "                ctx.vi[" << r << "] = static_cast<uint16_t>(" << I(r) << ");\n";
+                if (accWritten)
+                    o << "                ctx.vu0_acc = vacc;\n";
+                if (iWritten)
+                    o << "                ctx.vu0_i = fi;\n";
+                // The flags of the last FMAC; the sticky bits the earlier
+                // ones could set are set (the caller's check).
+                for (size_t k = m; k-- > 0u;)
+                    if (fmacQ[k])
+                    {
+                        o << "                ctx.vu0_mac_flags = mac" << k << ";\n"
+                          << "                ctx.vu0_status = static_cast<uint16_t>((ctx.vu0_status & 0xFF0u) | st" << k << "s);\n";
+                        break;
+                    }
+                o << "                (void)guard;\n    }\n";
+                vu0ProgramTable << "        {0x" << std::hex << block.pc << std::dec << "u, " << block.words.size() << "u, kWords"
+                                << vu0ProgramCount << ", &program" << vu0ProgramCount << "},\n";
+                ++vu0ProgramCount;
+            }
+        }
         if (branch)
         {
             // Taken? The branch's condition (a VI register the last body
@@ -2316,6 +2377,19 @@ int main(int argc, char **argv)
         index << "        {kPairs" << f << ", " << counts[f] << "u},\n";
     index << "    };\n    const size_t kTableCount = " << kFileCount << ";\n}\n";
     writeIfChanged(outDir / "vu1_native_index.cpp", index.str());
+
+    // (vu/vu0_programs.h)
+    std::ostringstream programs;
+    programs << "// Generated by tools/vu1_translate from the game's ELF: do not edit, do not version.\n"
+                "#include \"ps2_runtime.h\"\n#include \"vu/vu0_programs.h\"\n#include \"vu/vu1_native.h\"\n#include \"vu/vu1_lean.h\"\n\n"
+                "#if BEN10_VU1_LEAN && !(defined(_MSC_VER) && !defined(__clang__))\n"
+                "using ben10::vu::Core;\nusing ben10::vu::NativeLean;\n\nnamespace\n{" << vu0Programs.str()
+             << "}\n\nnamespace ben10::vu1_native\n{\n    const Vu0Program kVu0Programs[] = {\n" << vu0ProgramTable.str()
+             << "        {0u, 0u, nullptr, nullptr},\n    };\n    const size_t kVu0ProgramCount = " << vu0ProgramCount
+             << ";\n}\n#else\nnamespace ben10::vu1_native\n{\n    const Vu0Program kVu0Programs[] = {{0u, 0u, nullptr, nullptr}};\n"
+                "    const size_t kVu0ProgramCount = 0;\n}\n#endif\n";
+    writeIfChanged(outDir / "vu0_programs.cpp", programs.str());
+    std::printf("vu1_translate: %zu whole VU0 programs on the EE's registers (findings/71)\n", vu0ProgramCount);
 
     std::printf("vu1_translate: longest VF/VI write latency %u cycles\n", kMaxWriteLatency);
     std::printf("vu1_translate: %zu block body pairs with operands known to be normalised\n", knownNormalPairs);

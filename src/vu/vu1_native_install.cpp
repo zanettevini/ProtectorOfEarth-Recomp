@@ -14,6 +14,7 @@
 
 #include "ps2_runtime.h"
 #include "game_overrides.h"
+#include "vu/vu0_programs.h"
 #include "vu/vu1_native.h"
 #include "vu/core/vu_core_runner.h"
 
@@ -56,6 +57,16 @@ namespace ben10::vu1_native_install
         std::fprintf(stderr, "[vu0] VU0 microprograms run on the port's own VU model (src/vu/core)\n");
         std::fprintf(stderr, "[vu0] translated VU0 code on: %zu pairs (BEN10_VU0_NATIVE=0 turns it off)\n",
                      ben10::vu1_native::vu0PairCount());
+        // Whole programs on the EE's registers (findings/71): they come from
+        // blocks, so BEN10_VU1_BLOCKS=0 leaves them out too.
+        const char *b0 = std::getenv("BEN10_VU1_BLOCKS");
+        const char *p0 = std::getenv("BEN10_VU0_PROGRAMS");
+        if ((b0 == nullptr || b0[0] != '0') && (p0 == nullptr || p0[0] != '0'))
+        {
+            ben10::vu::setVu0ProgramFinder(&ben10::vu1_native::findVu0Program);
+            std::fprintf(stderr, "[vu0] %zu whole VU0 programs run on the EE's registers with fast VU math (BEN10_VU0_PROGRAMS=0 turns it off)\n",
+                         ben10::vu1_native::kVu0ProgramCount);
+        }
     }
 }
 

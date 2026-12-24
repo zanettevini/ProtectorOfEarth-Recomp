@@ -14,6 +14,9 @@
   no longer clear queues that are already empty, 39% fewer instructions
   each, and the runtime's scheduler and timers do less work per step
   (findings/70, patch 0121).
+- **VU0 programs** of the skinning run straight on the game CPU's
+  registers with Fast VU Math: about 460 instructions a call, 2,636 in
+  0.1.0 (findings/71).
 
 ## 0.1.1 (2026-12-23): launcher fix
 

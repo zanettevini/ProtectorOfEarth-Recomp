@@ -109,6 +109,11 @@ namespace ben10::vu_coverage
         char vu1[160], vu0[160], busy1[160], busy0[160];
         unitPart(runtime.vu1(), g_seen[0], "VU1", vu1, sizeof(vu1), busy1, sizeof(busy1));
         unitPart(runtime.vu0(), g_seen[1], "VU0", vu0, sizeof(vu0), busy0, sizeof(busy0));
-        std::fprintf(stderr, "[vu-native] %.1f s: %s; %s%s%s\n", seconds, vu1, vu0, busy1, busy0);
+        // Calls that skipped the VU model (vu/vu0_programs.h, findings/71).
+        static uint64_t seenOnEe = 0;
+        const uint64_t onEe = ben10::vu::vu0ProgramRuns();
+        std::fprintf(stderr, "[vu-native] %.1f s: %s; %s, %llu programs on the EE's registers%s%s\n", seconds, vu1, vu0,
+                     static_cast<unsigned long long>(onEe - seenOnEe), busy1, busy0);
+        seenOnEe = onEe;
     }
 }
