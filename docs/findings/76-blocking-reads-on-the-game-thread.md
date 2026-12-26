@@ -133,8 +133,9 @@ and a disc of random bytes made for it:
 
 ## 7. Not done, not checked
 
-- Not run in the game and not run on Windows. The changed files pass clang's
-  syntax check with the mingw headers; MSVC has not compiled them.
+- One session on Windows (findings/75 s.7) built with clang-cl and had no
+  read that held the game for 10 ms. Space Needle, the level of s.1, was not
+  played again.
 - Whether the frames of 87 and 123 ms go away: see s.1.
 - A stream's first data can still hold the game when the disk needs longer
   than the time from the EE's start call to the second tick after it (10 to

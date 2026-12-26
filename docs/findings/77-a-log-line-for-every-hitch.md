@@ -136,10 +136,10 @@ have failed. The names no longer come from the line number (patch 0125).
 
 ## 7. Not checked
 
-- The game: none of this has run with it yet, on any system. In particular
-  not that `FUN_0012E808`'s replacement is reached, nor what the lines say
-  for the real hitches of s.1.
-- The whole build with the game code; MSVC and clang-cl.
+- A hitch in the game: the first session on Windows (findings/75 s.7) had
+  no frame over the limit in a level (longest 35 ms by the `[fps]` lines),
+  and got no line. So what the lines say for a real one is not known, nor
+  is it known that `FUN_0012E808`'s replacement is reached.
 - The CPU time on real Windows (work or blocked), also on a processor with
   two kinds of cores.
 - A level restarted or a checkpoint loaded: if the game loads files before

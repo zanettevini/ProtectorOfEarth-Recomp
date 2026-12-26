@@ -1,12 +1,13 @@
 # Changelog
 
-## 0.1.2 (2026-12-24): faster fights and fewer hitches
+## 0.1.2 (2026-12-26): faster fights and fewer hitches
 
 On the maintainer's PC (Ryzen 7 5700X, Radeon RX 6750 XT, 1080p) the Oil
 Derrick boss fight went from 31 to 60 fps with the 60 fps option on, and
 seven levels ran at 60 without falling back to 30 (findings/74). Part of it
-is the first fix below. Building takes longer than with 0.1.1. The two
-hitch fixes have not been measured on Windows yet.
+is the first fix below. With the two hitch fixes no frame of five levels
+took longer than 35 ms; before them there were ten of 47 to 165 ms in a
+session as long. Building takes longer than with 0.1.1.
 
 ### Fixed
 

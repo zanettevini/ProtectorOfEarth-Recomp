@@ -159,21 +159,41 @@ with patch 0002 alone: without it the random frames ran out of memory.
 
 ## 6. Not checked
 
-- The game itself, on any system, and any real recording. The effect on
-  Windows is expected from s.2 and s.3, not measured.
+- A second start with a file that holds real driver data (s.7 is a first
+  start).
 - MSVC and clang-cl.
 - Closing the real window: the hooks were called by the test program.
 - Two copies of the game writing the file in the same moment: they share the
   temporary name; the checksum refuses a mixed file, which is then made again.
-- The driver's part of the file with real contents: lavapipe's
-  `VkPipelineCache` is only a header. Its size, its load time and what
+- The driver's part of the file when it is read: its load time and what
   amdvlk gains from it are not known.
-- How long the 123 states take on a real GPU's driver, and whether that
-  thread disturbs the first seconds.
-- Which states the game uses beyond the census: the log lines of s.4 will
-  tell.
+- Which states levels not played yet use beyond the census: the log lines
+  of s.4 will tell.
 - paraLLEl-GS uses the same patched Granite; three of its files were
   syntax-checked, it was not run.
 - The first picture's pipelines (the first textured draw, the present
   shader) can still come before the thread, at start-up. The window's own
   presenter has another device and is unchanged.
+
+## 7. On Windows
+
+The maintainer's PC of findings/74 (Radeon RX 6750 XT), version 0.1.2
+(6509ba3), profiler on: challenges 36, 56, 15, 16 and 46, about 6 minutes in
+levels, and the map.
+
+| | before (84e61fd) | 0.1.2 |
+|---|---|---|
+| frames over 45 ms in levels | 10 in 13 min, 2 more in Challenge 36 | 0 |
+| longest frame in a level | 165 ms | 35 ms |
+| Challenge 36, longest frame | 165 ms | 35 ms |
+| average in levels of a minute or more | 59.7-60.0 | 60.0 |
+
+- The 123 states took 215 ms (the longest 72 ms) beside the start of the
+  game. No level compiled a pipeline of 4 ms or more while drawing. The
+  first picture still did (18 ms).
+- The file has 6 more states and 1,645 KB of driver cache.
+- The table's reorganisation, over 100 samples twice a session before, has
+  one sample at most in any 10 seconds.
+- No `[hitch]` and no `[disc]` line, and no call that held a thread for
+  10 ms or more (findings/76, 77). Space Needle, where the disc's long frames
+  were seen, was not in this session.
