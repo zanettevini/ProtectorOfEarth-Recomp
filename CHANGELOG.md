@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Texture uploads** take a fraction of the CPU time they did, on the
+  renderer's thread (findings/79, patch 0126).
+
 ## 0.1.2 (2026-12-26): faster fights and fewer hitches
 
 On the maintainer's PC (Ryzen 7 5700X, Radeon RX 6750 XT, 1080p) the Oil

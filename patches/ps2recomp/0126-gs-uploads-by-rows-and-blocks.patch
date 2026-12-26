@@ -1,0 +1,522 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] GS memory: uploads and texture reads by rows and blocks
+
+Why:
+  GSCpuBackend::UploadImage wrote every pixel of an upload through a function
+  pointer that worked out the pixel's address from nothing, and computed the
+  next position with two divisions. In five levels at 60 fps on Windows that
+  was 23 points of the native renderer's 42% (over half of a core on the
+  map), and the recorder's own copy of GS memory pays it a second time on
+  another thread (findings/79).
+
+The fix:
+  1. GSMem::WriteRows writes whole rows: the page address once per page
+     column, whole blocks with SSE2 (part of x86-64) for PSMCT32, PSMZ32, the
+     16-bit formats, PSMT8 and PSMT4, single pixels at the edges, for the
+     other formats and on other CPUs. UploadImage sends it the rest of a row
+     a packet stopped in, the whole rows, and the start of the next.
+     4-bit images with an odd width keep the old loop.
+  2. WriteRows tells whether any bit of GS memory changed;
+     GSCpuBackend::TakeUploadChanged gives that to a caller that keeps
+     something made from GS memory.
+  3. GSMem::ReadRows: ReadTexture for a rectangle, without the copy of a page
+     at each page border.
+  GS memory and the transfer's state are the same after every packet.
+
+How it was tested: random uploads in all 13 formats, in one piece and cut
+anywhere, repeated, past the end of memory, wider than their buffer, with
+local-to-local transfers in between, on the old and the new backend: the
+4 MB and the transfer state compared after each (24 seeds of 3,000 steps with
+GCC, some with clang and with ASan/UBSan). tests/runtime/
+test_texture_memory.cpp.
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+@@ -19,6 +19,10 @@
+     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
+     void BeginTransfer(const GSTransferCommand &command) override;
+     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
++    // Whether an UploadImage call since the last TakeUploadChanged (or the
++    // start) may have changed GS memory: false when every pixel sent was
++    // there already. For a caller that keeps something made from GS memory.
++    bool TakeUploadChanged();
+ 
+     void Flush() override;
+     void TextureFlush() override;
+@@ -163,6 +167,7 @@
+ 
+     GSTransferCommand m_transfer{};
+     GSTransferSnapshot m_transferState{};
++    bool m_uploadChanged = false; // TakeUploadChanged
+     std::vector<uint8_t> m_localToHostBuffer;
+     size_t m_localToHostReadPos = 0;
+ };
+--- a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
++++ b/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
+@@ -660,6 +660,26 @@
+ 	u32 ByteAddressZ16(u32 bp, u32 bw, u32 x, u32 y);
+ 	u32 ByteAddressZ16S(u32 bp, u32 bw, u32 x, u32 y);
+ 
++    // Whole rows of an image: the same bytes in GS memory as one Write* call
++    // per pixel, left to right and top to bottom, including where pixels
++    // wrap at the end of memory or share an address (a buffer narrower than
++    // the image).
++    enum class RowsResult
++    {
++        Unsupported, // not a storage format, or rows that do not start on a byte: nothing done
++        Same,        // GS memory already held these pixels
++        Changed      // at least one bit of GS memory is different now
++    };
++
++    // `src`: `h` rows of `w` packed pixels, as a host-to-local transfer sends
++    // them, with no padding between rows. With the 4-bit formats (low nibble
++    // first) `w` must be even when there is more than one row.
++    RowsResult WriteRows(u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, const u8* src);
++
++    // The `w` x `h` pixels at (x, y), row by row: what ReadTexture gives for
++    // each, read from GS memory itself (0 for a psm that is not a format).
++    void ReadRows(const u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, u32* out);
++
+ 	void WriteCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
+ 	void WriteZ32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
+ 
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -8,6 +8,7 @@
+ #include "ps2_log.h"
+ #include <atomic>
+ #include <algorithm>
++#include <utility>
+ 
+ // SSE2 (every x86-64 compiler): the four channels of a bilinear texture
+ // sample are filtered at once (bilinearFilter below). Other targets use
+@@ -2240,6 +2241,37 @@
+         m_transferState.y = m_transfer.trxpos.dsay + (m_transferState.copiedPixels / rrw);
+     };
+ 
++    // Every format, except 4-bit rows that end in the middle of a byte: the
++    // rest of the row a former packet stopped in, the whole rows, and the
++    // start of one more, all through WriteRows.
++    const uint32_t bpp = static_cast<uint32_t>(GSMem::BitsPerPixel(static_cast<GSMem::PixelStorageMode>(dpsm)));
++    if (GSMem::IsValidPsm(static_cast<GSMem::PixelStorageMode>(dpsm)) && (bpp != 4u || (rrw & 1u) == 0u))
++    {
++        const uint32_t sent = static_cast<uint32_t>(static_cast<uint64_t>(sizeBytes) * 8u / bpp); // whole pixels
++        const uint32_t pixels = std::min<uint32_t>(sent, m_transferState.totalPixels - m_transferState.copiedPixels);
++        for (uint32_t left = pixels; left != 0u;)
++        {
++            const uint32_t x = m_transferState.copiedPixels % rrw;
++            const uint32_t y = m_transfer.trxpos.dsay + m_transferState.copiedPixels / rrw;
++            const bool wholeRows = x == 0u && left >= rrw;
++            const uint32_t w = wholeRows ? rrw : std::min<uint32_t>(rrw - x, left);
++            const uint32_t h = wholeRows ? left / rrw : 1u;
++            if (GSMem::WriteRows(m_vram, dpsm, dbp, dbw, dsax + x, y, w, h, data + offset) != GSMem::RowsResult::Same)
++                m_uploadChanged = true;
++            const uint32_t count = w * h;
++            offset += static_cast<uint32_t>(static_cast<uint64_t>(count) * bpp / 8u);
++            left -= count;
++            // As the loop below, which leaves x and y at the last pixel (the
++            // last pair of a 4-bit image) when the image is complete.
++            const uint32_t step = bpp == 4u ? 2u : 1u;
++            if (count > step)
++                advancePixel(count - step);
++            advancePixel(step);
++        }
++        return;
++    }
++    m_uploadChanged = true;
++
+     while (offset < sizeBytes && m_transferState.direction == 0u)
+     {
+         switch (dpsm)
+@@ -2315,6 +2347,12 @@
+     }
+ }
+ 
++bool GSCpuBackend::TakeUploadChanged()
++{
++    std::lock_guard<std::mutex> lock(m_mutex);
++    return std::exchange(m_uploadChanged, false);
++}
++
+ void GSCpuBackend::PerformLocalToLocalTransfer()
+ {
+     if (!m_vram)
+--- a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
++++ b/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
+@@ -3,6 +3,12 @@
+ 
+ #include "runtime/gs/ps2_gs_memory.h"
+ 
++// SSE2 is part of x86-64: the block writers of WriteRows need no other flag.
++#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
++#define PS2_GS_MEMORY_SSE2 1
++#include <emmintrin.h>
++#endif
++
+ namespace GSMem
+ {
+     using C32Traits  = PixelStorageTraits<C32>;
+@@ -410,6 +416,364 @@
+         PixelStorageTraits<P4HH>::Write(PageTableC32, data, bp, bw, x, y, value);
+     }
+ 
++    // ---- whole rows (WriteRows, ReadRows) --------------------------------
++    namespace
++    {
++        // Pixel `i` of a row of packed pixels (host-to-local transfer data).
++        template <PixelStorageMode M>
++        PS2_GS_MEMORY_INLINE u32 packedPixel(const u8* row, u32 i)
++        {
++            if constexpr (BitsPerPixel(M) == 32)
++            {
++                u32 v;
++                std::memcpy(&v, row + static_cast<usz>(i) * 4u, sizeof(v));
++                return v;
++            }
++            else if constexpr (BitsPerPixel(M) == 24)
++            {
++                const u8* p = row + static_cast<usz>(i) * 3u;
++                return static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8) | (static_cast<u32>(p[2]) << 16);
++            }
++            else if constexpr (BitsPerPixel(M) == 16)
++            {
++                u16 v;
++                std::memcpy(&v, row + static_cast<usz>(i) * 2u, sizeof(v));
++                return v;
++            }
++            else if constexpr (BitsPerPixel(M) == 8)
++                return row[i];
++            else
++                return (row[i / 2u] >> ((i & 1u) * 4u)) & 0x0Fu;
++        }
++
++        // The end of PixelStorageTraits<M>::Write, once Address() is known;
++        // returns the bits it changed.
++        template <PixelStorageMode M>
++        PS2_GS_MEMORY_INLINE u32 storeAtPixel(u8* data, u32 pixel_addr, u32 value)
++        {
++            using Traits = PixelStorageTraits<M>;
++            using PackedT = typename Traits::PackedT;
++            const u32 bits = pixel_addr * static_cast<u32>(UnpackedBitWidth(M)) + static_cast<u32>(Traits::BitOffset());
++            u8* ptr = data + ((bits / 8) & static_cast<u32>(MEMORY_SIZE - sizeof(PackedT)));
++            PackedT old;
++            std::memcpy(&old, ptr, sizeof(PackedT));
++            u32 result = value;
++            if constexpr (BitsPerPixel(M) == 24)
++                result = (old & 0xFF000000u) | value;
++            else if constexpr (BitsPerPixel(M) == 4)
++            {
++                const u32 shift = bits % 8;
++                result = (old & ~(0x0Fu << shift)) | (value << shift);
++            }
++            const PackedT stored = static_cast<PackedT>(result);
++            std::memcpy(ptr, &stored, sizeof(PackedT));
++            return static_cast<u32>(old ^ stored);
++        }
++
++        // Pixels [first, first + count) of a row, to (x + first, y).
++        template <PixelStorageMode M, typename TableT>
++        u32 writeSpan(const TableT& table, u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 first, u32 count, const u8* row)
++        {
++            using Traits = PixelStorageTraits<M>;
++            constexpr auto page = Traits::PageExtent();
++            const auto& line = table[bp % Traits::BlocksPerPage()][y % page.y];
++            u32 changed = 0u;
++            const u32 end = first + count;
++            for (u32 i = first; i < end;)
++            {
++                // The pixels of this row in one page column.
++                const u32 inPage = (x + i) % page.x;
++                const u32 stop = (end - i < page.x - inPage) ? end : i + (page.x - inPage);
++                const u32 base = static_cast<u32>(Traits::PageId(bp, bw, x + i, y) * Traits::PixelsPerPage());
++                for (u32 t = inPage; i < stop; ++i, ++t)
++                    changed |= storeAtPixel<M>(data, base + line[t], packedPixel<M>(row, i));
++            }
++            return changed;
++        }
++
++#if PS2_GS_MEMORY_SSE2
++        inline __m128i loadRow(const u8* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); }
++
++        // 64 bytes of a block (a column: 2 rows of 32- and 16-bit pixels, 4
++        // of 8- and 4-bit ones); returns the bits they changed.
++        PS2_GS_MEMORY_INLINE __m128i storeColumn(u8* dst, __m128i a, __m128i b, __m128i c, __m128i d)
++        {
++            auto* out = reinterpret_cast<__m128i*>(dst);
++            const __m128i changed = _mm_or_si128(
++                _mm_or_si128(_mm_xor_si128(a, _mm_loadu_si128(out)), _mm_xor_si128(b, _mm_loadu_si128(out + 1))),
++                _mm_or_si128(_mm_xor_si128(c, _mm_loadu_si128(out + 2)), _mm_xor_si128(d, _mm_loadu_si128(out + 3))));
++            _mm_storeu_si128(out, a);
++            _mm_storeu_si128(out + 1, b);
++            _mm_storeu_si128(out + 2, c);
++            _mm_storeu_si128(out + 3, d);
++            return changed;
++        }
++
++        // Two 128-bit halves of a column's rows, the 64-bit pieces of the
++        // first in the even places and those of the second in the odd ones.
++        PS2_GS_MEMORY_INLINE __m128i storeInterleaved(u8* dst, __m128i lo0, __m128i hi0, __m128i lo1, __m128i hi1)
++        {
++            return storeColumn(dst, _mm_unpacklo_epi64(lo0, lo1), _mm_unpackhi_epi64(lo0, lo1),
++                               _mm_unpacklo_epi64(hi0, hi1), _mm_unpackhi_epi64(hi0, hi1));
++        }
++
++        // One whole block (256 bytes) from its rows, `pitch` bytes apart. The
++        // shuffles are the ColumnTable* orders above, read the other way.
++        PS2_GS_MEMORY_INLINE __m128i writeBlock32(u8* dst, const u8* src, usz pitch) // 8x8, ColumnTable32
++        {
++            __m128i changed = _mm_setzero_si128();
++            for (u32 column = 0; column < 4u; ++column, dst += 64, src += 2u * pitch)
++                changed = _mm_or_si128(changed, storeInterleaved(dst, loadRow(src), loadRow(src + 16),
++                                                                 loadRow(src + pitch), loadRow(src + pitch + 16)));
++            return changed;
++        }
++
++        PS2_GS_MEMORY_INLINE __m128i writeBlock16(u8* dst, const u8* src, usz pitch) // 16x8, ColumnTable16
++        {
++            __m128i changed = _mm_setzero_si128();
++            for (u32 column = 0; column < 4u; ++column, dst += 64, src += 2u * pitch)
++            {
++                // Pixels 0-7 and 8-15 of a row alternate.
++                const __m128i a0 = loadRow(src), a1 = loadRow(src + 16);
++                const __m128i b0 = loadRow(src + pitch), b1 = loadRow(src + pitch + 16);
++                changed = _mm_or_si128(changed, storeInterleaved(dst, _mm_unpacklo_epi16(a0, a1), _mm_unpackhi_epi16(a0, a1),
++                                                                 _mm_unpacklo_epi16(b0, b1), _mm_unpackhi_epi16(b0, b1)));
++            }
++            return changed;
++        }
++
++        PS2_GS_MEMORY_INLINE __m128i writeBlock8(u8* dst, const u8* src, usz pitch) // 16x16, ColumnTable8
++        {
++            constexpr int kSwap = _MM_SHUFFLE(2, 3, 0, 1); // pixels 0-3 with 4-7, 8-11 with 12-15
++            __m128i changed = _mm_setzero_si128();
++            for (u32 column = 0; column < 4u; ++column, dst += 64, src += 4u * pitch)
++            {
++                __m128i r0 = loadRow(src), r1 = loadRow(src + pitch);
++                __m128i r2 = loadRow(src + 2u * pitch), r3 = loadRow(src + 3u * pitch);
++                // Rows 2 and 3 of an even column and rows 0 and 1 of an odd
++                // one have their groups of four pixels swapped.
++                if ((column & 1u) == 0u)
++                {
++                    r2 = _mm_shuffle_epi32(r2, kSwap);
++                    r3 = _mm_shuffle_epi32(r3, kSwap);
++                }
++                else
++                {
++                    r0 = _mm_shuffle_epi32(r0, kSwap);
++                    r1 = _mm_shuffle_epi32(r1, kSwap);
++                }
++                // Rows 0 and 2 give one half of every 16 bytes, 1 and 3 the other.
++                const __m128i a = _mm_unpacklo_epi8(r0, r2), b = _mm_unpackhi_epi8(r0, r2);
++                const __m128i c = _mm_unpacklo_epi8(r1, r3), d = _mm_unpackhi_epi8(r1, r3);
++                changed = _mm_or_si128(changed, storeInterleaved(dst, _mm_unpacklo_epi16(a, b), _mm_unpackhi_epi16(a, b),
++                                                                 _mm_unpacklo_epi16(c, d), _mm_unpackhi_epi16(c, d)));
++            }
++            return changed;
++        }
++
++        // Two rows of 32 4-bit pixels as the 32 bytes they take in a column:
++        // the low nibbles from `low`, the high ones from `high`.
++        PS2_GS_MEMORY_INLINE void pairRows4(__m128i low, __m128i high, __m128i& first, __m128i& second)
++        {
++            const __m128i nibble = _mm_set1_epi8(0x0F);
++            // Byte k: pixel 2k (even) or 2k + 1 (odd) of both rows.
++            const __m128i even = _mm_or_si128(_mm_and_si128(low, nibble), _mm_slli_epi16(_mm_and_si128(high, nibble), 4));
++            const __m128i odd = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(low, 4), nibble), _mm_andnot_si128(nibble, high));
++            const __m128i p0 = _mm_unpacklo_epi8(even, odd);  // pixels 0-15 in order
++            const __m128i p1 = _mm_unpackhi_epi8(even, odd);  // 16-31
++            // Bytes 0-7 of memory: pixels 0, 8, 16, 24, 1, 9, 17, 25, and so on.
++            const __m128i q0 = _mm_unpacklo_epi8(p0, _mm_srli_si128(p0, 8));
++            const __m128i q1 = _mm_unpacklo_epi8(p1, _mm_srli_si128(p1, 8));
++            first = _mm_unpacklo_epi16(q0, q1);
++            second = _mm_unpackhi_epi16(q0, q1);
++        }
++
++        PS2_GS_MEMORY_INLINE __m128i writeBlock4(u8* dst, const u8* src, usz pitch) // 32x16, ColumnTable4
++        {
++            // Pixels 0-3 with 4-7 and so on: the 16-bit halves of each word.
++            const auto swap = [](__m128i v) {
++                return _mm_shufflehi_epi16(_mm_shufflelo_epi16(v, _MM_SHUFFLE(2, 3, 0, 1)), _MM_SHUFFLE(2, 3, 0, 1));
++            };
++            __m128i changed = _mm_setzero_si128();
++            for (u32 column = 0; column < 4u; ++column, dst += 64, src += 4u * pitch)
++            {
++                __m128i r0 = loadRow(src), r1 = loadRow(src + pitch);
++                __m128i r2 = loadRow(src + 2u * pitch), r3 = loadRow(src + 3u * pitch);
++                if ((column & 1u) == 0u) // the same rows as in writeBlock8
++                {
++                    r2 = swap(r2);
++                    r3 = swap(r3);
++                }
++                else
++                {
++                    r0 = swap(r0);
++                    r1 = swap(r1);
++                }
++                __m128i a0, a1, b0, b1;
++                pairRows4(r0, r2, a0, a1);
++                pairRows4(r1, r3, b0, b1);
++                changed = _mm_or_si128(changed, storeInterleaved(dst, a0, a1, b0, b1));
++            }
++            return changed;
++        }
++
++        template <PixelStorageMode M>
++        PS2_GS_MEMORY_INLINE __m128i writeBlock(u8* dst, const u8* src, usz pitch)
++        {
++            if constexpr (BitsPerPixel(M) == 32)
++                return writeBlock32(dst, src, pitch);
++            else if constexpr (BitsPerPixel(M) == 16)
++                return writeBlock16(dst, src, pitch);
++            else if constexpr (BitsPerPixel(M) == 8)
++                return writeBlock8(dst, src, pitch);
++            else
++                return writeBlock4(dst, src, pitch);
++        }
++#endif
++
++        template <PixelStorageMode M, typename TableT>
++        RowsResult writeRows(const TableT& table, u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, const u8* src)
++        {
++            using Traits = PixelStorageTraits<M>;
++            constexpr u32 bpp = static_cast<u32>(BitsPerPixel(M));
++            if (bpp == 4u && h > 1u && (w & 1u) != 0u)
++                return RowsResult::Unsupported;
++            const usz pitch = (static_cast<usz>(w) * bpp + 7u) / 8u;
++            u32 changed = 0u;
++            u32 row = 0u;
++#if PS2_GS_MEMORY_SSE2
++            // Whole blocks, for the formats that fill every bit of theirs
++            // (24-bit pixels and the H formats leave the rest of the word).
++            if constexpr (UnpackedBitWidth(M) == BitsPerPixel(M))
++            {
++                constexpr auto block = Traits::ColumnExtent(); // a whole block, for all its name
++                const u32 left = (block.x - x % block.x) % block.x; // pixels before the first block
++                const bool onByte = (left * bpp) % 8u == 0u;
++                const u32 across = (onByte && w > left) ? (w - left) / block.x : 0u;
++                if (across != 0u)
++                {
++                    __m128i blocksChanged = _mm_setzero_si128();
++                    while (row < h)
++                    {
++                        const u32 top = y + row;
++                        if (top % block.y != 0u || h - row < block.y)
++                        {
++                            changed |= writeSpan<M>(table, data, bp, bw, x, top, 0u, w, src + row * pitch);
++                            ++row;
++                            continue;
++                        }
++                        // A block's rows are in one row of pages, where no
++                        // two pixels share an address, so the order inside
++                        // does not matter; rows of blocks go downwards, so
++                        // the lower one still wins where two rows of pages
++                        // overlap.
++                        const auto& line = table[bp % Traits::BlocksPerPage()][top % Traits::PageExtent().y];
++                        const u8* const rows = src + row * pitch;
++                        for (u32 b = 0u; b < across; ++b)
++                        {
++                            const u32 i = left + b * block.x;
++                            const u32 pixel = static_cast<u32>(Traits::PageId(bp, bw, x + i, top) * Traits::PixelsPerPage()) +
++                                              line[(x + i) % Traits::PageExtent().x];
++                            // Blocks are 256 bytes and start on multiples of them.
++                            u8* const dst = data + ((pixel / static_cast<u32>(Traits::PixelsPerBlock()) * 256u) & (MEMORY_SIZE - 1u));
++                            blocksChanged = _mm_or_si128(blocksChanged, writeBlock<M>(dst, rows + i * bpp / 8u, pitch));
++                        }
++                        const u32 right = left + across * block.x;
++                        if (left != 0u || right != w)
++                            for (u32 r = 0u; r < block.y; ++r)
++                            {
++                                changed |= writeSpan<M>(table, data, bp, bw, x, top + r, 0u, left, rows + r * pitch);
++                                changed |= writeSpan<M>(table, data, bp, bw, x, top + r, right, w - right, rows + r * pitch);
++                            }
++                        row += block.y;
++                    }
++                    if (_mm_movemask_epi8(_mm_cmpeq_epi8(blocksChanged, _mm_setzero_si128())) != 0xFFFF)
++                        changed = 1u;
++                }
++            }
++#endif
++            for (; row < h; ++row)
++                changed |= writeSpan<M>(table, data, bp, bw, x, y + row, 0u, w, src + row * pitch);
++            return changed != 0u ? RowsResult::Changed : RowsResult::Same;
++        }
++
++        template <PixelStorageMode M, typename TableT>
++        void readRows(const TableT& table, const u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, u32* out)
++        {
++            using Traits = PixelStorageTraits<M>;
++            using PackedT = typename Traits::PackedT;
++            constexpr auto page = Traits::PageExtent();
++            for (u32 row = 0u; row < h; ++row)
++            {
++                const auto& line = table[bp % Traits::BlocksPerPage()][(y + row) % page.y];
++                for (u32 i = 0u; i < w;)
++                {
++                    const u32 inPage = (x + i) % page.x;
++                    const u32 stop = (w - i < page.x - inPage) ? w : i + (page.x - inPage);
++                    const u32 base = static_cast<u32>(Traits::PageId(bp, bw, x + i, y + row) * Traits::PixelsPerPage());
++                    for (u32 t = inPage; i < stop; ++i, ++t)
++                    {
++                        // As PixelStorageTraits<M>::Read after Address().
++                        const u32 bits = (base + line[t]) * static_cast<u32>(UnpackedBitWidth(M)) + static_cast<u32>(Traits::BitOffset());
++                        PackedT v;
++                        std::memcpy(&v, data + ((bits / 8) & static_cast<u32>(MEMORY_SIZE - sizeof(PackedT))), sizeof(PackedT));
++                        if constexpr (BitsPerPixel(M) == 24)
++                            *out++ = v & 0x00FFFFFFu;
++                        else if constexpr (BitsPerPixel(M) == 4)
++                            *out++ = (static_cast<u32>(v) >> (bits % 8)) & 0x0Fu;
++                        else
++                            *out++ = v;
++                    }
++                }
++            }
++        }
++    }
++
++    RowsResult WriteRows(u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, const u8* src)
++    {
++        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
++        {
++        case C32: return writeRows<C32>(PageTableC32, data, bp, bw, x, y, w, h, src);
++        case Z32: return writeRows<Z32>(PageTableZ32, data, bp, bw, x, y, w, h, src);
++        case C24: return writeRows<C24>(PageTableC32, data, bp, bw, x, y, w, h, src);
++        case Z24: return writeRows<Z24>(PageTableZ32, data, bp, bw, x, y, w, h, src);
++        case C16: return writeRows<C16>(PageTableC16, data, bp, bw, x, y, w, h, src);
++        case C16S: return writeRows<C16S>(PageTableC16S, data, bp, bw, x, y, w, h, src);
++        case Z16: return writeRows<Z16>(PageTableZ16, data, bp, bw, x, y, w, h, src);
++        case Z16S: return writeRows<Z16S>(PageTableZ16S, data, bp, bw, x, y, w, h, src);
++        case P8: return writeRows<P8>(PageTableP8, data, bp, bw, x, y, w, h, src);
++        case P8H: return writeRows<P8H>(PageTableC32, data, bp, bw, x, y, w, h, src);
++        case P4: return writeRows<P4>(PageTableP4, data, bp, bw, x, y, w, h, src);
++        case P4HL: return writeRows<P4HL>(PageTableC32, data, bp, bw, x, y, w, h, src);
++        case P4HH: return writeRows<P4HH>(PageTableC32, data, bp, bw, x, y, w, h, src);
++        default: return RowsResult::Unsupported;
++        }
++    }
++
++    void ReadRows(const u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, u32* out)
++    {
++        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
++        {
++        case C32: readRows<C32>(PageTableC32, data, bp, bw, x, y, w, h, out); return;
++        case Z32: readRows<Z32>(PageTableZ32, data, bp, bw, x, y, w, h, out); return;
++        case C24: readRows<C24>(PageTableC32, data, bp, bw, x, y, w, h, out); return;
++        case Z24: readRows<Z24>(PageTableZ32, data, bp, bw, x, y, w, h, out); return;
++        case C16: readRows<C16>(PageTableC16, data, bp, bw, x, y, w, h, out); return;
++        case C16S: readRows<C16S>(PageTableC16S, data, bp, bw, x, y, w, h, out); return;
++        case Z16: readRows<Z16>(PageTableZ16, data, bp, bw, x, y, w, h, out); return;
++        case Z16S: readRows<Z16S>(PageTableZ16S, data, bp, bw, x, y, w, h, out); return;
++        case P8: readRows<P8>(PageTableP8, data, bp, bw, x, y, w, h, out); return;
++        case P8H: readRows<P8H>(PageTableC32, data, bp, bw, x, y, w, h, out); return;
++        case P4: readRows<P4>(PageTableP4, data, bp, bw, x, y, w, h, out); return;
++        case P4HL: readRows<P4HL>(PageTableC32, data, bp, bw, x, y, w, h, out); return;
++        case P4HH: readRows<P4HH>(PageTableC32, data, bp, bw, x, y, w, h, out); return;
++        default:
++            for (usz i = 0; i < static_cast<usz>(w) * h; ++i)
++                out[i] = 0u;
++            return;
++        }
++    }
++
+     void WriteNull(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value)
+     {
+     }

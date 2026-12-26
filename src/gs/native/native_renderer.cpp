@@ -16,9 +16,10 @@
 //     now).
 //   - Textures: a CPU copy of GS memory kept by replaying the uploads
 //     through a GSCpuBackend that never draws, decoded per texture (PSMCT32,
-//     PSMCT24, PSMCT16, PSMT8, PSMT4 with the CLUT) into a cache invalidated
-//     by uploads to the texture's pages. A texture at a colour surface's
-//     address samples that surface.
+//     PSMCT24, PSMCT16, PSMT8, PSMT4 with the CLUT) into a cache checked
+//     again when an upload changed the texture's pages (texture_memory.h,
+//     findings/79). A texture at a colour surface's address samples that
+//     surface.
 //   - Pixels: GS blending as Vulkan blend factors (the alpha scale makes
 //     As a plain SRC_ALPHA, prim.frag), alpha test and AFAIL as one or two
 //     draws, depth test GEQUAL/GREATER/ALWAYS/NEVER, FBMSK as a colour
@@ -31,6 +32,7 @@
 
 #include "diagnostics/hitch_log.h"
 #include "gs/native/pipeline_store.h"
+#include "gs/native/texture_memory.h"
 
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_memory.h"
@@ -488,21 +490,21 @@ namespace ben10::native
         struct DecodedTexture
         {
             Vulkan::ImageHandle image;
-            uint32_t firstPage = 0;
-            uint32_t endPage = 0;
             uint64_t lastUse = 0;
-            uint64_t contentHash = 0; // GS memory of [firstPage, endPage) when decoded
-            bool maybeChanged = false; // an upload touched those pages since
+            uint64_t contentHash = 0; // the texture's pages of GS memory when decoded
+            uint64_t checkedAt = 0;   // PageWrites::now() when they last had that hash
         };
 
-        // FNV-1a over 64-bit words: GS memory pages and CLUTs.
-        uint64_t hashWords(const void *data, size_t bytes, uint64_t hash = 1469598103934665603ull)
+        // A texture whose GS memory holds something else now, kept in case
+        // the same contents come back (GraniteRenderer::texture).
+        struct ReplacedTexture
         {
-            const auto *words = static_cast<const uint64_t *>(data);
-            for (size_t i = 0; i < bytes / 8u; ++i)
-                hash = (hash ^ words[i]) * 1099511628211ull;
-            return hash;
-        }
+            Vulkan::ImageHandle image;
+            uint64_t lastUse = 0;
+            uint64_t bytes = 0;
+        };
+        constexpr uint64_t kReplacedTextureBytes = 32ull << 20; // at most, all together
+        constexpr uint64_t kReplacedTextureFrames = 8u;         // and not used for so long
 
         // The primitives' vertex layout (prim.vert).
         void setVertexFormat(Vulkan::CommandBuffer &cmd)
@@ -1082,6 +1084,7 @@ namespace ben10::native
                     m_device->wait_idle();
                 m_surfaces.clear();
                 m_textures.clear();
+                m_replacedTextures.clear();
             }
 
             std::string description() const override { return m_description; }
@@ -1121,6 +1124,7 @@ namespace ben10::native
                 const size_t bytes = std::min<size_t>(c.count, m_vram.size());
                 if (c.first + bytes <= frame.data.size())
                     std::memcpy(m_vram.data(), frame.data.data() + c.first, bytes);
+                m_pageWrites.markAll();
                 m_cmd = m_device->request_command_buffer();
                 std::fprintf(stderr, "[gs-native] VBlank %llu: GS memory taken from the previous renderer\n",
                              static_cast<unsigned long long>(frame.vblank));
@@ -1199,10 +1203,17 @@ namespace ben10::native
                         // Only the CPU copy of GS memory changes: the pass
                         // stays open (removeSurface ends it if needed).
                         m_memory->BeginTransfer(c.transfer);
-                        uploadTouches(c.transfer);
+                        endUploadedSurfaces(c.transfer);
+                        m_transfer = c.transfer;
+                        if (c.transfer.direction == 2u) // local to local: done at once, no data follows
+                            markUploaded(m_transfer);
                         break;
                     case Command::Kind::TransferData:
                         m_memory->UploadImage(frame.data.data() + c.first, c.count);
+                        if (m_memory->TakeUploadChanged())
+                            markUploaded(m_transfer);
+                        else
+                            ++m_stats.uploadsUnchanged;
                         break;
                     case Command::Kind::Clut:
                         loadClut(c.tex0, c.texclut);
@@ -1592,10 +1603,10 @@ namespace ben10::native
 
             std::string statsLine() const override
             {
-                char text[768];
+                char text[896];
                 std::snprintf(text, sizeof(text),
                               "%llu draws, %llu passes, %zu surfaces (%llu MB, %llu images made, %llu freed for memory), %zu textures (%llu decoded, %llu unchanged after "
-                              "an upload), %llu depth "
+                              "an upload, %llu found again), %llu uploads that changed nothing, %llu depth "
                               "clears drawn as colour, %llu draws without their depth buffer, %llu blend "
                               "equations approximated, %llu feedback draws from a copy, %llu feedback draws skipped",
                               static_cast<unsigned long long>(m_stats.draws),
@@ -1605,6 +1616,8 @@ namespace ben10::native
                               static_cast<unsigned long long>(m_stats.surfacesEvicted), m_textures.size(),
                               static_cast<unsigned long long>(m_stats.decoded),
                               static_cast<unsigned long long>(m_stats.revalidated),
+                              static_cast<unsigned long long>(m_stats.foundAgain),
+                              static_cast<unsigned long long>(m_stats.uploadsUnchanged),
                               static_cast<unsigned long long>(m_stats.colourIntoDepth),
                               static_cast<unsigned long long>(m_stats.depthMismatch),
                               static_cast<unsigned long long>(m_stats.blendApproximated),
@@ -1795,6 +1808,8 @@ namespace ben10::native
                 if (needed != UINT64_MAX && total + needed <= m_surfaceBudget)
                     return;
                 m_imagePool.clear();
+                m_replacedTextures.clear();
+                m_replacedBytes = 0u;
                 total = surfaceBytes();
                 while (needed == UINT64_MAX || total + needed > m_surfaceBudget)
                 {
@@ -1851,6 +1866,16 @@ namespace ben10::native
                 {
                     if (now - it->second.lastUse > 120u)
                         it = m_textures.erase(it);
+                    else
+                        ++it;
+                }
+                for (auto it = m_replacedTextures.begin(); it != m_replacedTextures.end();)
+                {
+                    if (now - it->second.lastUse > kReplacedTextureFrames)
+                    {
+                        m_replacedBytes -= it->second.bytes;
+                        it = m_replacedTextures.erase(it);
+                    }
                     else
                         ++it;
                 }
@@ -2019,8 +2044,9 @@ namespace ben10::native
 
             // ---- GS memory -----------------------------------------------
 
-            // Pages a host-to-local transfer writes (conservative).
-            void uploadTouches(const GSTransferCommand &t)
+            // A host-to-local transfer starts: colour surfaces in its pages
+            // (a conservative range) end.
+            void endUploadedSurfaces(const GSTransferCommand &t)
             {
                 uint32_t firstPage = 0, endPage = 0;
                 pageRange(t.bitbltbuf.dbp, t.bitbltbuf.dbw, t.bitbltbuf.dpsm,
@@ -2039,12 +2065,17 @@ namespace ben10::native
                     }
                     ++i;
                 }
-                // Decoded textures there may have changed: checked against
-                // their GS memory the next time they are used (the game
-                // uploads many textures again every frame, unchanged).
-                for (auto &entry : m_textures)
-                    if (firstPage < entry.second.endPage && endPage > entry.second.firstPage)
-                        entry.second.maybeChanged = true;
+            }
+
+            // The transfer's data changed GS memory (often it does not: the
+            // game uploads many textures again every frame). Textures made
+            // from those pages are checked the next time they are used.
+            void markUploaded(const GSTransferCommand &t)
+            {
+                // DBW 0 counts as 1, as in GSCpuBackend::UploadImage.
+                forEachPageRun(t.bitbltbuf.dpsm, t.bitbltbuf.dbp, std::max<uint32_t>(1u, t.bitbltbuf.dbw), t.trxpos.dsax,
+                               t.trxpos.dsay, t.trxreg.rrw, t.trxreg.rrh,
+                               [&](uint32_t first, uint32_t count) { m_pageWrites.mark(first, count); });
             }
 
             // CLD (GS manual 7.2, TEX0): when a CLUT load happens; CBP0/1
@@ -2077,7 +2108,6 @@ namespace ben10::native
                 const bool fourBit = tex0.psm == 0x14u || tex0.psm == 0x24u || tex0.psm == 0x2Cu;
                 const bool sixteenBit = tex0.cpsm == 0x02u || tex0.cpsm == 0x0Au;
                 const uint32_t entries = fourBit ? 16u : 256u;
-                m_pageCache.Invalidate();
                 // CSA in units of 16 entries (32-bit CLUTs: 0-15). As
                 // PS2Recomp's CPU GS (GSCpuBackend::LoadClutUnlocked): a
                 // 4-bit CLUT goes to entries CSA*16 on; an 8-bit 32-bit CSM1
@@ -2085,32 +2115,25 @@ namespace ben10::native
                 // own index.
                 const uint32_t start = (uint32_t(tex0.csa) & (sixteenBit ? 0x1Fu : 0x0Fu)) * 16u;
                 const bool suffix = tex0.csm == 0u && !sixteenBit && !fourBit;
+                // CSM1: a 16x16 (or 8x2) image. CSM2: a line at COU, COV in a
+                // buffer CBW wide.
+                uint32_t source[256];
+                if (tex0.csm == 0u)
+                    GSMem::ReadRows(m_vram.data(), tex0.cpsm, tex0.cbp, 1u, 0u, 0u, fourBit ? 8u : 16u, fourBit ? 2u : 16u, source);
+                else
+                    GSMem::ReadRows(m_vram.data(), tex0.cpsm, tex0.cbp, texclut.cbw ? texclut.cbw : 1u, uint32_t(texclut.cou) * 16u,
+                                    texclut.cov, entries, 1u, source);
                 for (uint32_t i = suffix ? start : 0u; i < entries; ++i)
                 {
-                    uint32_t x, y, width = 1u;
-                    if (tex0.csm == 0u)
-                    {
-                        // CSM1: the CLUT is a 16x16 (or 8x2) block with
-                        // entries 8-15 and 16-23 of each 32 swapped.
-                        const uint32_t swizzled = fourBit ? i : ((i & ~0x18u) | ((i & 0x08u) << 1u) | ((i & 0x10u) >> 1u));
-                        x = fourBit ? (swizzled & 7u) : (swizzled & 15u);
-                        y = fourBit ? (swizzled >> 3u) : (swizzled >> 4u);
-                    }
-                    else
-                    {
-                        // CSM2: a line at COU, COV in a buffer CBW wide.
-                        width = texclut.cbw ? texclut.cbw : 1u;
-                        x = uint32_t(texclut.cou) * 16u + i;
-                        y = texclut.cov;
-                    }
-                    const uint32_t raw = GSMem::ReadTexture(m_pageCache, m_vram.data(), tex0.cpsm, tex0.cbp, width, x, y);
+                    // CSM1 has entries 8-15 and 16-23 of each 32 swapped.
+                    const uint32_t at = (tex0.csm != 0u || fourBit) ? i : ((i & ~0x18u) | ((i & 0x08u) << 1u) | ((i & 0x10u) >> 1u));
+                    const uint32_t raw = source[at];
                     m_clut[(suffix ? i : start + i) & 0x1FFu] = sixteenBit ? expand16(raw, 0u) : raw;
                     m_clutIsSixteen = sixteenBit;
                 }
-                m_pageCache.Invalidate();
                 // Textures key on the CLUT's contents, not on the load: the
                 // game reloads the same CLUT with every TEX0.
-                m_clutHash = hashWords(m_clut, sizeof(m_clut), m_clutIsSixteen ? 1u : 2u);
+                m_clutHash = hashContent(m_clut, sizeof(m_clut), m_clutIsSixteen ? 1u : 2u);
             }
 
             // A 16-bit texel (or CLUT entry) as 32-bit RGBA; alpha from TEXA
@@ -2178,70 +2201,105 @@ namespace ben10::native
                     levelTbp[level] = uint32_t((mip >> (20u * slot)) & 0x3FFFu);
                     levelTbw[level] = std::max<uint32_t>(1u, uint32_t((mip >> (20u * slot + 14u)) & 0x3Fu));
                 }
-                uint32_t firstPage = UINT32_MAX, endPage = 0;
-                uint32_t levelFirst[7], levelEnd[7];
-                for (uint32_t level = 0; level < levels; ++level)
-                {
-                    pageRange(levelTbp[level], levelTbw[level], t.psm, std::max(1u, h >> level), levelFirst[level],
-                              levelEnd[level]);
-                    firstPage = std::min(firstPage, levelFirst[level]);
-                    endPage = std::max(endPage, levelEnd[level]);
-                }
-                auto contentOf = [&]() {
-                    uint64_t content = 1469598103934665603ull;
+                // The pages of GS memory the texture is read from.
+                auto forEachRun = [&](auto &&visit) {
                     for (uint32_t level = 0; level < levels; ++level)
-                    {
-                        const size_t begin = size_t(levelFirst[level]) * 8192u;
-                        const size_t end = std::min<size_t>(size_t(levelEnd[level]) * 8192u, kVramBytes);
-                        if (begin < end)
-                            content = hashWords(m_vram.data() + begin, end - begin, content);
-                    }
-                    return content;
+                        forEachPageRun(t.psm, levelTbp[level], levelTbw[level], 0u, 0u, std::max(1u, w >> level),
+                                       std::max(1u, h >> level), visit);
                 };
+                uint64_t content = 0;
                 auto found = m_textures.find(hash);
                 if (found != m_textures.end())
                 {
                     DecodedTexture &cached = found->second;
                     cached.lastUse = m_frameNumber;
-                    if (!cached.maybeChanged)
+                    uint64_t newest = 0;
+                    forEachRun([&](uint32_t first, uint32_t count) { newest = std::max(newest, m_pageWrites.newest(first, count)); });
+                    if (newest <= cached.checkedAt)
                         return cached.image;
-                    const uint64_t content = contentOf();
-                    cached.maybeChanged = false;
-                    if (content == cached.contentHash)
-                    {
-                        ++m_stats.revalidated;
-                        return cached.image;
-                    }
-                    m_textures.erase(found);
                 }
-                std::vector<uint32_t> texels[7];
+                content = 1469598103934665603ull;
+                forEachRun([&](uint32_t first, uint32_t count) {
+                    content = hashContent(m_vram.data() + size_t(first) * kGsPageBytes, size_t(count) * kGsPageBytes, content);
+                });
+                DecodedTexture &entry = found != m_textures.end() ? found->second : m_textures[hash];
+                const uint64_t checkedAt = m_pageWrites.now();
+                if (entry.image && entry.contentHash == content)
+                {
+                    entry.checkedAt = checkedAt;
+                    ++m_stats.revalidated;
+                    return entry.image;
+                }
+                // Other contents: this texture is put aside, and its former
+                // contents may be among the ones put aside before (pages used
+                // for one texture after another, in every frame).
+                if (entry.image)
+                    keepReplaced(hash, entry);
+                entry.lastUse = m_frameNumber;
+                entry.contentHash = content;
+                entry.checkedAt = checkedAt;
+                entry.image = takeReplaced(hash, content);
+                if (entry.image)
+                {
+                    ++m_stats.foundAgain;
+                    return entry.image;
+                }
+                // Decoded: indexed formats through a table of their final
+                // colours, the others texel by texel.
+                const bool indexed = isIndexedPsm(t.psm);
+                uint32_t colours[256];
+                if (indexed)
+                    for (uint32_t i = 0; i < 256u; ++i)
+                        colours[i] = decodeTexel(i, k);
                 Vulkan::ImageInitialData initial[7];
-                m_pageCache.Invalidate();
                 for (uint32_t level = 0; level < levels; ++level)
                 {
                     const uint32_t lw = std::max(1u, w >> level);
                     const uint32_t lh = std::max(1u, h >> level);
-                    texels[level].resize(size_t(lw) * lh);
-                    for (uint32_t y = 0; y < lh; ++y)
-                        for (uint32_t x = 0; x < lw; ++x)
-                        {
-                            const uint32_t raw = GSMem::ReadTexture(m_pageCache, m_vram.data(), t.psm, levelTbp[level],
-                                                                    levelTbw[level], x, y);
-                            texels[level][size_t(y) * lw + x] = decodeTexel(raw, k);
-                        }
-                    initial[level] = {texels[level].data(), 0, 0};
+                    std::vector<uint32_t> &texels = m_texels[level];
+                    texels.resize(size_t(lw) * lh);
+                    GSMem::ReadRows(m_vram.data(), t.psm, levelTbp[level], levelTbw[level], 0u, 0u, lw, lh, texels.data());
+                    if (indexed)
+                        for (uint32_t &texel : texels)
+                            texel = colours[texel & 0xFFu];
+                    else
+                        for (uint32_t &texel : texels)
+                            texel = decodeTexel(texel, k);
+                    initial[level] = {texels.data(), 0, 0};
                 }
                 auto info = Vulkan::ImageCreateInfo::immutable_2d_image(w, h, VK_FORMAT_R8G8B8A8_UNORM);
                 info.levels = levels;
-                DecodedTexture decoded;
-                decoded.image = m_device->create_image(info, initial);
-                decoded.firstPage = firstPage;
-                decoded.endPage = endPage;
-                decoded.contentHash = contentOf();
-                decoded.lastUse = m_frameNumber;
+                entry.image = m_device->create_image(info, initial);
                 ++m_stats.decoded;
-                m_textures[hash] = decoded;
-                return decoded.image;
+                return entry.image;
+            }
+
+            // The textures put aside, by texture key and contents.
+            static uint64_t replacedKey(uint64_t key, uint64_t content) { return key + content * 0x9E3779B97F4A7C15ull; }
+
+            void keepReplaced(uint64_t key, const DecodedTexture &texture)
+            {
+                ReplacedTexture replaced;
+                replaced.image = texture.image;
+                replaced.lastUse = m_frameNumber;
+                for (uint32_t level = 0; level < texture.image->get_create_info().levels; ++level)
+                    replaced.bytes += uint64_t(texture.image->get_width(level)) * texture.image->get_height(level) * 4u;
+                if (m_replacedBytes + replaced.bytes > kReplacedTextureBytes)
+                    return; // dropped, as every replaced texture was before
+                if (m_replacedTextures.emplace(replacedKey(key, texture.contentHash), replaced).second)
+                    m_replacedBytes += replaced.bytes;
+            }
+
+            // The image of texture `key` with these contents, or null.
+            Vulkan::ImageHandle takeReplaced(uint64_t key, uint64_t content)
+            {
+                const auto found = m_replacedTextures.find(replacedKey(key, content));
+                if (found == m_replacedTextures.end())
+                    return {};
+                Vulkan::ImageHandle image = found->second.image;
+                m_replacedBytes -= found->second.bytes;
+                m_replacedTextures.erase(found);
+                return image;
             }
 
             // A displayed buffer that was never drawn into (only uploaded):
@@ -2250,16 +2308,10 @@ namespace ben10::native
                                               uint32_t width, uint32_t height)
             {
                 std::vector<uint32_t> pixels(size_t(width) * height);
-                m_pageCache.Invalidate();
                 const bool sixteen = psm == 0x02u || psm == 0x0Au;
-                for (uint32_t y = 0; y < height; ++y)
-                    for (uint32_t x = 0; x < width; ++x)
-                    {
-                        uint32_t c = GSMem::ReadTexture(m_pageCache, m_vram.data(), psm, fbp * 32u, fbw, dbx + x, dby + y);
-                        if (sixteen)
-                            c = expand16(c, 0u);
-                        pixels[size_t(y) * width + x] = c | 0xFF000000u;
-                    }
+                GSMem::ReadRows(m_vram.data(), psm, fbp * 32u, fbw, dbx, dby, width, height, pixels.data());
+                for (uint32_t &c : pixels)
+                    c = (sixteen ? expand16(c, 0u) : c) | 0xFF000000u;
                 auto info = Vulkan::ImageCreateInfo::immutable_2d_image(width, height, VK_FORMAT_R8G8B8A8_UNORM);
                 Vulkan::ImageInitialData initial = {pixels.data(), 0, 0};
                 return m_device->create_image(info, &initial);
@@ -2870,7 +2922,9 @@ namespace ben10::native
                 uint64_t feedback = 0;       // draws sampling their own surface, skipped
                 uint64_t feedbackCopied = 0; // the same, drawn from a copy (findings/59)
                 uint64_t presented = 0;
-                uint64_t revalidated = 0;
+                uint64_t revalidated = 0;      // textures whose pages changed and changed back
+                uint64_t foundAgain = 0;       // textures with contents they had some frames before
+                uint64_t uploadsUnchanged = 0; // data that GS memory held already
                 uint64_t imagesCreated = 0;
                 uint64_t surfacesEvicted = 0;    // freed for the memory budget
                 uint64_t allocationFailures = 0; // surfaces the GPU had no memory for
@@ -2915,12 +2969,16 @@ namespace ben10::native
 
             std::vector<uint8_t> m_vram;
             std::unique_ptr<GSCpuBackend> m_memory;
-            GSMem::TexturePageCache m_pageCache;
+            GSTransferCommand m_transfer{}; // the host-to-local transfer in progress
+            PageWrites m_pageWrites;        // what the uploads changed
             uint32_t m_clut[512] = {};
             bool m_clutIsSixteen = false;
             uint32_t m_clutCbp[2] = {0u, 0u}; // as PS2Recomp's CPU GS
             uint64_t m_clutHash = 0;
             std::unordered_map<uint64_t, DecodedTexture> m_textures;
+            std::unordered_map<uint64_t, ReplacedTexture> m_replacedTextures;
+            uint64_t m_replacedBytes = 0;
+            std::vector<uint32_t> m_texels[7]; // texture(): a level each
 
             PushConstants m_push = {};
             uint32_t m_pushBaseFlags = 0;
