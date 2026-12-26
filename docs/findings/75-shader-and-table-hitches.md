@@ -159,14 +159,10 @@ with patch 0002 alone: without it the random frames ran out of memory.
 
 ## 6. Not checked
 
-- A second start with a file that holds real driver data (s.7 is a first
-  start).
 - MSVC and clang-cl.
 - Closing the real window: the hooks were called by the test program.
 - Two copies of the game writing the file in the same moment: they share the
   temporary name; the checksum refuses a mixed file, which is then made again.
-- The driver's part of the file when it is read: its load time and what
-  amdvlk gains from it are not known.
 - Which states levels not played yet use beyond the census: the log lines
   of s.4 will tell.
 - paraLLEl-GS uses the same patched Granite; three of its files were
@@ -197,3 +193,8 @@ levels, and the map.
 - No `[hitch]` and no `[disc]` line, and no call that held a thread for
   10 ms or more (findings/76, 77). Space Needle, where the disc's long frames
   were seen, was not in this session.
+
+The next start read the file: 131 states in 10 ms (the longest 0.6 ms),
+with 1,773 KB of driver cache. One state was still compiled while drawing,
+20 ms before the title screen (key 3c359e3). Challenge 55, 56 seconds: 60.0
+on average, longest frame 34 ms.
