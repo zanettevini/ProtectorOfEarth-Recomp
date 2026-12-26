@@ -897,6 +897,11 @@ namespace ben10::native
 
     }
 
+    void nameThisThread(const char *name)
+    {
+        ThreadNaming::SetCurrentThreadName(name);
+    }
+
     void registerAppliers()
     {
         // The resolution and the picture options can change while the game

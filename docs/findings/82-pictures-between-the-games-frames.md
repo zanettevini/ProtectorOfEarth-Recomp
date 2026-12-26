@@ -110,6 +110,10 @@ the display copy, the background's clear; the camera moves and turns.
   of that; a display of 144 Hz took 139.9; from a game at 30, 144.0.
 - ThreadSanitizer: nothing in the port's code. ctest: 236 of 236, 12 of them new
   (`test_frame_motion.cpp`). Windows: syntax checked (GCC and Clang, MinGW).
+  That missed a build failure with Microsoft's headers: Granite includes
+  `<windows.h>` only for them, and it clashes with `ThreadNaming.h`. For files
+  that include Granite the check needs `-DSTRICT -include windows.h`, which
+  gives the same two errors.
 
 ## 6. Not checked
 

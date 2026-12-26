@@ -21,8 +21,6 @@
 
 #include "gs/native/frame_motion.h"
 
-#include "ThreadNaming.h"
-
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -38,6 +36,12 @@
 
 namespace ben10::native
 {
+    // This thread's name for profilers and debuggers (native_install.cpp). Not
+    // through ThreadNaming.h here: it declares a few Windows functions itself,
+    // and native_renderer.cpp also gets <windows.h> from Granite when built
+    // with Microsoft's headers (the two do not go together).
+    void nameThisThread(const char *name);
+
     inline double motionSeconds()
     {
         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -78,7 +82,7 @@ namespace ben10::native
                 std::lock_guard<std::mutex> lock(m_lock);
                 if (!m_thread.joinable())
                     m_thread = std::thread([this] {
-                        ThreadNaming::SetCurrentThreadName("Motion");
+                        nameThisThread("Motion");
                         loop();
                     });
                 m_queue.push_back({before, now, farthest});
