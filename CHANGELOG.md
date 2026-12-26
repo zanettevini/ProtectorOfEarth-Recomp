@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Saves are always whole.** Closing or crashing the game while it saves
+  can no longer damage a save: the old or the new one is there at the next
+  start. The version before the last save is kept in
+  `game/saves/mc0-previous`. The files are the same as before
+  (findings/78; `BEN10_NATIVE_SAVES=0` turns it off).
 - **Texture uploads** take a fraction of the CPU time they did, on the
   renderer's thread (findings/79, patch 0126).
 - **Drawing** costs that thread less too, most of all with Close Gaps on,

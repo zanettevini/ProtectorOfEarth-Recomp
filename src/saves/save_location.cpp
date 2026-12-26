@@ -14,6 +14,10 @@
 //   there; the old copy is left as it is (AGENTS.md s.6: saves are copied,
 //   never moved). If the folder cannot be created or the copy fails, the
 //   cards stay where the runtime puts them, and the log says why.
+//   Then recoverCard (card_files.cpp, findings/78) locks the card against a
+//   second copy of the game and puts aside what a run that stopped in the
+//   middle of a save left beside it, also when PS2Recomp's handlers answer
+//   the game (BEN10_NATIVE_SAVES=0). It changes nothing on the card.
 //
 // HOW IT HOOKS IN
 //   A game override: PS2Runtime::loadELF sets the I/O paths from the ELF
@@ -22,6 +26,8 @@
 //   PS2Runtime::setIoPaths. The memory card stubs and the IOP's file
 //   system read the paths at every call; card 1's folder is derived from
 //   card 0's ("mc0" -> sibling "mc1").
+
+#include "card_files.h"
 
 #include "ps2_runtime.h"
 #include "game_overrides.h"
@@ -58,21 +64,29 @@ namespace ben10::saves
             return fs::is_directory(newCard, ec);
         if (!oldCard.empty() && fs::is_directory(oldCard, ec))
         {
-            fs::copy(oldCard, newCard, fs::copy_options::recursive, ec);
+            // Under another name until it is whole: a copy that was
+            // interrupted must not be taken for the card at the next start.
+            fs::path unfinished = newCard;
+            unfinished += "-copying";
+            fs::remove_all(unfinished, ec);
+            ec.clear();
+            fs::copy(oldCard, unfinished, fs::copy_options::recursive, ec);
+            if (!ec)
+                fs::rename(unfinished, newCard, ec);
             if (ec)
             {
                 std::fprintf(stderr, "[saves] could not copy %s to %s: %s\n",
-                             oldCard.string().c_str(), newCard.string().c_str(), ec.message().c_str());
-                fs::remove_all(newCard, ec);
+                             shownPath(oldCard).c_str(), shownPath(newCard).c_str(), ec.message().c_str());
+                fs::remove_all(unfinished, ec);
                 return false;
             }
             std::fprintf(stderr, "[saves] copied %s to %s (the old folder is kept)\n",
-                         oldCard.string().c_str(), newCard.string().c_str());
+                         shownPath(oldCard).c_str(), shownPath(newCard).c_str());
         }
         return true;
     }
 
-    void apply(PS2Runtime &)
+    void placeCards()
     {
         PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();
         const fs::path oldCard0 = paths.mcRoot; // <elf dir>/mc0, set by loadELF
@@ -83,7 +97,7 @@ namespace ben10::saves
             if (paths.elfDirectory.empty())
             {
                 std::fprintf(stderr, "[saves] the game folder is not known; memory cards stay in %s\n",
-                             oldCard0.string().c_str());
+                             shownPath(oldCard0).c_str());
                 return;
             }
             folder = paths.elfDirectory / "saves";
@@ -94,7 +108,7 @@ namespace ben10::saves
         if (ec)
         {
             std::fprintf(stderr, "[saves] could not create %s (%s); memory cards stay in %s\n",
-                         folder.string().c_str(), ec.message().c_str(), oldCard0.string().c_str());
+                         shownPath(folder).c_str(), ec.message().c_str(), shownPath(oldCard0).c_str());
             return;
         }
 
@@ -107,13 +121,23 @@ namespace ben10::saves
         const fs::path oldCard1 = oldCard0.empty() ? fs::path() : oldCard0.parent_path() / "mc1";
         if (!prepareCard(oldCard0, newCard0) || !prepareCard(oldCard1, folder / "mc1"))
         {
-            std::fprintf(stderr, "[saves] memory cards stay in %s\n", oldCard0.string().c_str());
+            std::fprintf(stderr, "[saves] memory cards stay in %s\n", shownPath(oldCard0).c_str());
             return;
         }
 
         paths.mcRoot = newCard0;
         PS2Runtime::setIoPaths(paths);
-        std::fprintf(stderr, "[saves] memory card 0: %s\n", newCard0.string().c_str());
+        std::fprintf(stderr, "[saves] memory card 0: %s\n", shownPath(newCard0).c_str());
+    }
+
+    void apply(PS2Runtime &)
+    {
+        placeCards();
+        const fs::path card0 = PS2Runtime::getIoPaths().mcRoot; // wherever it ended up
+        if (card0.empty())
+            return;
+        recoverCard(card0);
+        recoverCard(cardFolder(card0, 1));
     }
 }
 

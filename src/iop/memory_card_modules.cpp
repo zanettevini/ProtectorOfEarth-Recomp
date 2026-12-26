@@ -4,8 +4,9 @@
 //   The game loads MCMAN.IRX and MCSERV.IRX, the IOP side of the memory
 //   card, and PS2Recomp's IOP interpreter ran them. The EE side never uses
 //   them: the game's whole memory-card library (sceMcInit 0x001C2088 and
-//   the rest) is bound to PS2Recomp's memory-card handlers, which keep each
-//   card as a folder on the PC (ben10_poe.toml, findings/18 s.3). Nothing
+//   the rest) is the port's own (src/saves/memory_card_native.cpp,
+//   findings/78; PS2Recomp's handlers with BEN10_NATIVE_SAVES=0), and keeps
+//   each card as a folder on the PC (findings/18 s.3). Nothing
 //   else imports their exports (tools/analyzer/irx_imports.py: MCSERV
 //   imports MCMAN; MCMAN, PADMAN and MTAPMAN import SIO2MAN).
 //

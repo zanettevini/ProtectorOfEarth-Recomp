@@ -369,6 +369,6 @@ partial tilt from the keyboard are not handled.
   2-3 frames per second (frames counted by the game over 30 s, -O0 build,
   software OpenGL under Xvfb); the rest of the level is not played yet.
 - The heap: 36 KB left under `0x01FE0000` in the first level (R19).
-- The memory card is still the runtime's generic handler (status
-  "emulated" on the README board); the native goal is the port's own save
-  system.
+- The memory card library is the port's own since
+  [78](78-the-ports-own-saves.md); s.3 describes PS2Recomp's handlers, which
+  `BEN10_NATIVE_SAVES=0` still selects.

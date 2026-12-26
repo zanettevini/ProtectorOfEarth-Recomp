@@ -38,7 +38,10 @@ settings back).
 
 Folders (inside the install folder)
 -----------------------------------
-game\saves   your saves (memory cards); keep a copy before updating
+game\saves   your saves (memory cards); keep a copy before updating.
+             mc0-previous there is each save as it was before the last
+             time the game saved: to go back, close the game and copy
+             its folder into mc0
 logs         one log per game session, and setup.log
 reports      the bug reports you sent
 source       the port's source code and its build

@@ -383,7 +383,10 @@ The libpad, memory-card, CDARB and LIBSD IRX modules are not loaded: the
 port answers for them (findings/40). For comparisons:
 `BEN10_NATIVE_PADMAN=0` (PS2Recomp's pad stubs and PADMAN.IRX),
 `BEN10_NATIVE_MCSERV=0` (MCMAN and MCSERV), `BEN10_NATIVE_CDARB=0`
-(CDARB.IRX serves the disc reads). The movie player's IOP sound module is
+(CDARB.IRX serves the disc reads). `BEN10_NATIVE_SAVES=0` gives the
+memory card back to PS2Recomp's handlers: same folder and same files, but
+written in place, so stopping the program in the middle of a save can
+damage it (findings/78). The movie player's IOP sound module is
 the port's code too (findings/48): `BEN10_NATIVE_BINK_SND=0` runs its IRX
 in the IOP interpreter instead.
 
