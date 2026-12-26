@@ -31,6 +31,7 @@
 #include "gs/native/native_renderer.h"
 
 #include "diagnostics/hitch_log.h"
+#include "gs/native/gap_closer.h"
 #include "gs/native/pipeline_store.h"
 #include "gs/native/texture_memory.h"
 
@@ -63,6 +64,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace ben10::native
@@ -122,28 +124,9 @@ namespace ben10::native
         constexpr uint32_t FLAG_DITHER = 1u << 17;
         constexpr uint32_t FLAG_SPRITE = 1u << 18; // prim_constants.glsl
 
-        // Closing the gaps between polygons above 1x (findings/65 s.6-7).
-        //
-        // The game's meshes have sub-pixel gaps between neighbouring
-        // polygons whose edges do not have exactly the same vertices (the
-        // sky in Grand Canyon, the sea in Oil Derrick). At 640x448 no gap
-        // holds a PS2 sample point, so the PS2 never shows them; at a larger
-        // scale target pixels land in them and the background shows through
-        // as thin dark lines.
-        //
-        // Above 1x, the outline of each draw's mesh is pushed out by about a
-        // target pixel (closeGapsAmount). An edge is part of the outline when no
-        // other triangle of the draw has the same two vertices; the edges a
-        // mesh shares inside (a quad's diagonal, a strip's inner edges) stay
-        // where they are, so a translucent mesh is never drawn twice over
-        // itself. A gap is always between edges that are not shared, so both
-        // sides of it move and it closes. Each outline vertex moves once (all
-        // its triangles see the same new position): to where its two outline
-        // edges, each moved out, meet, limited to 3 times the amount at sharp
-        // corners. Colours, depth and texture coordinates stay with the
-        // vertex. Sprites (2D, edge-aligned, findings/43) keep their edges.
-        // Off unless BEN10_NATIVE_CLOSE_GAPS=1 (not yet seen to close the
-        // sky's line on Windows, findings/65 s.8).
+        // Closing the gaps between polygons above 1x (gap_closer.h,
+        // findings/65 s.6-11). Sprites (2D, edge-aligned, findings/43) keep
+        // their edges. Off unless BEN10_NATIVE_CLOSE_GAPS=1.
         bool closeGapsEnabled()
         {
             static const bool enabled = []
@@ -168,229 +151,11 @@ namespace ben10::native
             return amount;
         }
 
-        class GapCloser
-        {
-        public:
-            // `v`: a triangle list in PS2 pixels; `sx`, `sy`: target pixels
-            // per PS2 pixel; `amount`: target pixels.
-            template <typename V>
-            void apply(V *v, uint32_t count, float sx, float sy, float amount)
-            {
-                count -= count % 3u;
-                if (count == 0u)
-                    return;
-                // 1. One id per distinct position (exact float bits).
-                m_vertexIds.begin(count);
-                m_ids.resize(count);
-                m_px.clear();
-                m_py.clear();
-                for (uint32_t i = 0; i < count; ++i)
-                {
-                    uint32_t bx, by;
-                    std::memcpy(&bx, &v[i].x, 4);
-                    std::memcpy(&by, &v[i].y, 4);
-                    const uint64_t key = (uint64_t(bx) << 32) | by;
-                    bool added = false;
-                    const uint32_t id = m_vertexIds.find(key, uint32_t(m_px.size()), added);
-                    if (added)
-                    {
-                        m_px.push_back(v[i].x * sx);
-                        m_py.push_back(v[i].y * sy);
-                    }
-                    m_ids[i] = id;
-                }
-                // 2. How many triangles use each edge (degenerate ones none).
-                m_edges.begin(count);
-                m_live.assign(count / 3u, 0u);
-                for (uint32_t t = 0; t < count / 3u; ++t)
-                {
-                    const uint32_t a = m_ids[t * 3u], b = m_ids[t * 3u + 1u], c = m_ids[t * 3u + 2u];
-                    const float area2 = (m_px[b] - m_px[a]) * (m_py[c] - m_py[a]) - (m_px[c] - m_px[a]) * (m_py[b] - m_py[a]);
-                    if (a == b || b == c || a == c || !(std::fabs(area2) > 1e-4f))
-                        continue;
-                    m_live[t] = area2 > 0.0f ? 1u : 2u;
-                    bool added = false;
-                    ++m_edges.find(edgeKey(a, b), 0u, added);
-                    ++m_edges.find(edgeKey(b, c), 0u, added);
-                    ++m_edges.find(edgeKey(c, a), 0u, added);
-                }
-                // 3. The outward normals of the outline edges, per vertex.
-                const size_t n = m_px.size();
-                m_normals.assign(n * 4u, 0.0f); // first and second normal
-                m_normalCount.assign(n, 0u);
-                m_sumX.assign(n, 0.0f);
-                m_sumY.assign(n, 0.0f);
-                for (uint32_t t = 0; t < count / 3u; ++t)
-                {
-                    if (!m_live[t])
-                        continue;
-                    // With a positive signed area the inside lies to the left
-                    // of each edge (-ey, ex), the outside at (ey, -ex).
-                    const float orient = m_live[t] == 1u ? 1.0f : -1.0f;
-                    for (uint32_t e = 0; e < 3u; ++e)
-                    {
-                        const uint32_t i = m_ids[t * 3u + e], j = m_ids[t * 3u + (e + 1u) % 3u];
-                        if (m_edges.get(edgeKey(i, j)) != 1u)
-                            continue; // shared inside the mesh
-                        const float ex = m_px[j] - m_px[i], ey = m_py[j] - m_py[i];
-                        const float len = std::sqrt(ex * ex + ey * ey);
-                        if (!(len > 1e-6f))
-                            continue;
-                        const float nx = orient * ey / len, ny = orient * -ex / len;
-                        addNormal(i, nx, ny);
-                        addNormal(j, nx, ny);
-                    }
-                }
-                // 4. Each outline vertex's move.
-                m_dx.assign(n, 0.0f);
-                m_dy.assign(n, 0.0f);
-                const float limit = 3.0f * amount;
-                for (size_t k = 0; k < n; ++k)
-                {
-                    float dx = 0.0f, dy = 0.0f;
-                    if (m_normalCount[k] == 2u)
-                    {
-                        // Both edges moved out by `amount`: n1.d = n2.d = amount.
-                        const float n1x = m_normals[k * 4u], n1y = m_normals[k * 4u + 1u];
-                        const float n2x = m_normals[k * 4u + 2u], n2y = m_normals[k * 4u + 3u];
-                        const float det = n1x * n2y - n1y * n2x;
-                        if (std::fabs(det) > 0.05f)
-                        {
-                            dx = amount * (n2y - n1y) / det;
-                            dy = amount * (n1x - n2x) / det;
-                        }
-                        else
-                            direction(m_sumX[k], m_sumY[k], amount, dx, dy); // nearly straight
-                    }
-                    else if (m_normalCount[k] != 0u)
-                        direction(m_sumX[k], m_sumY[k], amount, dx, dy); // an odd vertex
-                    const float len = std::sqrt(dx * dx + dy * dy);
-                    if (len > limit)
-                    {
-                        dx *= limit / len;
-                        dy *= limit / len;
-                    }
-                    m_dx[k] = dx;
-                    m_dy[k] = dy;
-                }
-                // 5. The new positions.
-                for (uint32_t i = 0; i < count; ++i)
-                {
-                    const uint32_t k = m_ids[i];
-                    if (m_dx[k] != 0.0f || m_dy[k] != 0.0f)
-                    {
-                        v[i].x = (m_px[k] + m_dx[k]) / sx;
-                        v[i].y = (m_py[k] + m_dy[k]) / sy;
-                    }
-                }
-            }
-
-        private:
-            static uint64_t edgeKey(uint32_t a, uint32_t b)
-            {
-                return a < b ? (uint64_t(a) << 32) | b : (uint64_t(b) << 32) | a;
-            }
-            void addNormal(uint32_t k, float nx, float ny)
-            {
-                if (m_normalCount[k] < 2u)
-                {
-                    m_normals[k * 4u + m_normalCount[k] * 2u] = nx;
-                    m_normals[k * 4u + m_normalCount[k] * 2u + 1u] = ny;
-                }
-                ++m_normalCount[k];
-                m_sumX[k] += nx;
-                m_sumY[k] += ny;
-            }
-            static void direction(float x, float y, float amount, float &dx, float &dy)
-            {
-                const float len = std::sqrt(x * x + y * y);
-                if (len > 1e-3f)
-                {
-                    dx = amount * x / len;
-                    dy = amount * y / len;
-                }
-            }
-
-            // Open-addressing tables reused from draw to draw. A slot is in
-            // use when its stamp equals the current generation, so starting
-            // a draw costs nothing however large an earlier draw was (the
-            // first version used std::unordered_map, whose clear() walks
-            // every bucket: with thousands of draws a frame it brought the
-            // game to 10 frames/s, findings/65 s.8).
-            struct FlatTable
-            {
-                std::vector<uint64_t> keys;
-                std::vector<uint32_t> values;
-                std::vector<uint32_t> stamps;
-                uint32_t mask = 0;
-                uint32_t generation = 0;
-
-                void begin(size_t entries)
-                {
-                    size_t capacity = 64;
-                    while (capacity < entries * 2u)
-                        capacity <<= 1u;
-                    if (capacity > keys.size())
-                    {
-                        keys.assign(capacity, 0u);
-                        values.assign(capacity, 0u);
-                        stamps.assign(capacity, 0u);
-                        generation = 0;
-                    }
-                    mask = static_cast<uint32_t>(capacity - 1u);
-                    if (++generation == 0u)
-                    {
-                        std::fill(stamps.begin(), stamps.end(), 0u);
-                        generation = 1;
-                    }
-                }
-                // The value for `key`; a new key starts at `initial`.
-                // `added` says whether it was new.
-                uint32_t &find(uint64_t key, uint32_t initial, bool &added)
-                {
-                    uint64_t h = key * 0x9E3779B97F4A7C15ull;
-                    uint32_t slot = static_cast<uint32_t>(h >> 32) & mask;
-                    while (stamps[slot] == generation)
-                    {
-                        if (keys[slot] == key)
-                        {
-                            added = false;
-                            return values[slot];
-                        }
-                        slot = (slot + 1u) & mask;
-                    }
-                    stamps[slot] = generation;
-                    keys[slot] = key;
-                    values[slot] = initial;
-                    added = true;
-                    return values[slot];
-                }
-                uint32_t get(uint64_t key) const
-                {
-                    uint64_t h = key * 0x9E3779B97F4A7C15ull;
-                    uint32_t slot = static_cast<uint32_t>(h >> 32) & mask;
-                    while (stamps[slot] == generation)
-                    {
-                        if (keys[slot] == key)
-                            return values[slot];
-                        slot = (slot + 1u) & mask;
-                    }
-                    return 0u;
-                }
-            };
-            FlatTable m_vertexIds;
-            FlatTable m_edges;
-            std::vector<uint32_t> m_ids;
-            std::vector<uint8_t> m_live; // 0 degenerate, 1 positive area, 2 negative
-            std::vector<float> m_px, m_py, m_normals, m_sumX, m_sumY, m_dx, m_dy;
-            std::vector<uint32_t> m_normalCount;
-        };
-
-        bool isDepthPsm(uint32_t psm) { return psm == 0x30u || psm == 0x31u || psm == 0x32u || psm == 0x3Au; }
         bool isIndexedPsm(uint32_t psm)
         {
             return psm == 0x13u || psm == 0x14u || psm == 0x1Bu || psm == 0x24u || psm == 0x2Cu;
         }
+
         // Lines per page for a buffer format (GS manual 8.1: 32-bit pages
         // are 64x32, 16-bit 64x64).
         uint32_t pageLines(uint32_t psm)
@@ -702,6 +467,11 @@ namespace ben10::native
             {
                 std::vector<uint32_t> keys = m_fileKeys;
                 std::unordered_set<uint32_t> seen(keys.begin(), keys.end());
+                // A file from before findings/80 knows only one of the two
+                // passes such a draw can meet.
+                for (const uint32_t key : m_fileKeys)
+                    if (const uint32_t inside = insideDepthPass(key); seen.insert(inside).second)
+                        keys.push_back(inside);
                 for (const uint32_t key : commonPipelines())
                     if (seen.insert(key).second)
                         keys.push_back(key);
@@ -1014,7 +784,7 @@ namespace ben10::native
                 }
                 m_device = std::make_unique<Vulkan::Device>();
                 m_device->set_context(*m_context);
-                m_device->init_frame_contexts(3);
+                m_device->init_frame_contexts(kFrameContexts);
                 m_pipelines.openFile(*m_device, options.pipelineFile);
 
                 const Vulkan::ResourceLayout vertex = vertexLayout();
@@ -1192,6 +962,7 @@ namespace ben10::native
                     }
                 }
                 m_cmd = m_device->request_command_buffer();
+                openVertexBuffer(frame.vertices.size());
                 for (const Command &c : frame.commands)
                 {
                     switch (c.kind)
@@ -1229,6 +1000,7 @@ namespace ben10::native
                     }
                 }
                 endPass();
+                closeVertexBuffer();
                 if (m_snapshotPending && !m_snapshotFence)
                     m_device->submit(m_cmd, &m_snapshotFence);
                 else
@@ -1603,14 +1375,19 @@ namespace ben10::native
 
             std::string statsLine() const override
             {
-                char text[896];
+                char text[1024];
                 std::snprintf(text, sizeof(text),
-                              "%llu draws, %llu passes, %zu surfaces (%llu MB, %llu images made, %llu freed for memory), %zu textures (%llu decoded, %llu unchanged after "
-                              "an upload, %llu found again), %llu uploads that changed nothing, %llu depth "
+                              "%llu draws (%llu joined to the one before), %llu passes (%llu for another target, %llu for a "
+                              "depth buffer), %zu surfaces (%llu MB, %llu images made, %llu freed for memory), %zu textures "
+                              "(%llu decoded, %llu unchanged after an upload, %llu found again), %llu uploads that changed "
+                              "nothing, %llu depth "
                               "clears drawn as colour, %llu draws without their depth buffer, %llu blend "
                               "equations approximated, %llu feedback draws from a copy, %llu feedback draws skipped",
                               static_cast<unsigned long long>(m_stats.draws),
-                              static_cast<unsigned long long>(m_stats.passes), m_surfaces.size(),
+                              static_cast<unsigned long long>(m_stats.drawsJoined),
+                              static_cast<unsigned long long>(m_stats.passes),
+                              static_cast<unsigned long long>(m_stats.passesForTarget),
+                              static_cast<unsigned long long>(m_stats.passesForDepth), m_surfaces.size(),
                               static_cast<unsigned long long>(surfaceBytes() >> 20),
                               static_cast<unsigned long long>(m_stats.imagesCreated),
                               static_cast<unsigned long long>(m_stats.surfacesEvicted), m_textures.size(),
@@ -1996,10 +1773,17 @@ namespace ben10::native
 
             // ---- passes --------------------------------------------------
 
+            // A pass into these two. A draw without a depth buffer also goes
+            // into an open pass that has one, with the test ALWAYS and no write
+            // (nothing of it is used, and the two share pixel positions): the
+            // 2D and effects between the 3D's draws do not end its pass
+            // (findings/80 s.4). m_passDepth says what the pass has.
             void beginPass(Surface *color, Surface *depth)
             {
-                if (m_passOpen && color == m_passColor && depth == m_passDepth)
+                if (m_passOpen && color == m_passColor && (depth == m_passDepth || !depth))
                     return;
+                if (m_passOpen)
+                    ++(color == m_passColor ? m_stats.passesForDepth : m_stats.passesForTarget);
                 endPass();
                 for (Surface *s : {color, depth})
                 {
@@ -2036,8 +1820,10 @@ namespace ben10::native
             {
                 if (!m_passOpen)
                     return;
+                flushDraw();
                 m_cmd->end_render_pass();
                 m_passOpen = false;
+                m_state.key = nullptr;
                 m_passColor = nullptr;
                 m_passDepth = nullptr;
             }
@@ -2359,6 +2145,23 @@ namespace ben10::native
 
             // ---- drawing -------------------------------------------------
 
+            // What a draw's commands depend on, but for its vertices.
+            struct DrawState
+            {
+                const DrawKey *key = nullptr; // in the frame being drawn; null: nothing to compare with
+                const Surface *depth = nullptr;
+                const Surface *source = nullptr;
+                uint32_t row = 0;
+                uint32_t sourceRow = 0;
+                const Vulkan::Image *texture = nullptr;
+
+                bool sameAs(const DrawState &o) const
+                {
+                    return key && depth == o.depth && source == o.source && row == o.row && sourceRow == o.sourceRow &&
+                           texture == o.texture && key->drawsAs(*o.key);
+                }
+            };
+
             struct BlendSetup
             {
                 bool enable = false;
@@ -2471,46 +2274,139 @@ namespace ben10::native
                 return b;
             }
 
-            // Uploads `count` vertices and draws them; `depthFromColour`
-            // replaces each vertex's depth by its colour read as a depth
-            // value of format `zpsm` (colour drawn at a depth buffer's
-            // address).
-            void emit(const Vertex *vertices, uint32_t count, bool depthFromColour, uint32_t zpsm, bool closeGaps = false)
+            // ---- vertices ------------------------------------------------
+
+            // A frame's vertices go into one buffer, in the order they are
+            // drawn, so a draw has no buffer of its own to make, bind or
+            // give back (Granite's allocate_vertex_data makes a Vulkan buffer
+            // for every draw over 4 KB, about 110 vertices). There is one
+            // buffer per frame context: execute() ends with
+            // next_frame_context(), so when a buffer's turn comes again the
+            // GPU is done with it (findings/80 s.3).
+            void openVertexBuffer(size_t vertices)
             {
+                Vulkan::BufferHandle &buffer = m_vertexBuffers[m_frameNumber % kFrameContexts];
+                // Room for the few draws that write their vertices twice.
+                const VkDeviceSize needed = VkDeviceSize(vertices + 1024u) * sizeof(Vertex);
+                if (!buffer || buffer->get_create_info().size < needed)
+                {
+                    VkDeviceSize size = 1u << 20;
+                    while (size < needed)
+                        size <<= 1u;
+                    Vulkan::BufferCreateInfo info = {};
+                    info.domain = Vulkan::BufferDomain::LinkedDeviceHost; // as Granite's own vertex blocks
+                    info.size = size;
+                    info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+                    buffer = m_device->create_buffer(info);
+                }
+                m_vertexBuffer = buffer.get();
+                m_vertexMemory = buffer ? static_cast<Vertex *>(m_device->map_host_buffer(*buffer, Vulkan::MEMORY_ACCESS_WRITE_BIT))
+                                        : nullptr;
+                m_vertexRoom = m_vertexMemory ? uint32_t(buffer->get_create_info().size / sizeof(Vertex)) : 0u;
+                m_vertexCount = 0;
+            }
+
+            void closeVertexBuffer()
+            {
+                if (m_vertexMemory)
+                    m_device->unmap_host_buffer(*m_vertexBuffer, Vulkan::MEMORY_ACCESS_WRITE_BIT);
+                m_vertexBuffer = nullptr;
+                m_vertexMemory = nullptr;
+                m_vertexRoom = 0;
+            }
+
+            // Vertices for the next draws, bound: where the first one is.
+            // `out` is GPU memory mapped write-combined: write it once, from
+            // the start to the end, and never read it (reads are many times
+            // slower, findings/65 s.9).
+            uint32_t allocateVertices(uint32_t count, Vertex *&out)
+            {
+                const bool elsewhere = count > m_vertexRoom - m_vertexCount;
+                if (elsewhere || m_vertexElsewhere)
+                    flushDraw(); // it is in the buffer bound until now
+                m_vertexElsewhere = elsewhere;
+                if (elsewhere)
+                {
+                    out = static_cast<Vertex *>(m_cmd->allocate_vertex_data(0, count * sizeof(Vertex), sizeof(Vertex)));
+                    return 0u;
+                }
+                m_cmd->set_vertex_binding(0, *m_vertexBuffer, 0, sizeof(Vertex));
+                out = m_vertexMemory + m_vertexCount;
+                const uint32_t first = m_vertexCount;
+                m_vertexCount += count;
+                return first;
+            }
+
+            // A draw's vertices for the GPU.
+            uint32_t placeVertices(const Vertex *vertices, uint32_t count, bool closeGaps)
+            {
+                Vertex *out = nullptr;
+                const uint32_t first = allocateVertices(count, out);
                 if (closeGaps)
                 {
-                    // Worked on in ordinary memory, then copied: the vertex
-                    // buffer is GPU memory mapped write-combined, where
-                    // reads are uncached and many times slower (the gap
-                    // closer reads each vertex several times; done in place
-                    // it slowed Grand Canyon to 9 frames/s, findings/65 s.9).
-                    m_gapScratch.assign(vertices, vertices + count);
-                    m_gapCloser.apply(m_gapScratch.data(), count, m_scaleX, m_scaleY, closeGapsAmount());
-                    vertices = m_gapScratch.data();
+                    m_gapCloser.find(vertices, count, m_scaleX, m_scaleY, closeGapsAmount());
+                    m_gapCloser.write(out, vertices, count);
                 }
-                auto *dst = static_cast<Vertex *>(m_cmd->allocate_vertex_data(0, count * sizeof(Vertex), sizeof(Vertex)));
-                std::memcpy(dst, vertices, count * sizeof(Vertex));
-                if (depthFromColour)
+                else
+                    std::memcpy(static_cast<void *>(out), vertices, count * sizeof(Vertex));
+                return first;
+            }
+
+            // The same with each vertex's depth replaced by its colour read as
+            // a depth value of format `zpsm` (colour drawn at a depth
+            // buffer's address).
+            uint32_t placeDepthVertices(const Vertex *vertices, uint32_t count, uint32_t zpsm)
+            {
+                Vertex *out = nullptr;
+                const uint32_t first = allocateVertices(count, out);
+                const uint32_t mask = zpsm == 0x31u                       ? 0xFFFFFFu
+                                      : (zpsm == 0x32u || zpsm == 0x3Au) ? 0xFFFFu
+                                                                         : 0xFFFFFFFFu;
+                for (uint32_t i = 0; i < count; ++i)
                 {
-                    for (uint32_t i = 0; i < count; ++i)
-                    {
-                        uint64_t z = dst[i].rgba;
-                        if (zpsm == 0x31u)
-                            z &= 0xFFFFFFu;
-                        else if (zpsm == 0x32u || zpsm == 0x3Au)
-                            z &= 0xFFFFu;
-                        dst[i].depth = static_cast<float>(double(z) * (1.0 / 4294967296.0));
-                    }
+                    Vertex v = vertices[i];
+                    v.depth = static_cast<float>(double(v.rgba & mask) * (1.0 / 4294967296.0));
+                    out[i] = v;
                 }
+                return first;
+            }
+
+            // ---- draw calls ----------------------------------------------
+
+            // Draws `count` vertices from `first` on with the state set now.
+            // The call waits until something changes, so that draws that
+            // follow each other in the buffer with the same state are one
+            // (Vulkan blends a call's primitives in their order, as it does
+            // calls).
+            void emit(uint32_t first, uint32_t count)
+            {
+                if (m_waitingCount != 0u && first == m_waitingFirst + m_waitingCount)
+                {
+                    m_waitingCount += count;
+                    ++m_stats.drawsJoined;
+                    return;
+                }
+                flushDraw();
+                m_waitingFirst = first;
+                m_waitingCount = count;
+            }
+
+            // Before anything in m_cmd changes: prepareDraw, usePipeline,
+            // pushFlags and endPass call it.
+            void flushDraw()
+            {
+                if (m_waitingCount == 0u)
+                    return;
+                const uint32_t count = std::exchange(m_waitingCount, 0u);
                 if (m_newPipeline == 0u)
                 {
-                    m_cmd->draw(count);
+                    m_cmd->draw(count, 1, m_waitingFirst);
                     return;
                 }
                 const double from = steadySeconds();
                 {
                     hitch_log::Scope timed(hitch_log::Cause::ShaderCompile); // the log's [hitch] lines (findings/77)
-                    m_cmd->draw(count);
+                    m_cmd->draw(count, 1, m_waitingFirst);
                 }
                 m_pipelines.firstDraw(m_newPipeline - 1u, (steadySeconds() - from) * 1000.0);
                 m_newPipeline = 0u;
@@ -2519,6 +2415,7 @@ namespace ben10::native
             // The pipeline of the next emit().
             void usePipeline(const PipelineKey &state)
             {
+                flushDraw();
                 const PipelineKey key = state.canonical();
                 setKeyState(*m_cmd, key);
                 const uint32_t packed = key.pack();
@@ -2601,7 +2498,7 @@ namespace ben10::native
                     clear.depth = clear.depthTest = clear.depthWrite = true;
                     usePipeline(clear);
                     pushFlags(0u, 0.0f);
-                    emit(vertices, c.count, true, target->psm);
+                    emit(placeDepthVertices(vertices, c.count, target->psm), c.count);
                     // The draw's own depth write, if any, follows below
                     // without a colour target.
                     if (!depthWrite)
@@ -2706,6 +2603,19 @@ namespace ben10::native
 
                 beginPass(colour, depth);
                 const uint32_t row = colour ? colourRow : depthRow;
+                // findings/65 s.7: mesh outlines above 1x, blended or not.
+                const bool closeGaps = closeGapsEnabled() && !k.sprite &&
+                                       (m_scaleX > 1.001f || m_scaleY > 1.001f);
+                const uint32_t first = placeVertices(vertices, c.count, closeGaps);
+                // As the draw before it in this pass (the game loads the same
+                // CLUT or flushes the texture cache between the parts of a
+                // model): everything is set already.
+                const DrawState state = {&k, depth, sourceSurface, row, sourceRow, decoded.get()};
+                if (m_state.sameAs(state))
+                {
+                    emit(first, c.count);
+                    return;
+                }
                 prepareDraw(k, colour ? colour : depth, row, k.tme != 0u, sourceSurface != nullptr);
                 if (sourceSurface)
                     tracePixel(frame, c, k, vertices, "texture from a surface");
@@ -2724,11 +2634,13 @@ namespace ben10::native
                 PipelineKey key;
                 key.textured = k.tme != 0u;
                 key.colour = colour != nullptr;
-                key.depth = key.depthTest = depth != nullptr;
-                key.depthWrite = depthWrite;
+                // The pass may have a depth buffer that this draw does not use:
+                // ALWAYS without a write then, one of commonPipelines().
+                key.depth = key.depthTest = m_passDepth != nullptr;
+                key.depthWrite = depth && depthWrite;
                 static const VkCompareOp kZtst[4] = {VK_COMPARE_OP_NEVER, VK_COMPARE_OP_ALWAYS,
                                                      VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_GREATER};
-                key.depthCompare = static_cast<uint8_t>(depthTest ? kZtst[ztst] : VK_COMPARE_OP_ALWAYS);
+                key.depthCompare = static_cast<uint8_t>(depth && depthTest ? kZtst[ztst] : VK_COMPARE_OP_ALWAYS);
                 const BlendSetup b = blend(k);
                 key.blend = b.enable;
                 key.src = static_cast<uint8_t>(b.src);
@@ -2760,22 +2672,23 @@ namespace ben10::native
                 // Alpha test (TEST ATE/ATST/AREF/AFAIL): one draw, or two
                 // when failing pixels still write something.
                 const bool ate = test & 1u;
-                // findings/65 s.7: mesh outlines above 1x, blended or not.
-                const bool closeGaps = closeGapsEnabled() && !k.sprite &&
-                                       (m_scaleX > 1.001f || m_scaleY > 1.001f);
                 const uint32_t afail = (test >> 12) & 3u;
                 if (!ate || ((test >> 1) & 7u) == 1u)
                 {
                     pushFlags(0u, 0.0f);
-                    emit(vertices, c.count, false, 0u, closeGaps);
+                    emit(first, c.count);
+                    remember(state, decoded);
                     return;
                 }
                 const uint32_t atstFlags = FLAG_ATE | ((test >> 1) & 7u);
                 const float aref = static_cast<float>((test >> 4) & 0xFFu);
                 pushFlags(atstFlags, aref);
-                emit(vertices, c.count, false, 0u, closeGaps);
+                emit(first, c.count);
                 if (afail == 0u)
+                {
+                    remember(state, decoded);
                     return; // KEEP: failing pixels write nothing
+                }
                 // The failing pixels: FB_ONLY writes colour without depth,
                 // ZB_ONLY depth without colour, RGB_ONLY colour without
                 // alpha or depth.
@@ -2789,11 +2702,19 @@ namespace ben10::native
                 }
                 usePipeline(key);
                 pushFlags(atstFlags | FLAG_ATST_INVERT, aref);
-                emit(vertices, c.count, false, 0u, closeGaps);
+                emit(first, c.count); // the same vertices again; its state is this pass's, not the draw's
+            }
+
+            void remember(const DrawState &state, const Vulkan::ImageHandle &texture)
+            {
+                m_state = state;
+                m_stateTexture = texture;
             }
 
             void prepareDraw(const DrawKey &k, Surface *target, uint32_t rowOffset, bool textured, bool)
             {
+                flushDraw();
+                m_state.key = nullptr;
                 target->usedLines = std::min(target->lines, std::max(target->usedLines, k.scissorY1 + 1u + rowOffset));
                 setBaseState(*m_cmd, textured ? m_programTextured : m_program);
                 setScissor(k, rowOffset);
@@ -2867,6 +2788,7 @@ namespace ben10::native
 
             void pushFlags(uint32_t extra, float aref)
             {
+                flushDraw();
                 m_push.flags = m_pushBaseFlags | m_pushTargetFlags | extra;
                 m_push.alphaRef = aref;
                 m_cmd->push_constants(&m_push, 0, sizeof(m_push));
@@ -2914,7 +2836,10 @@ namespace ben10::native
             struct Stats
             {
                 uint64_t draws = 0;
+                uint64_t drawsJoined = 0;     // part of the draw call before (emit)
                 uint64_t passes = 0;
+                uint64_t passesForTarget = 0; // ended another open pass: another colour buffer
+                uint64_t passesForDepth = 0;  // the same colour buffer, now with a depth buffer
                 uint64_t decoded = 0;
                 uint64_t colourIntoDepth = 0;
                 uint64_t depthMismatch = 0;
@@ -2935,8 +2860,7 @@ namespace ben10::native
 
             float m_tracePixelX = -1.0f, m_tracePixelY = -1.0f; // tools: BEN10_NATIVE_PIXEL
 
-            GapCloser m_gapCloser;      // findings/65 s.7, used by emit (the render thread)
-            std::vector<Vertex> m_gapScratch; // its working copy of a draw's vertices
+            GapCloser m_gapCloser;      // findings/65 s.7
             float m_scaleX = 1.0f;      // surface pixels per PS2 pixel, across
             float m_scaleY = 1.0f;      // and down
             float m_outputScaleX = 1.0f; // presented pixels per PS2 pixel, across
@@ -2961,6 +2885,18 @@ namespace ben10::native
             std::vector<Vulkan::ImageHandle> m_imagePool; // images of ended surfaces
             Vulkan::ImageHandle m_feedbackImage;          // scratch copy for feedback draws
             bool m_feedbackSampled = false;               // m_feedbackImage in READ_ONLY_OPTIMAL
+            // openVertexBuffer: one per frame context, and the current one's.
+            static constexpr uint32_t kFrameContexts = 3;
+            Vulkan::BufferHandle m_vertexBuffers[kFrameContexts];
+            const Vulkan::Buffer *m_vertexBuffer = nullptr;
+            Vertex *m_vertexMemory = nullptr;
+            uint32_t m_vertexRoom = 0;
+            uint32_t m_vertexCount = 0;
+            bool m_vertexElsewhere = false; // the last ones did not fit: in a block of Granite's
+            uint32_t m_waitingFirst = 0; // the draw call not made yet (emit)
+            uint32_t m_waitingCount = 0;
+            DrawState m_state;                  // of the draw before, in the open pass
+            Vulkan::ImageHandle m_stateTexture; // kept: another image could get its address
             bool m_passOpen = false;
             Surface *m_passColor = nullptr;
             Surface *m_passDepth = nullptr;

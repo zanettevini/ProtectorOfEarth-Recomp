@@ -25,6 +25,7 @@
 
 #include "runtime/gs/gs_types.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -55,6 +56,9 @@ namespace ben10::native
         DrawKey() { std::memset(this, 0, sizeof(*this)); }
         bool operator==(const DrawKey &o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
         bool operator!=(const DrawKey &o) const { return !(*this == o); }
+        // The same but for the CLUT load's number, which decides nothing by
+        // itself (the renderer looks at what the load brought).
+        bool drawsAs(const DrawKey &o) const;
 
         // FRAME
         uint32_t fbp;   // pages (2048 words)
@@ -98,6 +102,14 @@ namespace ben10::native
         // prim.vert, findings/43)
         uint32_t sprite;
     };
+
+    inline bool DrawKey::drawsAs(const DrawKey &o) const
+    {
+        constexpr size_t kSerial = offsetof(DrawKey, clutSerial), kAfter = kSerial + sizeof(clutSerial);
+        const auto *a = reinterpret_cast<const char *>(this);
+        const auto *b = reinterpret_cast<const char *>(&o);
+        return std::memcmp(a, b, kSerial) == 0 && std::memcmp(a + kAfter, b + kAfter, sizeof(DrawKey) - kAfter) == 0;
+    }
 
     struct Command
     {

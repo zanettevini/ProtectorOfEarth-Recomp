@@ -31,6 +31,7 @@
 #include "runtime/gs/gs_cpu_backend.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -38,8 +39,35 @@
 #include <thread>
 #include <vector>
 
+#include <emmintrin.h>
+
 namespace ben10::native
 {
+    // A lock held for a few instructions, taken for every primitive (about
+    // 15,000 a VBlank) and wanted by another thread once a VBlank: free, it
+    // is one exchange instead of the calls into the C++ library and the
+    // system that a std::mutex is on Windows (findings/80 s.5).
+    class ShortLock
+    {
+    public:
+        void lock()
+        {
+            for (uint32_t tries = 0; m_taken.exchange(true, std::memory_order_acquire); ++tries)
+            {
+                if (tries < 64u)
+                    _mm_pause();
+                else if (tries < 128u)
+                    std::this_thread::yield(); // its holder may not be running
+                else
+                    std::this_thread::sleep_for(std::chrono::microseconds(50)); // more threads than cores
+            }
+        }
+        void unlock() { m_taken.store(false, std::memory_order_release); }
+
+    private:
+        std::atomic<bool> m_taken{false};
+    };
+
     struct RecorderStats
     {
         std::atomic<uint64_t> primitives{0};
@@ -88,7 +116,8 @@ namespace ben10::native
         const RecorderStats &stats() const { return m_stats; }
 
     private:
-        void recordDraw(const GSDrawState &state, const Vertex *vertices, uint32_t count);
+        void recordSnapshot();
+        void recordDraw(const GSDrawState &state, uint32_t first, uint32_t count);
 
         // The mirror (see GS MEMORY above): operations on m_memory, in
         // order, applied by m_mirrorThread.
@@ -122,10 +151,11 @@ namespace ben10::native
         bool m_mirrorBusy = false;
         bool m_mirrorQuit = false;
         std::thread m_mirrorThread;
-        mutable std::mutex m_lock;              // m_frame and the snapshot request
+        mutable ShortLock m_lock;               // m_frame and the snapshot request
         Frame m_frame;
-        DrawKey m_lastKey;
-        bool m_haveLastKey = false;
+        DrawKey m_lastKey;           // of the draw m_frame ends with
+        GSDrawState m_lastState;     // one that gave m_lastKey
+        bool m_haveLastKey = false;  // m_frame ends with a draw
         uint32_t m_clutSerial = 0;
         bool m_snapshotArmed = false;
         uint32_t m_snapshotTrigger = 0;

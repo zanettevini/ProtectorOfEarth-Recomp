@@ -4,6 +4,8 @@
 
 - **Texture uploads** take a fraction of the CPU time they did, on the
   renderer's thread (findings/79, patch 0126).
+- **Drawing** costs that thread less too, most of all with Close Gaps on,
+  with the same picture (findings/80).
 
 ## 0.1.2 (2026-12-26): faster fights and fewer hitches
 

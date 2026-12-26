@@ -81,6 +81,19 @@ namespace
         glow.dst = 1; // VK_BLEND_FACTOR_ONE
         glow.writeMask = 7;
         EXPECT_TRUE(unique.count(glow.pack()));
+
+        // A draw without a depth buffer may go into a pass that has one
+        // (findings/80 s.4): each such state is there both ways.
+        for (const uint32_t key : keys)
+        {
+            const uint32_t inside = ben10::native::insideDepthPass(key);
+            EXPECT_TRUE(PipelineKey::valid(inside));
+            EXPECT_TRUE(unique.count(inside)) << PipelineKey::unpack(key).text();
+            if (PipelineKey::unpack(key).depth)
+            {
+                EXPECT_EQ(inside, key);
+            }
+        }
     }
 
     struct PipelineFileTest : testing::Test

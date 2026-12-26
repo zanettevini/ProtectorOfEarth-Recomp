@@ -2,42 +2,17 @@
 // See native_recorder.h for what it is for and native_frame.h for the format.
 
 #include "gs/native/native_recorder.h"
+#include "gs/native/vertex_conversion.h"
 #include "ThreadNaming.h"
 
-#include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <type_traits>
 
 namespace ben10::native
 {
     namespace
     {
-        // ZBUF PSM (GS manual 7.2): Z32 0x30, Z24 0x31, Z16 0x32, Z16S 0x3A.
-        uint64_t clampDepth(double z, uint32_t zpsm)
-        {
-            const double zmax = (zpsm == 0x30u)   ? 4294967295.0
-                                : (zpsm == 0x31u) ? 16777215.0
-                                                  : 65535.0;
-            return static_cast<uint64_t>(std::clamp(z, 0.0, zmax));
-        }
-
-        Vertex convert(const GSVertex &in, float ofx, float ofy, uint32_t zpsm)
-        {
-            Vertex out;
-            out.x = in.x - ofx;
-            out.y = in.y - ofy;
-            // Z * 2^-32: exact in a float for Z24 and Z16 (24 bits of
-            // mantissa), the same unit for every depth format.
-            out.depth = static_cast<float>(static_cast<double>(clampDepth(in.z, zpsm)) * (1.0 / 4294967296.0));
-            out.rgba = uint32_t(in.r) | (uint32_t(in.g) << 8) | (uint32_t(in.b) << 16) | (uint32_t(in.a) << 24);
-            out.s = in.s;
-            out.t = in.t;
-            out.q = in.q;
-            // UV registers hold 1/16 texels (GS manual 7.1 "UV").
-            out.u = static_cast<float>(in.u) / 16.0f;
-            out.v = static_cast<float>(in.v) / 16.0f;
-            return out;
-        }
-
         // Field by field: a struct copy could carry padding bytes, and keys
         // are compared bytewise.
         void copyTex0(GSTex0Reg &dst, const GSTex0Reg &src)
@@ -195,7 +170,7 @@ namespace ben10::native
     {
         waitForMirror();
         m_memory->Reset();
-        std::lock_guard<std::mutex> lock(m_lock);
+        std::lock_guard<ShortLock> lock(m_lock);
         m_frame.clear();
         m_haveLastKey = false;
     }
@@ -204,70 +179,84 @@ namespace ben10::native
     {
         const GSDrawState &s = batch.state;
         const GSContext &c = s.context;
-        const float ofx = static_cast<float>(c.xyoffset.ofx) / 16.0f;
-        const float ofy = static_cast<float>(c.xyoffset.ofy) / 16.0f;
-        const uint32_t zpsm = c.zbuf.psm;
+        const VertexConversion conversion(c.xyoffset.ofx, c.xyoffset.ofy, c.zbuf.psm);
         m_stats.primitives.fetch_add(1, std::memory_order_relaxed);
 
-        Vertex out[6];
-        uint32_t count = 0;
-        if (s.prim.type == GS_PRIM_SPRITE && batch.vertexCount >= 2)
-        {
-            // Two corners; the second vertex gives the colour and depth (the
-            // GS's sprite rule), each corner its own S/T/U/V.
-            const Vertex a = convert(batch.vertices[0], ofx, ofy, zpsm);
-            const Vertex b = convert(batch.vertices[1], ofx, ofy, zpsm);
-            Vertex tl = b, tr = b, bl = b, br = b;
-            tl.x = a.x; tl.y = a.y; tl.s = a.s; tl.t = a.t; tl.u = a.u; tl.v = a.v;
-            tr.x = b.x; tr.y = a.y; tr.s = b.s; tr.t = a.t; tr.u = b.u; tr.v = a.v;
-            bl.x = a.x; bl.y = b.y; bl.s = a.s; bl.t = b.t; bl.u = a.u; bl.v = b.v;
-            // br is b.
-            out[0] = tl; out[1] = tr; out[2] = bl;
-            out[3] = tr; out[4] = br; out[5] = bl;
-            count = 6;
-        }
-        else if ((s.prim.type == GS_PRIM_TRIANGLE || s.prim.type == GS_PRIM_TRISTRIP ||
-                  s.prim.type == GS_PRIM_TRIFAN) && batch.vertexCount >= 3)
-        {
-            for (uint32_t i = 0; i < 3; ++i)
-                out[i] = convert(batch.vertices[i], ofx, ofy, zpsm);
-            if (!s.prim.iip)
-            {
-                // Flat shading: the last vertex's colour (GS manual 3.4.3).
-                out[0].rgba = out[2].rgba;
-                out[1].rgba = out[2].rgba;
-            }
-            count = 3;
-        }
-        else
+        const bool sprite = s.prim.type == GS_PRIM_SPRITE && batch.vertexCount >= 2;
+        if (!sprite && !((s.prim.type == GS_PRIM_TRIANGLE || s.prim.type == GS_PRIM_TRISTRIP ||
+                          s.prim.type == GS_PRIM_TRIFAN) && batch.vertexCount >= 3))
         {
             // Points and lines: not in the game's census (findings/33).
             m_stats.unsupportedPrimitives.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        recordDraw(s, out, count);
+
+        std::lock_guard<ShortLock> lock(m_lock);
+        if (m_snapshotArmed && c.frame.fbp == m_snapshotTrigger)
+            recordSnapshot();
+        // The vertices go where they stay, without a copy in between.
+        std::vector<Vertex> &vertices = m_frame.vertices;
+        const uint32_t first = static_cast<uint32_t>(vertices.size());
+        uint32_t count = 3;
+        if (sprite)
+        {
+            // Two corners; the second vertex gives the colour and depth (the
+            // GS's sprite rule), each corner its own S/T/U/V.
+            Vertex a, b;
+            conversion.convert(a, batch.vertices[0]);
+            conversion.convert(b, batch.vertices[1]);
+            Vertex tl = b, tr = b, bl = b;
+            tl.x = a.x; tl.y = a.y; tl.s = a.s; tl.t = a.t; tl.u = a.u; tl.v = a.v;
+            tr.y = a.y; tr.t = a.t; tr.v = a.v;
+            bl.x = a.x; bl.s = a.s; bl.u = a.u;
+            // The bottom right is b.
+            vertices.insert(vertices.end(), {tl, tr, bl, tr, b, bl});
+            count = 6;
+        }
+        else
+        {
+            for (uint32_t i = 0; i < 3; ++i)
+                conversion.convert(vertices.emplace_back(), batch.vertices[i]);
+            if (!s.prim.iip)
+            {
+                // Flat shading: the last vertex's colour (GS manual 3.4.3).
+                Vertex *const v = vertices.data() + first;
+                v[0].rgba = v[1].rgba = v[2].rgba;
+            }
+        }
+        recordDraw(s, first, count);
     }
 
-    void Recorder::recordDraw(const GSDrawState &state, const Vertex *vertices, uint32_t count)
+    // m_lock held.
+    void Recorder::recordSnapshot()
     {
-        std::lock_guard<std::mutex> lock(m_lock);
-        if (m_snapshotArmed && state.context.frame.fbp == m_snapshotTrigger)
+        Command snap;
+        snap.kind = Command::Kind::Snapshot;
+        snap.snapshotPage = m_snapshotPage;
+        snap.snapshotFbw = m_snapshotFbw;
+        m_frame.commands.push_back(snap);
+        m_snapshotArmed = false;
+        m_haveLastKey = false;
+    }
+
+    // The draw of the `count` vertices that were just added from `first` on
+    // (m_lock held).
+    void Recorder::recordDraw(const GSDrawState &state, uint32_t first, uint32_t count)
+    {
+        // Merged with the previous draw when nothing came between them (that
+        // clears m_haveLastKey) and the state is the same. Almost every
+        // primitive has the state of the one before, byte for byte, and
+        // then its key needs no making. Padding bytes can only make equal
+        // states look different: the keys are compared then.
+        static_assert(std::is_trivially_copyable_v<GSDrawState>);
+        if (m_haveLastKey && std::memcmp(&state, &m_lastState, sizeof(state)) == 0)
         {
-            Command snap;
-            snap.kind = Command::Kind::Snapshot;
-            snap.snapshotPage = m_snapshotPage;
-            snap.snapshotFbw = m_snapshotFbw;
-            m_frame.commands.push_back(snap);
-            m_snapshotArmed = false;
-            m_haveLastKey = false;
+            m_frame.commands.back().count += count;
+            return;
         }
+        std::memcpy(static_cast<void *>(&m_lastState), &state, sizeof(state));
         const DrawKey key = makeKey(state, m_clutSerial);
-        const uint32_t first = static_cast<uint32_t>(m_frame.vertices.size());
-        m_frame.vertices.insert(m_frame.vertices.end(), vertices, vertices + count);
-        // Merge with the previous draw when nothing came between them and
-        // the state is the same.
-        if (m_haveLastKey && !m_frame.commands.empty() && m_frame.commands.back().kind == Command::Kind::Draw &&
-            key == m_lastKey)
+        if (m_haveLastKey && key == m_lastKey)
         {
             m_frame.commands.back().count += count;
             return;
@@ -295,7 +284,7 @@ namespace ben10::native
         const uint32_t psm = tex0.psm;
         if (!(psm == 0x13u || psm == 0x14u || psm == 0x1Bu || psm == 0x24u || psm == 0x2Cu) || tex0.cld == 0u)
             return;
-        std::lock_guard<std::mutex> lock(m_lock);
+        std::lock_guard<ShortLock> lock(m_lock);
         Command clut;
         clut.kind = Command::Kind::Clut;
         clut.tex0 = tex0;
@@ -318,7 +307,7 @@ namespace ben10::native
             return;
         }
         m_stats.uploads.fetch_add(1, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lock(m_lock);
+        std::lock_guard<ShortLock> lock(m_lock);
         Command transfer;
         transfer.kind = Command::Kind::Transfer;
         transfer.transfer = command;
@@ -340,7 +329,7 @@ namespace ben10::native
         }
         op.data.assign(data, data + sizeBytes);
         mirror(std::move(op));
-        std::lock_guard<std::mutex> lock(m_lock);
+        std::lock_guard<ShortLock> lock(m_lock);
         Command chunk;
         chunk.kind = Command::Kind::TransferData;
         chunk.first = static_cast<uint32_t>(m_frame.data.size());
@@ -355,7 +344,7 @@ namespace ben10::native
         MirrorOp op;
         op.kind = MirrorOp::Kind::TextureFlush;
         mirror(std::move(op));
-        std::lock_guard<std::mutex> lock(m_lock);
+        std::lock_guard<ShortLock> lock(m_lock);
         Command flush;
         flush.kind = Command::Kind::TextureFlush;
         m_frame.commands.push_back(flush);
@@ -425,7 +414,7 @@ namespace ben10::native
 
     void Recorder::recordVramLoad(const uint8_t *vram, size_t bytes)
     {
-        std::lock_guard<std::mutex> lock(m_lock);
+        std::lock_guard<ShortLock> lock(m_lock);
         Command load;
         load.kind = Command::Kind::LoadVram;
         load.first = static_cast<uint32_t>(m_frame.data.size());
@@ -437,7 +426,7 @@ namespace ben10::native
 
     void Recorder::takeFrame(Frame &out)
     {
-        std::lock_guard<std::mutex> lock(m_lock);
+        std::lock_guard<ShortLock> lock(m_lock);
         out.clear();
         std::swap(out, m_frame);
         m_haveLastKey = false;
@@ -445,7 +434,7 @@ namespace ben10::native
 
     void Recorder::requestSnapshot(uint32_t triggerPage, uint32_t page, uint32_t fbw)
     {
-        std::lock_guard<std::mutex> lock(m_lock);
+        std::lock_guard<ShortLock> lock(m_lock);
         m_snapshotArmed = true;
         m_snapshotTrigger = triggerPage;
         m_snapshotPage = page;

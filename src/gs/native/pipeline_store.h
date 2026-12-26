@@ -158,6 +158,16 @@ namespace ben10::native
         }
     };
 
+    // The state of a draw that uses no depth buffer when it goes into a pass
+    // that has one (findings/80 s.4); the same key for every other state.
+    inline uint32_t insideDepthPass(uint32_t key)
+    {
+        PipelineKey k = PipelineKey::unpack(key);
+        if (k.colour && !k.depth)
+            k.depth = k.depthTest = true; // ALWAYS, no write
+        return k.canonical().pack();
+    }
+
     // The states compiled ahead on a PC that never ran the game: what the
     // census of findings/33 and the pipelines named in logs (findings/75)
     // show, over the targets and channels each can meet. Most used first.
@@ -187,7 +197,7 @@ namespace ben10::native
             {true, true, kGreater},             // the 3D
             {true, false, kGreater},            // translucent, and the pixels an alpha test fails (AFAIL FB_ONLY)
             {false, false, PipelineKey::kAlways}, // 2D
-            {true, false, PipelineKey::kAlways},
+            {true, false, PipelineKey::kAlways},  // 2D inside the 3D's pass
             {true, true, PipelineKey::kAlways},
         };
         std::vector<uint32_t> keys;
@@ -225,6 +235,11 @@ namespace ben10::native
         alpha.blend = true;
         alpha.src = kFix;
         alpha.dst = kZero;
+        add(alpha);
+        // The same inside the 3D's pass (findings/80 s.4).
+        alpha.depth = alpha.depthTest = true;
+        add(alpha);
+        alpha.blend = false;
         add(alpha);
         return keys;
     }
