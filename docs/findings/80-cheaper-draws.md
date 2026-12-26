@@ -170,12 +170,31 @@ presented picture were hashed after each frame.
 
 ## 8. Not checked
 
-- **Windows and the game itself**: no time and no picture from either. The
-  gain there depends on the game's meshes.
-- clang-cl and MSVC. With findings/78-80 together: ctest 224 of 224, and the
-  port's own parts compile and link on Linux (without the game's code).
+- The two changes apart (this one and findings/79) on Windows.
 - How many passes and joined draws a level has now (the log line will say).
 - Whether a pass with a depth buffer that some draws do not use costs the GPU
   anything. It should not; not measured on a real one.
 - Pictures on a GPU: identical is from lavapipe.
 - Fog: the renderer does not draw it yet, so the scenes only carry the bit.
+
+## 9. On Windows (2026-12-26, 5b2b258)
+
+Close Gaps on, profiler on, findings/79 in as well. Milliseconds of work a
+frame at 60 fps, mean and the worst 10 seconds, Oil Derrick (level 44):
+
+| Thread | mean | worst |
+|---|---|---|
+| Game | 6.3 | 7.3 |
+| VIF1 worker | 7.8 | 8.6 |
+| GS front end | 4.9 | 6.0 |
+| Renderer | 2.7 (11-12 before) | 3.7 |
+
+59.9 fps over 3:57, no fallback to 30. Levels 55, 35 and 25: 60.0 fps, no
+frame over 35 ms, and at most 5.5 (game), 3.5 (VIF1), 2.9 (GS front end) and
+1.6 ms (renderer).
+
+So the renderer is no longer the limit. At 120 fps a frame has 8.3 ms: only
+the VIF1 worker's worst seconds in Oil Derrick are over it. At 144 (6.9 ms)
+the VIF1 worker and the game thread are.
+
+The three long frames of that fight were the controller (findings/81).

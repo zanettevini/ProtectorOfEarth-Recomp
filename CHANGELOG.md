@@ -10,7 +10,11 @@
 - **Texture uploads** take a fraction of the CPU time they did, on the
   renderer's thread (findings/79, patch 0126).
 - **Drawing** costs that thread less too, most of all with Close Gaps on,
-  with the same picture (findings/80).
+  with the same picture (findings/80). Together, in the Oil Derrick fight on
+  the maintainer's PC: 2.7 ms a frame on that thread, 11 to 12 before.
+- **Controllers have a thread of their own**: one that disconnects or comes
+  back no longer stops the game and the picture for 0.1 to 0.2 seconds
+  (findings/81, patch 0127).
 
 ## 0.1.2 (2026-12-26): faster fights and fewer hitches
 

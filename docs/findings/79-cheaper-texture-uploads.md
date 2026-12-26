@@ -145,16 +145,18 @@ there, so in the game it is less.
 
 ## 6. Not checked
 
-- The game itself, on Windows or Linux: how much of the 7 ms goes, and the
-  two new counts, are for the next session's log and profile.
+- (Checked since, see s.7: the game on Windows.)
 - How often the game's uploads change nothing. The gain of s.3 point 1 does
   not depend on it.
-- MSVC and clang-cl. The changed sources pass MinGW's syntax check for
-  Windows; the unit test was not checked for it.
-- The whole project was not built with the patch; the changed files and
-  those that use them were compiled one by one, and the patch applies on top
-  of 0125.
+- The unit test on Windows.
 - paraLLEl-GS and the CPU renderer as a whole: they use the same
   `GSCpuBackend`, which was checked alone.
 - PSMCT24, PSMZ24 and the H formats have no block writer. The game does not
   upload them as far as the census goes.
+
+## 7. On Windows (2026-12-26, 5b2b258)
+
+Four levels of the game with the profiler and Close Gaps on, this and
+findings/80 in: in the Oil Derrick fight the renderer's thread needs 2.7 ms a
+frame on average (3.7 in its worst 10 seconds), 11-12 before. The share of
+this finding and of findings/80 was not measured apart.

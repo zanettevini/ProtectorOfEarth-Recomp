@@ -217,9 +217,11 @@ Time for the 38 calls of one whole save, on a Linux machine with an SSD:
 
 ## 8. Not checked
 
-- **The game itself has not been run with this**, on any system. The calls
-  and their order are read from its code and compared with the log of
-  findings/18 s.4.
+- **Loading a save written by this code.** On Windows (2026-12-26, 5b2b258)
+  the game found and loaded the save it had, then saved over it: the data,
+  the icon file and three icons are on the card at their sizes, the version
+  before is in `mc0-previous/`, and icons and icon file are the same bytes in
+  both. The game was not opened again after that.
 - Real Windows: a virus scanner, a synchronised folder, a slow disk, the MSVC
   library, the 260-letter limit. The syntax was checked with GCC and Clang for
   Windows (MinGW).
