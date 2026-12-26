@@ -54,7 +54,22 @@ ThreadSanitizer: no report. ctest: 224 of 224 (`linux-tests`).
 
 ## 4. Not checked
 
-- A real controller on Windows, wired or by Bluetooth, going away and coming
-  back in a level.
+- A real controller on Windows going away, or coming back in a level (coming
+  at the start: s.5).
 - Why this one went away for 87 seconds (battery, radio, Windows): not the
   port's doing as far as the log shows.
+
+## 5. On Windows (2026-12-26, 67e0c6b)
+
+The Xbox One S controller connected about three seconds after the start, with
+the game drawing at 60 fps: the longest frame of that second was 19 ms (141 and
+220 ms before the change). The 116 ms frame in the second after it is not the
+controller's: the same frame, 116 ms, is in the fourth second of the three
+sessions before, where the controller was there from the start.
+
+No sample of the game thread waits for SDL's joystick lock any more. In 81
+seconds of level 35 no frame was reported as a hitch, 60.0 fps.
+
+The log said "player 1: keyboard only" and nothing more, though the controller
+worked once it was there: the line is now written again when the device
+changes.

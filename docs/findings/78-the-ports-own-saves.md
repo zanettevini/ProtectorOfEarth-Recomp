@@ -217,11 +217,6 @@ Time for the 38 calls of one whole save, on a Linux machine with an SSD:
 
 ## 8. Not checked
 
-- **Loading a save written by this code.** On Windows (2026-12-26, 5b2b258)
-  the game found and loaded the save it had, then saved over it: the data,
-  the icon file and three icons are on the card at their sizes, the version
-  before is in `mc0-previous/`, and icons and icon file are the same bytes in
-  both. The game was not opened again after that.
 - Real Windows: a virus scanner, a synchronised folder, a slow disk, the MSVC
   library, the 260-letter limit. The syntax was checked with GCC and Clang for
   Windows (MinGW).
@@ -238,5 +233,17 @@ Time for the 38 calls of one whole save, on a Linux machine with an SSD:
 - The card always has 8 MB free, whatever the disk has (as before).
 - Going back to `mc0-previous/` is by hand: close the game and copy the
   save's folder into `mc0/`.
-- The README board still counts the memory card as PS2Recomp's: it changes
-  when the game has saved and loaded with this code.
+
+## 10. In the game, on Windows (2026-12-26)
+
+- **Saving** (5b2b258): the game loaded the save it had and saved over it:
+  the data, the icon file and three icons at their sizes, the version before
+  in `mc0-previous/`, icons and icon file the same bytes in both.
+- **Loading that save** (67e0c6b, the program started again): from the title
+  the game went to the map with a challenge of a later region open, played
+  it and saved. The new data differs from the version it loaded in 37 of
+  24,536 bytes (counters and what looks like a checksum at the end): it went
+  on from it, it did not start anew.
+
+Not tried in the game: a new save on an empty card, closing the game while
+it saves, the same card with `BEN10_NATIVE_SAVES=0`.

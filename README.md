@@ -84,16 +84,16 @@ The game's code is already translated to C++. What is still emulated is the **PS
 | Main menu | ✅ | memory card found (libmc bound), save created, title screen and main menu (findings/18) |
 | Playable level | 🔧 | many levels played on Windows by the maintainer, Mount Rushmore and the Oil Derrick boss among them (findings/61, 64), after the first two (findings/20 s.43); 60 fps option (findings/35), the game's own 16:9 widescreen (findings/36), any resolution with anti-aliasing (findings/34, 37); the whole game not played through yet |
 
-**PS2 pieces replaced by the port's own code: 25 of 28 (89%)** `▰▰▰▰▰▰▰▰▰▱`
+**PS2 pieces replaced by the port's own code: 28 of 28 (100%)** `▰▰▰▰▰▰▰▰▰▰`
 
 | PS2 piece | Replaced | Becomes |
 |---|---|---|
-| IOP modules | `▰▰▰▰▰▰▰▰▱▱` 8 / 10 | port services answering each request (RPC) of the game, without running the IRX |
+| IOP modules | `▰▰▰▰▰▰▰▰▰▰` 10 / 10 | port services answering each request (RPC) of the game, without running the IRX |
 | VU microprograms | `▰▰▰▰▰▰▰▰▰▰` 9 / 9 | C++ translated at build time from the .DVP.ovlytab table (findings/11), run on the port's own VU model, src/vu/core (findings/21 s.35) |
 | Graphics (GS) | `▰▰▰▰▰▰▰▰▰▰` 4 / 4 | Vulkan renderers: the port's own native renderer (any resolution, decision D19, findings/34) or paraLLEl-GS (LGPL, Arntzen Software, decision D4); the window on SDL3 with a Vulkan swapchain (findings/38) |
 | Sound | `▰▰▰▰▰▰▰▰▰▰` 2 / 2 | each audio frame straight to the PC's output |
 | Controllers | `▰▰▰▰▰▰▰▰▰▰` 2 / 2 | SDL3: keyboard and any gamepad, up to four players, vibration |
-| Saves | `▱▱▱▱▱▱▱▱▱▱` 0 / 1 | save files on the PC, no memory card |
+| Saves | `▰▰▰▰▰▰▰▰▰▰` 1 / 1 | save files on the PC, no memory card |
 
 Not counted: 42 EE kernel syscalls (threads, semaphores, interrupts), already translated 1:1 by the runtime; not used by the game (measured): IPU / MPEG.
 <!-- native-progress:end -->

@@ -302,11 +302,13 @@ namespace ben10::input
                 buttons = static_cast<uint16_t>(buttons & ~mask);
         };
 
-        // Say once per player which device drives it.
-        static std::array<std::atomic<bool>, kMaxPlayers> reported{};
+        // Say which device drives a player, and again when that changes (a
+        // gamepad may appear after the game's first read).
+        static std::array<std::atomic<int>, kMaxPlayers> reported{}; // 0 nothing said, 1 no gamepad, 2 a gamepad
         const int gamepad = gamepadOf(player);
         const bool useGamepad = gamepad >= 0 && IsGamepadAvailable(gamepad);
-        if (!reported[size_t(player)].exchange(true))
+        const int device = useGamepad ? 2 : 1;
+        if (reported[size_t(player)].exchange(device) != device)
         {
             const char *name = useGamepad ? GetGamepadName(gamepad) : nullptr;
             if (player == 0 && !useGamepad)
