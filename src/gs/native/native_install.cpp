@@ -59,7 +59,18 @@
 //                                 import it, unless the last run died
 //                                 trying: see kTrialFile; =gpu tries it
 //                                 anyway)
+//   BEN10_SMOOTH_MOTION=<n>|max   pictures between the game's frames, at
+//                                 most n a second (max: as many as the PC
+//                                 draws or the display takes); 0 or unset:
+//                                 the game's frames only (findings/82)
 //   Defaults: the PS2's picture (AGENTS.md s.6).
+//
+// SMOOTH MOTION (findings/82)
+//   With the option on this thread draws two things: each VBlank's work, as
+//   always and always first, and in the time between pictures of the last
+//   game frames part of the way from one to the next (drawSmooth). A
+//   picture is only drawn when the window has taken the one before, so the
+//   display sets the pace with vertical sync and no picture is wasted.
 //
 // THREADS
 //   At most kMaxQueued VBlanks wait for the renderer; past that the game
@@ -92,6 +103,7 @@
 
 #include "host/vk_presenter.h"
 
+#include "gs/native/motion_worker.h"
 #include "gs/native/native_recorder.h"
 #include "gs/native/native_renderer.h"
 #include "gs/native/presentation_trial.h"
@@ -117,18 +129,23 @@
 #include <thread>
 #include <vector>
 
+// PS2Recomp's window loop (ps2_runtime.cpp, patch 0128): the most turns a second.
+extern std::atomic<uint32_t> g_ps2HostLoopsPerSecond;
+
 namespace ben10::native
 {
     namespace
     {
         constexpr size_t kMaxQueued = 3;                 // VBlanks waiting for the renderer
         constexpr uint64_t kReportEvery = 600;           // VBlanks between status lines (10 s)
+        constexpr double kSmoothPatience = 0.05;         // without a picture between frames (nextWork)
 
         struct Job
         {
             std::unique_ptr<Frame> frame;
             uint64_t regs[15] = {};
             uint64_t number = 0;
+            double time = 0.0;        // the VBlank, motionSeconds()
             bool presentLate = false; // the VIF1 slack was on (vblank_slack.h): show the previous VBlank's registers
         };
 
@@ -155,6 +172,7 @@ namespace ben10::native
                     return;
                 Job job;
                 job.number = ++m_vblanks;
+                job.time = motionSeconds();
                 {
                     std::lock_guard<std::mutex> lock(m_lock);
                     if (!m_free.empty())
@@ -182,6 +200,7 @@ namespace ben10::native
                         m_spaceFree.wait(lock, [&] { return m_queue.size() < kMaxQueued; });
                     }
                     m_queue.push_back(std::move(job));
+                    m_queued.fetch_add(1u, std::memory_order_release);
                 }
                 m_workReady.notify_one();
             }
@@ -257,7 +276,20 @@ namespace ben10::native
                     std::fprintf(stderr, "[gs-native] presentation from the GPU: %u pictures shown, trial passed\n",
                                  kTrialPictures);
                 }
+                if (m_smoothRate.load(std::memory_order_relaxed) != 0)
+                    m_workReady.notify_one(); // the next picture may be drawn
                 return 2;
+            }
+
+            // Smooth Motion: the window shows a picture as soon as it is
+            // there instead of looking for one now and then.
+            void waitForPicture(uint32_t milliseconds) override
+            {
+                if (m_smoothRate.load(std::memory_order_relaxed) == 0 || !m_active.load(std::memory_order_acquire))
+                    return;
+                std::unique_lock<std::mutex> lock(m_pictureLock);
+                m_pictureReady.wait_for(lock, std::chrono::milliseconds(milliseconds),
+                                        [this] { return m_publishedSlot >= 0 || m_pictureSerial != m_takenSerial; });
             }
 
             void releaseShared(uint32_t slot, intptr_t doneHandle) override
@@ -387,6 +419,7 @@ namespace ben10::native
                 m_publishedSlot = slot;
                 m_gpuNewest = true;
                 ++m_gpuPresented;
+                m_pictureReady.notify_one();
                 return true;
             }
 
@@ -410,12 +443,19 @@ namespace ben10::native
                 Picture picture;
                 for (;;)
                 {
+                    applySmooth(*renderer);
                     Job job;
+                    double pictureTime = 0.0;
+                    if (!nextWork(*renderer, job, pictureTime))
                     {
-                        std::unique_lock<std::mutex> lock(m_lock);
-                        m_workReady.wait(lock, [&] { return !m_queue.empty(); });
-                        job = std::move(m_queue.front());
-                        m_queue.pop_front();
+                        uint64_t regs[15];
+                        if (renderer->drawSmooth(pictureTime, regs))
+                        {
+                            show(renderer, regs, picture);
+                            m_lastSmooth = motionSeconds();
+                            m_havePresented = false; // the next VBlank shown as it is is another picture
+                        }
+                        continue;
                     }
                     m_spaceFree.notify_all();
                     // A VBlank with no new work and the same CRT registers
@@ -425,9 +465,23 @@ namespace ben10::native
                     const bool changed = !job.frame->empty() || !m_havePresented ||
                                          std::memcmp(job.regs, m_presentedRegs, sizeof(m_presentedRegs)) != 0 ||
                                          (job.presentLate && std::memcmp(job.regs, m_previousRegs, sizeof(m_previousRegs)) != 0);
+                    const uint64_t(&shownRegs)[15] = job.presentLate ? m_previousRegs : job.regs;
+                    if (m_smoothOn)
+                        renderer->smoothVBlank(shownRegs, job.time);
                     renderer->execute(*job.frame);
                     if (job.number % kReportEvery == 0u)
                         m_reportPending = true; // printed with the next picture
+                    if (!m_smoothOn || !renderer->smoothing())
+                        m_lastSmooth = motionSeconds();
+                    else if (motionSeconds() - m_lastSmooth < kSmoothPatience)
+                    {
+                        // The pictures come from drawSmooth(). A PC that has
+                        // no time left for any shows the game's own instead.
+                        std::memcpy(m_previousRegs, job.regs, sizeof(m_previousRegs));
+                        report(*renderer, job.number);
+                        recycle(std::move(job.frame));
+                        continue;
+                    }
                     if (!changed)
                     {
                         ++m_presentsSkipped;
@@ -444,54 +498,161 @@ namespace ben10::native
                     // One VBlank late with the VIF1 slack (vblank_slack.h):
                     // the previous VBlank's registers, after this VBlank's
                     // work (the rest of that frame) has been drawn.
-                    const uint64_t(&shownRegs)[15] = job.presentLate ? m_previousRegs : job.regs;
-                    bool shownOnGpu = false;
-                    bool nothingShown = false;
-                    if (m_gpuPath.load(std::memory_order_acquire) == 1)
-                        shownOnGpu = presentGpu(renderer, shownRegs, nothingShown);
-                    const bool shown = shownOnGpu || (!nothingShown && renderer->present(shownRegs, picture));
+                    show(renderer, shownRegs, picture);
                     std::memcpy(m_previousRegs, job.regs, sizeof(m_previousRegs));
-                    if (shownOnGpu)
-                    {
-                    }
-                    else if (shown)
-                    {
-                        publish(picture);
-                    }
-                    else if (nothingShown || !m_options.asyncReadback) // async: no picture yet is not "nothing displayed"
-                    {
-                        std::lock_guard<std::mutex> lock(m_pictureLock);
-                        {
-                            // Nothing displayed: a TV shows black.
-                            if (m_picture.width == 0u)
-                            {
-                                m_picture.width = 640u;
-                                m_picture.height = 448u;
-                            }
-                            m_picture.rgba.assign(size_t(m_picture.width) * m_picture.height, 0xFF000000u);
-                        }
-                        ++m_pictureSerial;
-                        m_gpuNewest = false;
-                    }
-                    if (m_reportPending)
-                    {
-                        m_reportPending = false;
-                        const RecorderStats &r = m_recorder.stats();
-                        std::fprintf(stderr,
-                                     "[gs-native] VBlank %llu: %llu primitives (%llu points/lines skipped), %llu "
-                                     "uploads, %llu other transfers, %llu GS memory reads; game waited %llu times; "
-                                     "%llu VBlanks without a new picture; %s; %s\n",
-                                     static_cast<unsigned long long>(job.number),
-                                     static_cast<unsigned long long>(r.primitives.load()),
-                                     static_cast<unsigned long long>(r.unsupportedPrimitives.load()),
-                                     static_cast<unsigned long long>(r.uploads.load()),
-                                     static_cast<unsigned long long>(r.otherTransfers.load()),
-                                     static_cast<unsigned long long>(r.vramReads.load()),
-                                     static_cast<unsigned long long>(m_gameWaits),
-                                     static_cast<unsigned long long>(m_presentsSkipped), presentationLine().c_str(),
-                                     renderer->statsLine().c_str());
-                    }
+                    report(*renderer, job.number);
                     recycle(std::move(job.frame));
+                }
+            }
+
+            // The picture of the CRT registers `regs`, to the window.
+            void show(std::unique_ptr<Renderer> &renderer, const uint64_t (&regs)[15], Picture &picture)
+            {
+                bool nothingShown = false;
+                if (m_gpuPath.load(std::memory_order_acquire) == 1 && presentGpu(renderer, regs, nothingShown))
+                    return;
+                if (!nothingShown && renderer->present(regs, picture))
+                {
+                    publish(picture);
+                    return;
+                }
+                if (!nothingShown && m_options.asyncReadback)
+                    return; // no picture yet is not "nothing displayed"
+                std::lock_guard<std::mutex> lock(m_pictureLock);
+                // Nothing displayed: a TV shows black.
+                if (m_picture.width == 0u)
+                {
+                    m_picture.width = 640u;
+                    m_picture.height = 448u;
+                }
+                m_picture.rgba.assign(size_t(m_picture.width) * m_picture.height, 0xFF000000u);
+                ++m_pictureSerial;
+                m_gpuNewest = false;
+            }
+
+            // ---- Smooth Motion (findings/82) ----
+
+            void applySmooth(Renderer &renderer)
+            {
+                const int rate = m_smoothRate.load(std::memory_order_acquire);
+                if (rate == m_smoothApplied)
+                    return;
+                m_smoothApplied = rate;
+                m_smoothOn = rate != 0;
+                m_nextPicture = 0.0;
+                m_reported = m_lastSmooth = motionSeconds();
+                renderer.setSmooth(m_smoothOn, [](void *self) { static_cast<Installation *>(self)->m_workReady.notify_one(); },
+                                   this);
+                if (rate == 0)
+                    std::fprintf(stderr, "[smooth] off\n");
+                else if (rate < 0)
+                    std::fprintf(stderr, "[smooth] pictures between the game's frames, as many as can be shown "
+                                         "(BEN10_SMOOTH_MOTION)\n");
+                else
+                    std::fprintf(stderr, "[smooth] pictures between the game's frames, up to %d a second "
+                                         "(BEN10_SMOOTH_MOTION)\n", rate);
+            }
+
+            // The window has not taken the last picture yet.
+            bool pictureWaiting()
+            {
+                std::lock_guard<std::mutex> lock(m_pictureLock);
+                return m_gpuNewest ? m_publishedSlot >= 0 : m_pictureSerial != m_takenSerial;
+            }
+
+            // Waits for a VBlank's work (true: in `job`) or for the time of
+            // the next picture between frames (false: `pictureTime`). A
+            // VBlank's work always goes first, so the game never waits for
+            // pictures.
+            bool nextWork(Renderer &renderer, Job &job, double &pictureTime)
+            {
+                std::unique_lock<std::mutex> lock(m_lock);
+                for (;;)
+                {
+                    if (!m_queue.empty())
+                    {
+                        job = std::move(m_queue.front());
+                        m_queue.pop_front();
+                        m_queued.fetch_sub(1u, std::memory_order_relaxed);
+                        return true;
+                    }
+                    if (!m_smoothOn || !renderer.smoothing())
+                    {
+                        m_workReady.wait(lock, [&] {
+                            return !m_queue.empty() || m_smoothRate.load(std::memory_order_acquire) != m_smoothApplied;
+                        });
+                        if (m_queue.empty())
+                        {
+                            lock.unlock();
+                            applySmooth(renderer);
+                            lock.lock();
+                        }
+                        continue;
+                    }
+                    // Notifications without the lock can be missed: every
+                    // wait below is short.
+                    if (pictureWaiting())
+                    {
+                        m_workReady.wait_for(lock, std::chrono::milliseconds(2));
+                        continue;
+                    }
+                    const double now = motionSeconds();
+                    const double period = m_smoothApplied > 0 ? 1.0 / m_smoothApplied : 0.0;
+                    if (period == 0.0 || now > m_nextPicture + period)
+                        m_nextPicture = now; // no limit, or behind: from here on
+                    if (!renderer.smoothWants(m_nextPicture))
+                    {
+                        m_workReady.wait_for(lock, std::chrono::milliseconds(1));
+                        continue;
+                    }
+                    const double left = m_nextPicture - now;
+                    if (left > 0.0017)
+                    {
+                        // The system wakes threads up to a millisecond late.
+                        m_workReady.wait_for(lock, std::chrono::duration<double>(left - 0.0015));
+                        continue;
+                    }
+                    if (left > 0.0)
+                    {
+                        lock.unlock();
+                        while (motionSeconds() < m_nextPicture && m_queued.load(std::memory_order_acquire) == 0u)
+                            std::this_thread::yield();
+                        lock.lock();
+                        if (!m_queue.empty())
+                            continue;
+                    }
+                    pictureTime = m_nextPicture;
+                    m_nextPicture += period;
+                    return false;
+                }
+            }
+
+            void report(Renderer &renderer, uint64_t number)
+            {
+                if (m_reportPending)
+                {
+                    m_reportPending = false;
+                    const RecorderStats &r = m_recorder.stats();
+                    std::fprintf(stderr,
+                                 "[gs-native] VBlank %llu: %llu primitives (%llu points/lines skipped), %llu "
+                                 "uploads, %llu other transfers, %llu GS memory reads; game waited %llu times; "
+                                 "%llu VBlanks without a new picture; %s; %s\n",
+                                 static_cast<unsigned long long>(number),
+                                 static_cast<unsigned long long>(r.primitives.load()),
+                                 static_cast<unsigned long long>(r.unsupportedPrimitives.load()),
+                                 static_cast<unsigned long long>(r.uploads.load()),
+                                 static_cast<unsigned long long>(r.otherTransfers.load()),
+                                 static_cast<unsigned long long>(r.vramReads.load()),
+                                 static_cast<unsigned long long>(m_gameWaits),
+                                 static_cast<unsigned long long>(m_presentsSkipped), presentationLine().c_str(),
+                                 renderer.statsLine().c_str());
+                    if (m_smoothOn)
+                    {
+                        const double now = motionSeconds();
+                        std::fprintf(stderr, "[smooth] %.1f s: %s\n", now - m_reported,
+                                     renderer.smoothLine().c_str());
+                        m_reported = now;
+                    }
                 }
             }
 
@@ -503,6 +664,7 @@ namespace ben10::native
                 m_picture.rgba.swap(picture.rgba);
                 ++m_pictureSerial;
                 m_gpuNewest = false;
+                m_pictureReady.notify_one();
             }
 
             std::string presentationLine()
@@ -543,8 +705,18 @@ namespace ben10::native
             std::condition_variable m_workReady;
             std::condition_variable m_spaceFree;
             std::deque<Job> m_queue;
+            std::atomic<uint32_t> m_queued{0}; // its size, to look at without the lock
             std::vector<std::unique_ptr<Frame>> m_free;
 
+            // Smooth Motion: pictures a second at most, -1 no limit, 0 off.
+            std::atomic<int> m_smoothRate{0};
+            int m_smoothApplied = 0;     // renderer thread only, from here
+            bool m_smoothOn = false;
+            double m_nextPicture = 0.0;  // when the next one is due
+            double m_lastSmooth = 0.0;   // when one was last shown, or the game's own were
+            double m_reported = 0.0;
+
+            std::condition_variable m_pictureReady; // with m_pictureLock
             std::mutex m_pictureLock; // m_picture, the serials, the slots below
             Picture m_picture;
             uint64_t m_pictureSerial = 0;
@@ -571,6 +743,18 @@ namespace ben10::native
         public:
             void disableGpu() { m_gpuWanted = false; }
             void forceGpu() { m_gpuForced = true; }
+
+            // Any thread: from the renderer's next turn.
+            void setSmoothRate(int rate)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m_lock);
+                    m_smoothRate.store(rate, std::memory_order_release);
+                }
+                m_workReady.notify_one();
+                // The window's loop: at the pictures' pace, not at its own.
+                g_ps2HostLoopsPerSecond.store(rate != 0 ? 2000u : 240u, std::memory_order_relaxed);
+            }
 
             // Another renderer draws (false) or this one again (true). Game
             // thread, at a VBlank, with no VBlank job being made.
@@ -677,6 +861,25 @@ namespace ben10::native
             return true;
         }
 
+        // BEN10_SMOOTH_MOTION: 0 off, -1 no limit, else pictures a second.
+        int smoothRate()
+        {
+            const char *value = std::getenv("BEN10_SMOOTH_MOTION");
+            if (!value || !*value || std::strcmp(value, "0") == 0)
+                return 0;
+            if (std::strcmp(value, "max") == 0)
+                return -1;
+            const int rate = std::atoi(value);
+            return rate > 0 ? std::clamp(rate, 30, 1000) : 0;
+        }
+
+        bool applySmoothMotion(const std::string &)
+        {
+            if (g_installation)
+                g_installation->setSmoothRate(smoothRate());
+            return true;
+        }
+
         // The presenter's picture area changed (window thread): with
         // BEN10_NATIVE_SCALE=screen the renderer follows it.
         void pictureArea(uint32_t width, uint32_t height)
@@ -704,6 +907,7 @@ namespace ben10::native
         settings::registerApplier("BEN10_NATIVE_MIP_BIAS", &applyScale);
         settings::registerApplier("BEN10_NATIVE_SHARP", &applyPicture);
         settings::registerApplier("BEN10_NATIVE_FULL_COLOUR", &applyPicture);
+        settings::registerApplier("BEN10_SMOOTH_MOTION", &applySmoothMotion);
         host::setPictureAreaListener(&pictureArea);
     }
 
@@ -749,6 +953,7 @@ namespace ben10::native
             g_installation->disableGpu();
         else if (present && std::strcmp(present, "gpu") == 0)
             g_installation->forceGpu();
+        g_installation->setSmoothRate(smoothRate());
         host::setSharedPictureSource(g_installation);
         ps2_shutdown::add([] { g_installation->closing(); });
         std::fprintf(stderr,

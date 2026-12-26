@@ -420,6 +420,8 @@ namespace ben10::menus
         draw.colour(1.0f, 1.0f, 1.0f);
         draw.text(kTitleX * sx, kTitleY * sy, s.page < 0 ? "PC Settings" : sections()[size_t(s.page)]);
         draw.font(0);
+        // Six lines fit above the prompt; more stand closer together.
+        const float step = lines.size() > 6u ? kStepY * 6.0f / float(lines.size()) : kStepY;
         for (size_t i = 0; i < lines.size(); ++i)
         {
             // The selected item: yellow and larger.
@@ -428,7 +430,7 @@ namespace ben10::menus
                 draw.colour(1.0f, 1.0f, 0.0f);
             else
                 draw.colour(1.0f, 1.0f, 1.0f);
-            item(kFirstY + kStepY * float(i), selected ? kSelectedScale : kItemScale, lines[i]);
+            item(kFirstY + step * float(i), selected ? kSelectedScale : kItemScale, lines[i]);
         }
         draw.colour(1.0f, 1.0f, 1.0f);
         if (s.page < 0 && s.restartNeeded)

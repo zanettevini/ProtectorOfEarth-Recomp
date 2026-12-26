@@ -12,6 +12,11 @@
 - **Drawing** costs that thread less too, most of all with Close Gaps on,
   with the same picture (findings/80). Together, in the Oil Derrick fight on
   the maintainer's PC: 2.7 ms a frame on that thread, 11 to 12 before.
+- **Smooth Motion** (experimental, off by default; PC Settings > Graphics):
+  120, 144, 165, 240 or unlimited frames a second. The game itself keeps
+  running at 60, so its physics and speed stay the same; the renderer draws
+  the frames in between. The picture comes about one game frame later
+  (findings/82, `BEN10_SMOOTH_MOTION`, patch 0128).
 - **Controllers have a thread of their own**: one that disconnects or comes
   back no longer stops the game and the picture for 0.1 to 0.2 seconds
   (findings/81, patch 0127).

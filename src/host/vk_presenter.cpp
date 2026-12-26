@@ -282,6 +282,9 @@ namespace ben10::host
                     m_sharingDecided = decided;
                 }
 
+                if (currentSource())
+                    currentSource()->waitForPicture(4u);
+
                 // Which picture this frame shows.
                 int releaseSlot = -1;
                 bool acquireShared = false;

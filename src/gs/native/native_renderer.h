@@ -132,6 +132,34 @@ namespace ben10::native
         // Draws one recorded frame (in order: uploads, CLUT loads, draws).
         virtual void execute(const Frame &frame) = 0;
 
+        // ---- Smooth Motion (findings/82): pictures between the game's
+        // frames. The renderer keeps the last game frames as lists of draws
+        // and draws them again with every vertex part of the way from where
+        // it was a frame before, into images of their own.
+
+        // On or off, from the next execute(). `wake` is called, on another
+        // thread, when a frame can be shown.
+        virtual void setSmooth(bool on, void (*wake)(void *), void *user) = 0;
+
+        // Before execute(): the CRT registers shown for this VBlank's work
+        // and the host time (motionSeconds()) of the VBlank.
+        virtual void smoothVBlank(const uint64_t (&regs)[15], double time) = 0;
+
+        // Whether the pictures come from drawSmooth(): the game made a frame
+        // it can take apart in the last few VBlanks. Otherwise (a loading
+        // screen drawn some other way) present() shows the VBlank's picture.
+        virtual bool smoothing() const = 0;
+
+        // Whether the picture of host time `time` differs from the last one.
+        virtual bool smoothWants(double time) = 0;
+
+        // Draws the picture of host time `time`; the next present() or
+        // presentShared(), with the registers given back in `regs`, shows it.
+        virtual bool drawSmooth(double time, uint64_t (&regs)[15]) = 0;
+
+        // Counters since the last call, for the log.
+        virtual std::string smoothLine() = 0;
+
         // Tools: the colour buffer copied by the last Snapshot command,
         // `width` x `height` PS2 pixels from its top-left, at 1x (the
         // centre sample of each PS2 pixel). Waits for the GPU. False when

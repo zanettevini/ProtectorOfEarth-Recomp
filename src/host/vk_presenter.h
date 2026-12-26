@@ -46,6 +46,11 @@ namespace ben10::host
         //    now belong to the caller).
         virtual int takeShared(uint32_t &slot, native::SharedPicture &picture) = 0;
 
+        // Before each frame: waits up to `milliseconds` for a picture not
+        // shown yet when the source sets the pace (Smooth Motion); returns
+        // at once otherwise.
+        virtual void waitForPicture(uint32_t milliseconds) = 0;
+
         // The presenter no longer reads `slot`. `doneHandle` is an exported
         // semaphore signalled after its last read (now the source's).
         virtual void releaseShared(uint32_t slot, intptr_t doneHandle) = 0;

@@ -32,7 +32,9 @@
 
 #include "diagnostics/hitch_log.h"
 #include "gs/native/gap_closer.h"
+#include "gs/native/motion_worker.h"
 #include "gs/native/pipeline_store.h"
+#include "gs/native/smooth_clock.h"
 #include "gs/native/texture_memory.h"
 
 #include "runtime/gs/gs_cpu_backend.h"
@@ -58,10 +60,12 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -233,7 +237,7 @@ namespace ben10::native
             return layout;
         }
 
-        struct Surface
+        struct Surface : std::enable_shared_from_this<Surface>
         {
             bool depth = false;
             uint32_t base = 0;  // page
@@ -247,9 +251,75 @@ namespace ben10::native
             bool initialized = false; // cleared once before first use
             bool sampled = false;     // in READ_ONLY_OPTIMAL (else ATTACHMENT_OPTIMAL)
             uint64_t lastUse = 0;
+            bool fresh = true;        // made, and no draw into it kept yet (Smooth Motion)
+            bool stale = false;       // a twin: the game's surface was drawn into without it
 
             uint32_t pages() const { return fbw * ((lines + pageLines(psm) - 1u) / pageLines(psm)); }
             uint32_t usedPages() const { return fbw * ((usedLines + pageLines(psm) - 1u) / pageLines(psm)); }
+        };
+
+        // One draw with everything its GS state led to: the surfaces, the
+        // texture. What is left is Vulkan's (GraniteRenderer::issue), so a
+        // game frame can be drawn again without the GS memory it was made
+        // from (Smooth Motion, findings/82).
+        struct ResolvedDraw
+        {
+            const DrawKey *key = nullptr;
+            Surface *colour = nullptr;
+            Surface *depth = nullptr;
+            Surface *source = nullptr; // a surface used as the texture
+            uint32_t colourRow = 0;
+            uint32_t depthRow = 0;
+            uint32_t sourceRow = 0;
+            uint32_t count = 0;
+            bool fill = false;         // colour drawn at a depth buffer's address: into `colour`, a depth surface
+            Vulkan::ImageHandle texture;
+        };
+
+        // A game frame kept to be drawn again: from the first draw after a
+        // copy to the display to the end of the next copy.
+        struct GameFrame
+        {
+            struct Target
+            {
+                std::shared_ptr<Surface> real;
+                bool written = false;
+            };
+            struct Draw
+            {
+                uint32_t key = 0; // in `keys`
+                uint32_t first = 0;
+                uint32_t count = 0;
+                int32_t colour = -1; // in `targets`
+                int32_t depth = -1;
+                int32_t source = -1;
+                uint32_t colourRow = 0;
+                uint32_t depthRow = 0;
+                uint32_t sourceRow = 0;
+                bool fill = false;
+                bool freshColour = false; // the first draw into a surface just made
+                bool freshDepth = false;
+                Vulkan::ImageHandle texture;
+            };
+            MotionFrame motion;
+            std::vector<DrawKey> keys;
+            std::vector<Draw> draws;
+            std::vector<Target> targets;
+            uint64_t regs[15] = {};
+            uint64_t serial = 0;
+            SmoothClock::Times times;
+            bool drawn = false;   // into the twins, at least once
+            bool counted = false; // its readiness told to the clock
+
+            void clear()
+            {
+                motion.clear();
+                keys.clear();
+                draws.clear();
+                targets.clear();
+                times = SmoothClock::Times{};
+                drawn = counted = false;
+            }
         };
 
         struct DecodedTexture
@@ -850,8 +920,11 @@ namespace ben10::native
             ~GraniteRenderer() override
             {
                 m_pipelines.stop();
+                m_motion.stop();
                 if (m_device)
                     m_device->wait_idle();
+                m_cmd.reset();
+                forgetSmooth();
                 m_surfaces.clear();
                 m_textures.clear();
                 m_replacedTextures.clear();
@@ -867,6 +940,7 @@ namespace ben10::native
             void switchScale(uint64_t vblank, float scale, uint32_t superSampling, float bias, float scaleY = 0.0f)
             {
                 m_device->wait_idle();
+                forgetSmooth();
                 m_surfaces.clear();
                 m_imagePool.clear();
                 m_outputScaleX = std::max(0.25f, scale);
@@ -889,6 +963,7 @@ namespace ben10::native
                 endPass();
                 m_device->submit(m_cmd);
                 m_device->wait_idle();
+                forgetSmooth();
                 m_surfaces.clear();
                 m_imagePool.clear();
                 const size_t bytes = std::min<size_t>(c.count, m_vram.size());
@@ -903,6 +978,7 @@ namespace ben10::native
             void execute(const Frame &frame) override
             {
                 ++m_frameNumber;
+                smoothForVBlank(frame.vblank);
                 if (const uint32_t picture = g_pictureOptions.exchange(0u, std::memory_order_acq_rel); picture & 4u)
                 {
                     m_options.mergeCircuits = (picture & 1u) != 0u;
@@ -962,6 +1038,8 @@ namespace ben10::native
                     }
                 }
                 m_cmd = m_device->request_command_buffer();
+                if (!m_retired.empty())
+                    poolRetired();
                 openVertexBuffer(frame.vertices.size());
                 for (const Command &c : frame.commands)
                 {
@@ -1006,11 +1084,512 @@ namespace ben10::native
                 else
                     m_device->submit(m_cmd);
                 m_cmd.reset();
+                if (!m_ended.empty())
+                    finishFrames();
                 {
                     hitch_log::Scope timed(hitch_log::Cause::GpuWait); // the log's [hitch] lines (findings/77)
                     m_device->next_frame_context();
+                    ++m_contextNumber;
                 }
                 evictUnused();
+            }
+
+            // ---- Smooth Motion (findings/82) -----------------------------
+            //
+            // While the game's frames are drawn as always, every draw is also
+            // kept with the surfaces and textures it used (ResolvedDraw). The
+            // game draws its picture into a buffer of its own and copies it to
+            // the displayed one last, so a game frame ends with that copy
+            // (findings/33 s.4). A picture between two frames is the newer
+            // frame's draws again, with the vertices part of the way, into
+            // twins: images of the same size beside the game's own surfaces,
+            // which stay as the game's next frame expects them.
+
+            void setSmooth(bool on, void (*wake)(void *), void *user) override
+            {
+                m_motion.setListener(wake, user);
+                m_smoothWanted = on;
+            }
+
+            void smoothVBlank(const uint64_t (&regs)[15], double time) override
+            {
+                std::memcpy(m_vblankRegs, regs, sizeof(m_vblankRegs));
+                m_vblankTime = time;
+                for (uint32_t i = 0; i < 2u; ++i)
+                    m_displayPages[i] = (regs[0] >> i) & 1u ? uint32_t(regs[7u + 2u * i] & 0x1FFu) : ~0u;
+            }
+
+            bool smoothing() const override
+            {
+                return m_smooth && !m_frames.empty() && m_vblankNumber <= m_lastGameFrame + SmoothClock::kMostVBlanks;
+            }
+
+            bool smoothWants(double time) override
+            {
+                float share = 0.0f;
+                const GameFrame *frame = frameAt(time, share);
+                return frame && !(frame->serial == m_shownFrame && m_shownShare >= 1.0f);
+            }
+
+            bool drawSmooth(double time, uint64_t (&regs)[15]) override
+            {
+                float share = 0.0f;
+                GameFrame *frame = frameAt(time, share);
+                if (!frame || (frame->serial == m_shownFrame && m_shownShare >= 1.0f))
+                    return false;
+                if (frame->serial != m_shownFrame)
+                {
+                    const MotionStats &m = frame->motion.stats;
+                    ++m_smoothStats.frames;
+                    m_smoothStats.cuts += m.cut ? 1u : 0u;
+                    m_smoothStats.triangles += m.triangles;
+                    m_smoothStats.matched += m.matched;
+                    m_smoothStats.followed += m.followed;
+                    m_smoothStats.still += m.cut ? 0u : m.still;
+                }
+                ++m_smoothStats.pictures;
+                m_shownFrame = frame->serial;
+                m_shownShare = share;
+                frame->drawn = true;
+                drawFrame(*frame, share);
+                std::memcpy(regs, frame->regs, sizeof(frame->regs));
+                m_showTwins = true;
+                return true;
+            }
+
+            std::string smoothLine() override
+            {
+                const SmoothStats now = m_smoothStats;
+                const SmoothStats &was = m_smoothReported;
+                const uint64_t triangles = std::max<uint64_t>(1u, now.triangles - was.triangles);
+                const auto share = [&](uint64_t part) { return 100.0 * double(part) / double(triangles); };
+                char text[320];
+                std::snprintf(text, sizeof(text),
+                              "%llu pictures of %llu game frames (%llu not shown, %llu cuts), %.1f%% of the triangles found in "
+                              "the frame before, %.1f%% moved with a neighbour, %.1f%% not moved, shown %.1f ms and a frame late",
+                              static_cast<unsigned long long>(now.pictures - was.pictures),
+                              static_cast<unsigned long long>(now.frames - was.frames),
+                              static_cast<unsigned long long>(now.skipped - was.skipped),
+                              static_cast<unsigned long long>(now.cuts - was.cuts), share(now.matched - was.matched),
+                              share(now.followed - was.followed), share(now.still - was.still), m_clock.margin() * 1000.0);
+                m_smoothReported = now;
+                return text;
+            }
+
+            // The frame whose way there the picture of `time` shows.
+            GameFrame *frameAt(double time, float &share)
+            {
+                GameFrame *best = nullptr;
+                size_t at = 0;
+                for (size_t i = 0; i < m_frames.size(); ++i)
+                {
+                    GameFrame &frame = *m_frames[i];
+                    if (!frame.motion.ready.load(std::memory_order_acquire))
+                        break;
+                    if (!frame.counted)
+                    {
+                        frame.counted = true;
+                        m_clock.ready(frame.times.due, frame.motion.readyAt);
+                    }
+                    const double way = m_clock.share(frame.times, time);
+                    if (way < 0.0 && best)
+                        break;
+                    if (way < 0.0)
+                        return nullptr;
+                    best = &frame;
+                    at = i;
+                    share = frame.motion.stats.cut ? 1.0f : float(std::min(way, 1.0));
+                }
+                // The older ones: the comparison that needed the one before
+                // this frame is done.
+                for (; at > 0; --at)
+                    dropOldest();
+                return best;
+            }
+
+            void dropOldest()
+            {
+                std::unique_ptr<GameFrame> frame = std::move(m_frames.front());
+                m_frames.pop_front();
+                if (!frame->drawn)
+                {
+                    // Its draws never reached the twins.
+                    ++m_smoothStats.skipped;
+                    for (const GameFrame::Target &target : frame->targets)
+                        if (target.written)
+                            if (Surface *twin = findTwin(*target.real))
+                                twin->stale = true;
+                }
+                frame->clear();
+                if (m_spareFrames.size() < 4u)
+                    m_spareFrames.push_back(std::move(frame));
+            }
+
+            bool displayed(uint32_t page) const { return page == m_displayPages[0] || page == m_displayPages[1]; }
+
+            // Before each draw: the first one after the copy to the display
+            // belongs to the next game frame.
+            void frameBoundary(const DrawKey &k)
+            {
+                if (displayed(k.fbp))
+                {
+                    m_copying = true;
+                    return;
+                }
+                if (!m_copying)
+                    return;
+                m_copying = false;
+                if (!m_whole)
+                {
+                    // The option came on (or the scale changed) somewhere in
+                    // a frame: frames are kept from this one on.
+                    m_whole = true;
+                    m_building.reset();
+                    for (const auto &s : m_surfaces)
+                        s->fresh = false;
+                    return;
+                }
+                if (!m_building || m_building->draws.empty())
+                    return;
+                m_ended.push_back(std::move(m_building));
+            }
+
+            // The game frames that ended in this VBlank's work: their times,
+            // and off to be compared. When the VIF1 worker fell behind, one
+            // VBlank has no copy to the display and the next has two: the
+            // first of them belongs to the VBlank before.
+            void finishFrames()
+            {
+                for (size_t i = 0; i < m_ended.size(); ++i)
+                {
+                    GameFrame &frame = *m_ended[i];
+                    std::memcpy(frame.regs, m_vblankRegs, sizeof(frame.regs));
+                    frame.serial = ++m_frameSerial;
+                    const uint64_t back = m_ended.size() - 1u - i;
+                    const uint64_t vblank = std::max(m_vblankNumber - std::min(m_vblankNumber, back), m_lastGameFrame + 1u);
+                    const uint64_t passed = vblank - m_lastGameFrame;
+                    frame.times = m_clock.frame(vblank, m_vblankTime - double(back) * SmoothClock::kVBlank);
+                    m_lastGameFrame = vblank;
+                    const GameFrame *before = m_frames.empty() || frame.times.length <= 0.0 ? nullptr : m_frames.back().get();
+                    const float farthest = 128.0f * float(std::clamp<uint64_t>(passed, 1u, 3u)); // of the picture's 640 across
+                    m_motion.push(before ? &before->motion : nullptr, &frame.motion, farthest);
+                    m_frames.push_back(std::move(m_ended[i]));
+                }
+                m_ended.clear();
+                // Nobody takes them (the window is minimised): the oldest go.
+                while (m_frames.size() > 6u && m_frames[1]->motion.ready.load(std::memory_order_acquire))
+                    dropOldest();
+            }
+
+            // A number for the state of a draw, the same in the next frame:
+            // not where things are in GS memory, which moves with what was
+            // uploaded before, nor the CLUT load's number or the scissor.
+            static uint64_t stateNumber(const DrawKey &k)
+            {
+                uint64_t hash = 0x9E3779B97F4A7C15ull;
+                const auto mix = [&](uint64_t v) {
+                    hash = (hash ^ v) * 0x9FB21C651E98DF25ull;
+                    hash ^= hash >> 32;
+                };
+                mix(k.fbp | (uint64_t(k.fbmsk) << 32));
+                mix(k.test);
+                mix(k.alpha);
+                mix(k.zmsk | (k.abe << 1) | (k.tme << 2) | (k.fst << 3) | (k.sprite << 4));
+                if (k.tme)
+                    mix(uint64_t(k.tex0.psm) | (uint64_t(k.tex0.tw) << 8) | (uint64_t(k.tex0.th) << 16) |
+                        (uint64_t(k.tex0.tcc) << 24) | (uint64_t(k.tex0.tfx) << 32));
+                return hash;
+            }
+
+            int32_t targetIndex(GameFrame &frame, Surface *surface, bool written)
+            {
+                if (!surface)
+                    return -1;
+                for (size_t i = 0; i < frame.targets.size(); ++i)
+                    if (frame.targets[i].real.get() == surface)
+                    {
+                        frame.targets[i].written |= written;
+                        return int32_t(i);
+                    }
+                frame.targets.push_back({surface->shared_from_this(), written});
+                return int32_t(frame.targets.size() - 1u);
+            }
+
+            // Keeps a draw for drawFrame(). m_keepShown: where its vertices go
+            // once Close Gaps has moved them.
+            void record(const ResolvedDraw &r, const Vertex *vertices)
+            {
+                m_keepShown = nullptr;
+                if (!m_smooth || !m_whole)
+                    return;
+                if (!m_building)
+                {
+                    if (m_spareFrames.empty())
+                        m_building = std::make_unique<GameFrame>();
+                    else
+                    {
+                        m_building = std::move(m_spareFrames.back());
+                        m_spareFrames.pop_back();
+                    }
+                }
+                GameFrame &frame = *m_building;
+                // A game that never copies to the display (or a movie that
+                // goes there straight): nothing to take apart.
+                if (frame.motion.vertices.size() + r.count > kMostFrameVertices)
+                {
+                    frame.clear();
+                    m_copying = m_whole = false;
+                    return;
+                }
+                const DrawKey &k = *r.key;
+                if (frame.keys.empty() || frame.keys.back() != k)
+                {
+                    frame.keys.push_back(k);
+                    m_stateNumber = stateNumber(k);
+                }
+                GameFrame::Draw draw;
+                draw.key = uint32_t(frame.keys.size() - 1u);
+                draw.first = uint32_t(frame.motion.vertices.size());
+                draw.count = r.count;
+                draw.colour = targetIndex(frame, r.colour, true);
+                draw.depth = targetIndex(frame, r.depth, true);
+                draw.source = targetIndex(frame, r.source, false);
+                draw.colourRow = r.colourRow;
+                draw.depthRow = r.depthRow;
+                draw.sourceRow = r.sourceRow;
+                draw.fill = r.fill;
+                draw.freshColour = r.colour && std::exchange(r.colour->fresh, false);
+                draw.freshDepth = r.depth && std::exchange(r.depth->fresh, false);
+                draw.texture = r.texture;
+                frame.draws.push_back(std::move(draw));
+                frame.motion.vertices.insert(frame.motion.vertices.end(), vertices, vertices + r.count);
+                frame.motion.shown.insert(frame.motion.shown.end(), vertices, vertices + r.count);
+                m_keepShown = frame.motion.shown.data() + frame.motion.shown.size() - r.count;
+                // What never moves: clears and copies of whole buffers.
+                const bool fixed = r.fill || displayed(k.fbp) || (k.sprite && (!k.tme || r.source));
+                std::vector<MotionRun> &runs = frame.motion.runs;
+                if (!runs.empty() && runs.back().state == m_stateNumber && runs.back().fixed == fixed)
+                    runs.back().count += r.count;
+                else
+                    runs.push_back({uint32_t(frame.motion.vertices.size() - r.count), r.count, m_stateNumber, k.tme != 0u, fixed});
+            }
+
+            // Whether a kept frame samples `surface` without drawing into it.
+            bool readLater(const Surface *surface) const
+            {
+                const auto reads = [surface](const GameFrame &frame) {
+                    for (const GameFrame::Target &target : frame.targets)
+                        if (target.real.get() == surface)
+                            return !target.written;
+                    return false;
+                };
+                if (m_building && reads(*m_building))
+                    return true;
+                for (const auto &frame : m_ended)
+                    if (reads(*frame))
+                        return true;
+                for (const auto &frame : m_frames)
+                    if (reads(*frame))
+                        return true;
+                return false;
+            }
+
+            // Surfaces that ended while a kept frame still read them: their
+            // images go to the pool once none does.
+            void poolRetired()
+            {
+                for (size_t i = 0; i < m_retired.size();)
+                {
+                    Surface &surface = *m_retired[i].surface;
+                    if (m_frameNumber - m_retired[i].frame < 2u || readLater(&surface))
+                    {
+                        ++i;
+                        continue;
+                    }
+                    if (surface.image && m_imagePool.size() < 8u)
+                    {
+                        ensureAttachment(surface);
+                        m_imagePool.push_back(surface.image);
+                    }
+                    m_retired.erase(m_retired.begin() + std::ptrdiff_t(i));
+                }
+            }
+
+            Surface *findTwin(const Surface &real) const
+            {
+                for (const auto &twin : m_twins)
+                    if (twin->base == real.base && twin->fbw == real.fbw && twin->depth == real.depth &&
+                        twin->width == real.width && twin->height == real.height)
+                        return twin.get();
+                return nullptr;
+            }
+
+            // The twin a draw goes into, made on its first use with what the
+            // game's surface holds (a depth buffer starts empty: the game
+            // clears it in every frame).
+            Surface *twinFor(Surface &real)
+            {
+                Surface *twin = findTwin(real);
+                if (!twin)
+                {
+                    auto made = std::make_shared<Surface>();
+                    made->depth = real.depth;
+                    made->base = real.base;
+                    made->fbw = real.fbw;
+                    made->width = real.width;
+                    made->height = real.height;
+                    makeRoom(imageBytes(made->width, made->height, made->depth));
+                    auto info = Vulkan::ImageCreateInfo::render_target(
+                        made->width, made->height, made->depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT);
+                    if (!made->depth)
+                        info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+                    made->image = m_device->create_image(info);
+                    if (!made->image)
+                        return nullptr;
+                    made->stale = true;
+                    m_twins.push_back(std::move(made));
+                    twin = m_twins.back().get();
+                }
+                twin->psm = real.psm;
+                twin->lines = real.lines;
+                twin->usedLines = real.usedLines;
+                twin->lastUse = m_frameNumber;
+                return twin;
+            }
+
+            // A twin takes over what the game's surface holds now.
+            void copyToTwin(Surface &twin, Surface &real)
+            {
+                twin.stale = false;
+                if (twin.depth || !real.image || !real.initialized)
+                {
+                    twin.initialized = false;
+                    return;
+                }
+                endPass();
+                const VkImageLayout realLayout =
+                    real.sampled ? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+                m_cmd->image_barrier(*real.image, realLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                     VK_ACCESS_2_TRANSFER_READ_BIT);
+                m_cmd->image_barrier(*twin.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                m_cmd->copy_image(*twin.image, *real.image);
+                m_cmd->image_barrier(*real.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, realLayout,
+                                     VK_PIPELINE_STAGE_2_COPY_BIT, 0,
+                                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                     VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                m_cmd->image_barrier(*twin.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+                                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                     VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                twin.initialized = true;
+                twin.sampled = false;
+            }
+
+            // A kept game frame into the twins, `share` of the way there.
+            void drawFrame(GameFrame &frame, float share)
+            {
+                const std::vector<Vertex> &shown = frame.motion.shown;
+                m_cmd = m_device->request_command_buffer();
+                size_t extra = 0;
+                for (const GameFrame::Draw &d : frame.draws)
+                    extra += d.fill ? d.count : 0u;
+                openVertexBuffer(shown.size() + extra);
+                if (!m_vertexMemory)
+                {
+                    m_device->submit_discard(m_cmd); // no memory: the picture stays
+                    return;
+                }
+                Vertex *out = nullptr;
+                const uint32_t base = allocateVertices(uint32_t(shown.size()), out);
+                if (share >= 1.0f || frame.motion.from.size() != shown.size())
+                    std::memcpy(static_cast<void *>(out), shown.data(), shown.size() * sizeof(Vertex));
+                else
+                    between(frame.motion.from.data(), shown.data(), shown.size(), share, out);
+                // A surface this frame only reads: the twin when it holds
+                // what the last pictures drew, else the game's own.
+                std::vector<Surface *> &targets = m_twinTargets;
+                targets.clear();
+                for (const GameFrame::Target &target : frame.targets)
+                {
+                    Surface *surface = target.written ? twinFor(*target.real) : findTwin(*target.real);
+                    if (!target.written && (!surface || surface->stale || !surface->initialized))
+                        surface = target.real->image ? target.real.get() : nullptr;
+                    if (surface)
+                        surface->lastUse = m_frameNumber;
+                    targets.push_back(surface);
+                }
+                for (const GameFrame::Draw &d : frame.draws)
+                {
+                    ResolvedDraw r;
+                    r.key = &frame.keys[d.key];
+                    r.colour = d.colour >= 0 ? targets[size_t(d.colour)] : nullptr;
+                    r.depth = d.depth >= 0 ? targets[size_t(d.depth)] : nullptr;
+                    r.source = d.source >= 0 ? targets[size_t(d.source)] : nullptr;
+                    if ((d.colour >= 0 && !r.colour) || (d.depth >= 0 && !r.depth) || (d.source >= 0 && !r.source))
+                        continue; // no GPU memory for a twin
+                    r.colourRow = d.colourRow;
+                    r.depthRow = d.depthRow;
+                    r.sourceRow = d.sourceRow;
+                    r.count = d.count;
+                    r.fill = d.fill;
+                    r.texture = d.texture;
+                    for (const auto &[surface, index, fresh] :
+                         {std::tuple(r.colour, d.colour, d.freshColour), std::tuple(r.depth, d.depth, d.freshDepth)})
+                    {
+                        if (!surface || (!fresh && !surface->stale))
+                            continue;
+                        endPass();
+                        if (fresh)
+                        {
+                            surface->initialized = false; // cleared before its first draw, as the game's was
+                            surface->stale = false;
+                        }
+                        else
+                            copyToTwin(*surface, *frame.targets[size_t(index)].real);
+                    }
+                    if (r.fill)
+                        issueFill(r, shown.data() + d.first);
+                    else
+                        issue(r, nullptr, base + d.first);
+                }
+                endPass();
+                closeVertexBuffer();
+                m_device->submit(m_cmd);
+                m_cmd.reset();
+                m_device->next_frame_context();
+                ++m_contextNumber;
+            }
+
+            // Every kept frame and twin goes (another scale, another
+            // renderer's GS memory, the option turned off).
+            void forgetSmooth()
+            {
+                m_motion.finish();
+                m_frames.clear();
+                m_ended.clear();
+                m_spareFrames.clear();
+                m_building.reset();
+                m_twins.clear();
+                m_twinTargets.clear();
+                m_retired.clear();
+                m_copying = m_whole = false;
+                m_showTwins = false;
+                m_keepShown = nullptr;
+            }
+
+            void smoothForVBlank(uint64_t vblank)
+            {
+                m_vblankNumber = vblank;
+                m_showTwins = false;
+                if (m_smooth == m_smoothWanted)
+                    return;
+                m_smooth = m_smoothWanted;
+                forgetSmooth();
             }
 
             bool takeSnapshot(uint32_t width, uint32_t height, Picture &out) override
@@ -1105,6 +1684,9 @@ namespace ben10::native
                         continue;
                     uint32_t row = 0;
                     Surface *s = findSurface(c.fbp, c.fbw, row, c.dby + c.height);
+                    if (s && m_showTwins)
+                        if (Surface *twin = findTwin(*s))
+                            s = twin;
                     float *offset = i == 0 ? pc.offset1 : pc.offset2;
                     float *scale = i == 0 ? pc.scale1 : pc.scale2;
                     if (s && !s->depth)
@@ -1170,6 +1752,7 @@ namespace ben10::native
                                      VK_ACCESS_2_TRANSFER_READ_BIT);
                 outWidthResult = outWidth;
                 outHeightResult = outHeight;
+                m_showTwins = false;
                 return true;
             }
 
@@ -1451,7 +2034,7 @@ namespace ben10::native
 
             Surface *createSurface(bool depth, uint32_t page, uint32_t fbw, uint32_t psm)
             {
-                auto s = std::make_unique<Surface>();
+                auto s = std::make_shared<Surface>();
                 s->depth = depth;
                 s->base = page;
                 s->fbw = std::max(1u, fbw);
@@ -1569,6 +2152,12 @@ namespace ben10::native
                 for (const auto &image : m_imagePool)
                     total += imageBytes(image->get_width(), image->get_height(),
                                         image->get_format() == VK_FORMAT_D32_SFLOAT);
+                for (const auto &s : m_twins)
+                    if (s->image)
+                        total += imageBytes(s->width, s->height, s->depth);
+                for (const Retired &r : m_retired)
+                    if (r.surface->image)
+                        total += imageBytes(r.surface->width, r.surface->height, r.surface->depth);
                 return total;
             }
 
@@ -1599,7 +2188,7 @@ namespace ben10::native
                     endPass();
                     const uint64_t freed = oldest->image ? imageBytes(oldest->width, oldest->height, oldest->depth) : 0u;
                     m_surfaces.erase(std::remove_if(m_surfaces.begin(), m_surfaces.end(),
-                                                    [&](const std::unique_ptr<Surface> &o) { return o.get() == oldest; }),
+                                                    [&](const std::shared_ptr<Surface> &o) { return o.get() == oldest; }),
                                      m_surfaces.end());
                     total -= std::min(total, freed);
                     ++m_stats.surfacesEvicted;
@@ -1620,14 +2209,16 @@ namespace ben10::native
                 // Its image goes to the pool, in the attachment layout (a
                 // reused surface starts with initialized = false and is
                 // cleared before use).
-                if (surface->image && (!surface->sampled || m_cmd) && m_imagePool.size() < 8u)
+                if (m_smooth && surface->image && readLater(surface))
+                    m_retired.push_back({surface->shared_from_this(), m_frameNumber});
+                else if (surface->image && (!surface->sampled || m_cmd) && m_imagePool.size() < 8u)
                 {
                     if (surface->sampled)
                         ensureAttachment(*surface);
                     m_imagePool.push_back(surface->image);
                 }
                 m_surfaces.erase(std::remove_if(m_surfaces.begin(), m_surfaces.end(),
-                                                [&](const std::unique_ptr<Surface> &s) { return s.get() == surface; }),
+                                                [&](const std::shared_ptr<Surface> &s) { return s.get() == surface; }),
                                  m_surfaces.end());
             }
 
@@ -1637,8 +2228,11 @@ namespace ben10::native
             {
                 const uint64_t now = m_frameNumber;
                 m_surfaces.erase(std::remove_if(m_surfaces.begin(), m_surfaces.end(),
-                                                [&](const std::unique_ptr<Surface> &s) { return now - s->lastUse > 600u; }),
+                                                [&](const std::shared_ptr<Surface> &s) { return now - s->lastUse > 600u; }),
                                  m_surfaces.end());
+                m_twins.erase(std::remove_if(m_twins.begin(), m_twins.end(),
+                                             [&](const std::shared_ptr<Surface> &s) { return now - s->lastUse > 600u; }),
+                              m_twins.end());
                 for (auto it = m_textures.begin(); it != m_textures.end();)
                 {
                     if (now - it->second.lastUse > 120u)
@@ -2280,12 +2874,12 @@ namespace ben10::native
             // drawn, so a draw has no buffer of its own to make, bind or
             // give back (Granite's allocate_vertex_data makes a Vulkan buffer
             // for every draw over 4 KB, about 110 vertices). There is one
-            // buffer per frame context: execute() ends with
-            // next_frame_context(), so when a buffer's turn comes again the
+            // buffer per frame context: execute() and drawSmooth()
+            // end with next_frame_context(), so when a buffer's turn comes again the
             // GPU is done with it (findings/80 s.3).
             void openVertexBuffer(size_t vertices)
             {
-                Vulkan::BufferHandle &buffer = m_vertexBuffers[m_frameNumber % kFrameContexts];
+                Vulkan::BufferHandle &buffer = m_vertexBuffers[m_contextNumber % kFrameContexts];
                 // Room for the few draws that write their vertices twice.
                 const VkDeviceSize needed = VkDeviceSize(vertices + 1024u) * sizeof(Vertex);
                 if (!buffer || buffer->get_create_info().size < needed)
@@ -2345,7 +2939,13 @@ namespace ben10::native
                 if (closeGaps)
                 {
                     m_gapCloser.find(vertices, count, m_scaleX, m_scaleY, closeGapsAmount());
-                    m_gapCloser.write(out, vertices, count);
+                    if (m_keepShown)
+                    {
+                        m_gapCloser.write(m_keepShown, vertices, count);
+                        std::memcpy(static_cast<void *>(out), m_keepShown, count * sizeof(Vertex));
+                    }
+                    else
+                        m_gapCloser.write(out, vertices, count);
                 }
                 else
                     std::memcpy(static_cast<void *>(out), vertices, count * sizeof(Vertex));
@@ -2473,6 +3073,8 @@ namespace ben10::native
                 const Vertex *vertices = frame.vertices.data() + c.first;
                 ++m_stats.draws;
                 tracePixel(frame, c, k, vertices, "draw");
+                if (m_smooth)
+                    frameBoundary(k);
 
                 const uint64_t test = k.test;
                 const bool zte = (test >> 16) & 1u;
@@ -2490,15 +3092,14 @@ namespace ben10::native
                 {
                     ++m_stats.colourIntoDepth;
                     colour->lastUse = m_frameNumber;
-                    Surface *target = colour;
-                    beginPass(nullptr, target);
-                    prepareDraw(k, target, colourRow, false, false);
-                    PipelineKey clear;
-                    clear.colour = false;
-                    clear.depth = clear.depthTest = clear.depthWrite = true;
-                    usePipeline(clear);
-                    pushFlags(0u, 0.0f);
-                    emit(placeDepthVertices(vertices, c.count, target->psm), c.count);
+                    ResolvedDraw fill;
+                    fill.key = &k;
+                    fill.colour = colour;
+                    fill.colourRow = colourRow;
+                    fill.count = c.count;
+                    fill.fill = true;
+                    record(fill, vertices);
+                    issueFill(fill, vertices);
                     // The draw's own depth write, if any, follows below
                     // without a colour target.
                     if (!depthWrite)
@@ -2572,6 +3173,53 @@ namespace ben10::native
                     if (sourceSurface)
                         sourceSurface->lastUse = m_frameNumber; // read this frame: kept by makeRoom
                 }
+                if (sourceSurface)
+                    tracePixel(frame, c, k, vertices,
+                               sourceSurface == colour ? "texture from a copy of its own surface" : "texture from a surface");
+                ResolvedDraw r;
+                r.key = &k;
+                r.colour = colour;
+                r.depth = depth;
+                r.source = sourceSurface;
+                r.colourRow = colourRow;
+                r.depthRow = depthRow;
+                r.sourceRow = sourceRow;
+                r.count = c.count;
+                if (k.tme && !sourceSurface)
+                    r.texture = texture(k);
+                record(r, vertices);
+                issue(r, vertices, 0u);
+            }
+
+            // Colour drawn at a depth buffer's address: the depth it means.
+            void issueFill(const ResolvedDraw &r, const Vertex *vertices)
+            {
+                Surface *target = r.colour;
+                beginPass(nullptr, target);
+                prepareDraw(*r.key, target, r.colourRow, false, false);
+                PipelineKey clear;
+                clear.colour = false;
+                clear.depth = clear.depthTest = clear.depthWrite = true;
+                usePipeline(clear);
+                pushFlags(0u, 0.0f);
+                emit(placeDepthVertices(vertices, r.count, target->psm), r.count);
+            }
+
+            // The Vulkan side of a draw. `vertices`: to be placed in the
+            // frame's buffer now; null: they are there, from `placed` on.
+            void issue(const ResolvedDraw &r, const Vertex *vertices, uint32_t placed)
+            {
+                const DrawKey &k = *r.key;
+                Surface *const colour = r.colour;
+                Surface *const depth = r.depth;
+                Surface *const sourceSurface = r.source;
+                const uint32_t sourceRow = r.sourceRow;
+                const Vulkan::ImageHandle &decoded = r.texture;
+                const uint64_t test = k.test;
+                const bool zte = (test >> 16) & 1u;
+                const uint32_t ztst = (test >> 17) & 3u;
+                const bool depthWrite = zte && !k.zmsk;
+                const bool depthTest = zte && ztst != 1u;
                 // Reading the buffer being drawn (a texture inside the colour
                 // surface: art kept below the picture, or the picture itself
                 // for an effect). The GS reads what memory held before the
@@ -2586,15 +3234,10 @@ namespace ben10::native
                     if (!feedbackImage)
                     {
                         ++m_stats.feedback;
-                        tracePixel(frame, c, k, vertices, "skipped (feedback)");
                         return;
                     }
                     ++m_stats.feedbackCopied;
-                    tracePixel(frame, c, k, vertices, "texture from a copy of its own surface");
                 }
-                Vulkan::ImageHandle decoded;
-                if (k.tme && !sourceSurface)
-                    decoded = texture(k);
                 if (sourceSurface && !feedbackImage && !sourceSurface->sampled)
                 {
                     endPass();
@@ -2602,23 +3245,25 @@ namespace ben10::native
                 }
 
                 beginPass(colour, depth);
-                const uint32_t row = colour ? colourRow : depthRow;
+                const uint32_t row = colour ? r.colourRow : r.depthRow;
                 // findings/65 s.7: mesh outlines above 1x, blended or not.
                 const bool closeGaps = closeGapsEnabled() && !k.sprite &&
                                        (m_scaleX > 1.001f || m_scaleY > 1.001f);
-                const uint32_t first = placeVertices(vertices, c.count, closeGaps);
+                uint32_t first = placed;
+                if (vertices)
+                    first = placeVertices(vertices, r.count, closeGaps);
+                else
+                    m_cmd->set_vertex_binding(0, *m_vertexBuffer, 0, sizeof(Vertex)); // a pass starts without one
                 // As the draw before it in this pass (the game loads the same
                 // CLUT or flushes the texture cache between the parts of a
                 // model): everything is set already.
                 const DrawState state = {&k, depth, sourceSurface, row, sourceRow, decoded.get()};
                 if (m_state.sameAs(state))
                 {
-                    emit(first, c.count);
+                    emit(first, r.count);
                     return;
                 }
                 prepareDraw(k, colour ? colour : depth, row, k.tme != 0u, sourceSurface != nullptr);
-                if (sourceSurface)
-                    tracePixel(frame, c, k, vertices, "texture from a surface");
                 if (k.tme)
                 {
                     if (feedbackImage)
@@ -2676,14 +3321,14 @@ namespace ben10::native
                 if (!ate || ((test >> 1) & 7u) == 1u)
                 {
                     pushFlags(0u, 0.0f);
-                    emit(first, c.count);
+                    emit(first, r.count);
                     remember(state, decoded);
                     return;
                 }
                 const uint32_t atstFlags = FLAG_ATE | ((test >> 1) & 7u);
                 const float aref = static_cast<float>((test >> 4) & 0xFFu);
                 pushFlags(atstFlags, aref);
-                emit(first, c.count);
+                emit(first, r.count);
                 if (afail == 0u)
                 {
                     remember(state, decoded);
@@ -2702,7 +3347,7 @@ namespace ben10::native
                 }
                 usePipeline(key);
                 pushFlags(atstFlags | FLAG_ATST_INVERT, aref);
-                emit(first, c.count); // the same vertices again; its state is this pass's, not the draw's
+                emit(first, r.count); // the same vertices again; its state is this pass's, not the draw's
             }
 
             void remember(const DrawState &state, const Vulkan::ImageHandle &texture)
@@ -2881,7 +3526,54 @@ namespace ben10::native
             Vulkan::CommandBufferHandle m_cmd;
             uint64_t m_frameNumber = 0;
 
-            std::vector<std::unique_ptr<Surface>> m_surfaces;
+            uint64_t m_contextNumber = 0; // Granite frame contexts begun (openVertexBuffer)
+
+            // Smooth Motion (findings/82).
+            static constexpr size_t kMostFrameVertices = 1u << 20;
+            struct Retired
+            {
+                std::shared_ptr<Surface> surface;
+                uint64_t frame = 0;
+            };
+            struct SmoothStats
+            {
+                uint64_t pictures = 0;
+                uint64_t frames = 0;
+                uint64_t skipped = 0; // game frames no picture showed
+                uint64_t cuts = 0;
+                uint64_t triangles = 0;
+                uint64_t matched = 0;
+                uint64_t followed = 0;
+                uint64_t still = 0;
+            };
+            bool m_smoothWanted = false;
+            bool m_smooth = false;
+            MotionWorker m_motion;
+            SmoothClock m_clock;
+            std::deque<std::unique_ptr<GameFrame>> m_frames; // finished, oldest first
+            std::vector<std::unique_ptr<GameFrame>> m_spareFrames;
+            std::vector<std::unique_ptr<GameFrame>> m_ended; // in this VBlank's work (finishFrames)
+            std::unique_ptr<GameFrame> m_building;
+            std::vector<std::shared_ptr<Surface>> m_twins;
+            std::vector<Surface *> m_twinTargets; // drawFrame's, by GameFrame::Target
+            std::vector<Retired> m_retired;
+            uint64_t m_vblankRegs[15] = {};
+            double m_vblankTime = 0.0;
+            uint64_t m_vblankNumber = 0;
+            uint64_t m_lastGameFrame = 0;       // the VBlank it ended in
+            uint32_t m_displayPages[2] = {~0u, ~0u};
+            bool m_copying = false;             // the last draw went to the display
+            bool m_whole = false;               // the frame being kept is so from its first draw
+            bool m_showTwins = false;           // the next presentation shows the twins
+            Vertex *m_keepShown = nullptr;      // record()
+            uint64_t m_stateNumber = 0;         // of the building frame's last key
+            uint64_t m_frameSerial = 0;
+            uint64_t m_shownFrame = 0;
+            float m_shownShare = 0.0f;
+            SmoothStats m_smoothStats;
+            SmoothStats m_smoothReported; // at the last smoothLine()
+
+            std::vector<std::shared_ptr<Surface>> m_surfaces;
             std::vector<Vulkan::ImageHandle> m_imagePool; // images of ended surfaces
             Vulkan::ImageHandle m_feedbackImage;          // scratch copy for feedback draws
             bool m_feedbackSampled = false;               // m_feedbackImage in READ_ONLY_OPTIMAL

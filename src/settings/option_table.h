@@ -62,6 +62,8 @@ namespace ben10::option_table
     // Shared choice lists.
     inline constexpr Choice kOnOff[] = {{"0", "Off"}, {"1", "On"}};
     inline constexpr Choice kOnOffDefaultOn[] = {{"1", "On"}, {"0", "Off"}};
+    inline constexpr Choice kSmoothMotion[] = {{"0", "Off"},     {"120", "120 FPS"}, {"144", "144 FPS"},
+                                               {"165", "165 FPS"}, {"240", "240 FPS"}, {"max", "Unlimited"}};
     inline constexpr Choice kPictureFilter[] = {{"auto", "Automatic"}, {"nearest", "Sharp"}, {"linear", "Smooth"}};
     inline constexpr Choice kScale[] = {{"screen", "Screen"}, {"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"4", "4x"}, {"6", "6x"}};
     inline constexpr Choice kSsaa[] = {{"1", "Off"}, {"2", "2x2"}, {"4", "4x4"}};
@@ -75,6 +77,7 @@ namespace ben10::option_table
     inline constexpr Choice kSurfaceMb[] = {{"", "Automatic"}, {"1024", "1 GB"}, {"2048", "2 GB"}, {"4096", "4 GB"}};
     inline constexpr Choice kFlicker[] = {{"1", "Sharp"}, {"0", "Blend (PS2)"}};
     inline constexpr Choice kFallback[] = {{"1", "On"}, {"0", "Off"}};
+    inline constexpr Choice kSmoothSave[] = {{"0", "Off"}, {"logs/motion", "On"}};
     // BEN10_PROFILE is the file's path; the game runs in the install folder.
     inline constexpr Choice kProfile[] = {{"0", "Off"}, {"logs/profile.txt", "On"}};
 
@@ -112,6 +115,11 @@ namespace ben10::option_table
         // (no effect at 1x). Off until it is seen to work on Windows.
         {"close_gaps", "BEN10_NATIVE_CLOSE_GAPS", "Graphics", "Close Gaps",
          "No thin lines between polygons above 1x (next start)", "0", BEN10_CHOICES(kOnOff),
+         kMenu | kExperimental},
+        // findings/82: the game's logic keeps its rate; the renderer draws
+        // pictures between its frames. Off until it is seen to work on Windows.
+        {"smooth_motion", "BEN10_SMOOTH_MOTION", "Graphics", "Smooth Motion",
+         "More frames than the game makes; its speed stays the same", "0", BEN10_CHOICES(kSmoothMotion),
          kMenu | kExperimental},
         // On by default (decision D22, the maintainer's choice).
         {"fast_vu_math", "BEN10_VU_FAST_MATH", "Graphics", "Fast VU Math",
@@ -163,6 +171,9 @@ namespace ben10::option_table
         {"profile", "BEN10_PROFILE", "Diagnostics", "Profiler",
          "The game, VIF1, GS and renderer threads, into logs/profile-*.txt (Windows; slower)", "", BEN10_CHOICES(kProfile),
          kExperimental},
+        // findings/82 s.6: geometry only, no pictures; at most 40 files.
+        {"smooth_save", "BEN10_SMOOTH_SAVE", "Diagnostics", "Motion Capture",
+         "Smooth Motion's worst moments, into logs/motion", "", BEN10_CHOICES(kSmoothSave), kExperimental},
         {"vulkan_log", "BEN10_VULKAN_LOG", "Diagnostics", "Vulkan Messages", "Every [INFO] line of the Vulkan layer in the log", "",
          BEN10_CHOICES(kOnOff), kExperimental},
         {"trace_mc", "BEN10_TRACE_MC", "Diagnostics", "Memory Card Trace", "Every memory card call in the log", "",

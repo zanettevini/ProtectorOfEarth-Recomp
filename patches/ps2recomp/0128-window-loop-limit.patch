@@ -1,0 +1,44 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] SDL3 host: the window loop's limit can be changed
+
+Why:
+  Without vertical sync the window's loop runs at most 240 times a second.
+  Smooth Motion (findings/82) shows pictures at the pace they are drawn and
+  its presenter waits for them, so the limit only made them later.
+
+The change:
+  The limit is a variable, g_ps2HostLoopsPerSecond (240 as before), defined
+  here and declared by whoever sets it: in a header, every generated file
+  would have to be compiled again.
+
+How it was tested: compiled on Linux and syntax-checked for Windows; at 240
+nothing changes. The loop itself with a window: on Windows, not yet.
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -312,6 +312,11 @@
+         return out;
+     }
+ }
++
++// How often the window's loop may run in a second without vertical sync.
++// Not in a header: a program that changes it declares it (extern), and
++// nothing that includes ps2_runtime.h has to be compiled again.
++std::atomic<uint32_t> g_ps2HostLoopsPerSecond{240u};
+ 
+ #if defined(PS2X_HOST_SDL3)
+ // The newest picture as R8G8B8A8 pixels (SDL3 host): the port's frame
+@@ -2650,9 +2655,11 @@
+         }
+         // Vertical sync normally paces this loop; where it does not (no
+         // display, or a driver ignoring it) the loop runs at most 240 times
+-        // a second instead of spinning.
+-        {
+-            constexpr uint64_t kMinLoopNs = 1000000000ull / 240u;
++        // a second instead of spinning (g_ps2HostLoopsPerSecond: a presenter
++        // that waits for its pictures itself allows more).
++        {
++            const uint64_t kMinLoopNs =
++                1000000000ull / std::max(1u, g_ps2HostLoopsPerSecond.load(std::memory_order_relaxed));
+             const uint64_t now = SDL_GetTicksNS();
+             if (now - loopStartNs < kMinLoopNs)
+                 SDL_DelayPrecise(kMinLoopNs - (now - loopStartNs));

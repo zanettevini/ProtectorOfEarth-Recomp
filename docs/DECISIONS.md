@@ -457,3 +457,16 @@ Each decision: what, why, alternatives, and status
   sums, with infinity, NaN or denormal operands, and in the VU's overflow
   and underflow flags, which no microprogram was seen reading. The exact
   model stays one setting away.
+
+## D23. More than 60 fps through pictures between the game's frames
+
+- **Date**: 2026-12-26. **Decided by**: the maintainer asked for physics that
+  do not depend on the frame rate; the way is the agent's (findings/82 s.1).
+- **What**: the game's logic stays at 60 updates a second (or its own 30) and
+  the native renderer draws pictures between its frames ("Smooth Motion",
+  `BEN10_SMOOTH_MOTION`), at 120, 144, 165, 240 a second or as many as it can.
+  Experimental, off by default.
+- **Instead of**: the logic at 120 or 144. Parts of the scripts count updates
+  instead of time (findings/35 s.12, s.14), so every rate would need its own
+  round of finding and fixing, and the VIF1 worker does not fit in the time.
+- **Price**: the picture is one game frame and some milliseconds later.
