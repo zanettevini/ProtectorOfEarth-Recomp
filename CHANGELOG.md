@@ -23,6 +23,8 @@
   spare. New installs start with it (findings/83, `antialiasing = smaa`).
 - **Smooth Motion no longer slows the game down** when the GPU has no time
   left: the game's own frames go first (findings/83).
+- **A lighter setting helps at once**: after a heavy one had been tried in PC
+  Settings, a level could stay at 30 fps for half a minute (findings/83).
 - **Controllers have a thread of their own**: one that disconnects or comes
   back no longer stops the game and the picture for 0.1 to 0.2 seconds
   (findings/81, patch 0127).

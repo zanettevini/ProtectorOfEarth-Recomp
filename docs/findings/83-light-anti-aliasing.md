@@ -59,13 +59,15 @@ First installs start with it (the launcher's settings file) instead of 2x2.
 
 `src/gs/native/gpu_share.h`, for Smooth Motion:
 
-- At most one picture waits in the GPU's queue (two when they take under
-  3 ms), by a fence for each.
-- A picture costs about what the game's own frame does. When that takes over
-  8 ms of a VBlank there is no time for one between: the game's own frames are
-  shown for 4 seconds, then it tries again, the next time after 8, up to 20,
-  or as soon as the time stays under 6 ms for 3 seconds.
-  `[smooth] the GPU needs ... ms` in the log says so.
+- Two pictures may wait in the GPU's queue, by a fence for each. When the GPU
+  is often late (6 of 30 VBlanks: the draws of the VBlank before not finished,
+  or taken only when the next was nearly due), one.
+- Still late: a picture costs about what the game's own frame does, so there is
+  no time for one between. The game's own frames are shown for 4 seconds, then
+  it tries again, the next time after 8, up to 20. `[smooth] the GPU does not
+  keep up` in the log says so.
+
+(The first version judged by the milliseconds the draws take; s.6.)
 
 The GPU's times are measured (`gpu_times.h`) and are in the `[gs-native]`
 line: `GPU 1.23 ms a VBlank, ... a picture between frames, ... to show one`.
@@ -85,12 +87,12 @@ The last one includes SMAA.
 
   | The GPU's time for a game frame | Frames a VBlank or more late, before | now |
   |---|---|---|
-  | 2 to 6 ms | 0 | 0 (3 to 9% fewer pictures) |
-  | 10 ms | 89 of 539 | 7 to 15 |
-  | 12 ms | 331 of 539 | 43 |
+  | 2 to 6 ms | 0 | 0 to 1 |
+  | 10 ms | 89 of 539 | 25 |
+  | 12 ms | 331 of 539 | 18 |
 
-- Smooth Motion's own checks (findings/82 s.5) again: 120.0 and 144.2
-  pictures a second for those limits, no wrong frame.
+- Smooth Motion's own checks (findings/82 s.5) again: 143.8 pictures a
+  second for a limit of 144, no wrong frame.
 - `tests/runtime/test_gpu_share.cpp`. ctest: 249 of 249. Windows: syntax
   checked (GCC and Clang, MinGW).
 
@@ -100,7 +102,33 @@ waited for without end, and the holds could last long after a heavy scene.
 
 ## 5. Not checked
 
-- On a real GPU: what SMAA takes (expected well under a millisecond at
-  1080p: about 13 texture reads a pixel), and how the game looks with it. The
-  log's `ms to show one` tells the first.
+- How SMAA looks in the game (nothing was said about it yet).
+- The changes of s.6 on Windows.
 - 4x4 in full screen stays too much for this GPU at 60 frames, by itself.
+
+## 6. First session on Windows (2026-12-26, c2b6d05, full screen, 1920x1080)
+
+| Anti-aliasing | GPU, a VBlank of the game | To show a picture | The game |
+|---|---|---|---|
+| off | 4.0 ms | 0.04 ms | 60.0 |
+| SMAA | 4.0 ms | 0.25 ms | 60.0, slowest second 58 |
+| 2x2 | 4 to 13 ms | 0.18 to 0.37 ms | 60, some single long frames |
+| 4x4 | 18 to 22 ms | 1.1 ms | 26 to 29 a second |
+
+SMAA costs 0.2 ms. Levels 55 (once without, once with 4x4, 2x2 and SMAA) and
+56 (twice with SMAA); 4x4 alone needs more than a VBlank, as s.1 said.
+
+Two things were wrong, both fixed:
+
+- **137 pictures a second for a limit of 144.** The first version of s.3 judged
+  by the milliseconds the draws take, and with 3 ms a picture it let only one
+  wait although the GPU was idle a third of the time. Milliseconds are also a
+  poor measure: a GPU may slow its clock down when it has little to do (4.0 ms
+  a frame here, against some 2.6 in the same level when it drew as many
+  pictures as it could, findings/82 s.7). It now looks at whether the GPU is
+  late. With 2x2 it stopped the pictures at 8 to 13 ms a frame; whether there
+  was time for some is not known.
+- **30 frames for half a minute after 4x4 had been tried.** The 60/30 rule
+  (findings/64, 73) remembers failed tries at 60 and waits up to 30 s; the ones
+  of 4x4 and 6x counted against the light setting chosen after them. Any change
+  in PC Settings now starts the rule anew.

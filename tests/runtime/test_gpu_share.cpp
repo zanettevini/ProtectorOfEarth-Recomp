@@ -9,91 +9,86 @@ namespace
 {
     constexpr double kVBlank = 1.0 / 60.0;
 
-    // `seconds` of VBlanks at `ms` of the GPU each; how many had no pictures between frames.
-    int run(GpuShare &share, double &now, double seconds, double ms)
+    // `seconds` of VBlanks, one of every `period` late (0: none); how many had no pictures between frames.
+    int run(GpuShare &share, double &now, double seconds, int period)
     {
-        int held = 0;
-        for (const double end = now + seconds; now < end; now += kVBlank)
-            held += share.update(ms, now) ? 1 : 0;
+        int held = 0, n = 0;
+        for (const double end = now + seconds; now < end; now += kVBlank, ++n)
+            held += share.update(period != 0 && n % period == 0, now) ? 1 : 0;
         return held;
     }
-}
 
-TEST(GpuShare, OneLongPictureOrTwoShortOnesWait)
-{
-    EXPECT_TRUE(GpuShare::mayQueue(0u, 9.0));
-    EXPECT_FALSE(GpuShare::mayQueue(1u, 9.0));
-    EXPECT_TRUE(GpuShare::mayQueue(1u, 1.0));
-    EXPECT_FALSE(GpuShare::mayQueue(2u, 1.0));
-    // Not measured yet: as if it were long.
-    EXPECT_TRUE(GpuShare::mayQueue(0u, 0.0));
-    EXPECT_FALSE(GpuShare::mayQueue(1u, 0.0));
-}
-
-TEST(GpuShare, AGameThatLeavesTimeIsNeverHeld)
-{
-    GpuShare share;
-    double now = 100.0;
-    share.reset(now);
-    EXPECT_EQ(run(share, now, 60.0, 0.0), 0); // not known
-    EXPECT_EQ(run(share, now, 60.0, 1.5), 0);
-    EXPECT_EQ(run(share, now, 60.0, GpuShare::kHoldAbove), 0);
-}
-
-TEST(GpuShare, AGameThatTakesTheGpuIsHeldLongerEachTime)
-{
-    GpuShare share;
-    double now = 100.0;
-    share.reset(now);
-    // The time between two tries doubles, up to the longest.
-    double expected = GpuShare::kFirstHold;
-    for (int i = 0; i < 7; ++i)
+    // Every VBlank late while pictures are drawn: how long the next hold is.
+    double nextHold(GpuShare &share, double &now)
     {
-        while (!share.update(12.0, now))
+        while (!share.update(true, now))
             now += kVBlank;
         const double from = now;
-        while (share.update(12.0, now))
+        while (share.update(true, now))
             now += kVBlank;
-        EXPECT_NEAR(now - from, expected, 2.0 * kVBlank) << "hold " << i;
-        expected = std::min(GpuShare::kLongestHold, expected * 2.0);
+        return now - from;
     }
 }
 
-TEST(GpuShare, ALittleLessIsNotEnoughToGoOnButALightSceneIs)
+TEST(GpuShare, TwoPicturesMayWait)
 {
     GpuShare share;
     double now = 100.0;
     share.reset(now);
-    // Held a few times already: this hold is a long one.
-    run(share, now, 40.0, 12.0);
-    while (share.held())
-        share.update(12.0, now += kVBlank);
-    while (!share.held())
-        share.update(12.0, now += kVBlank);
-    // Without the pictures the measure falls a little; one short dip is not a light scene.
-    const double from = now;
-    run(share, now, 2.0, GpuShare::kHoldAbove - 1.0);
-    run(share, now, 1.0, 1.0);
-    run(share, now, 2.0, GpuShare::kHoldAbove - 1.0);
-    EXPECT_TRUE(share.held());
-    // A light scene: after some seconds, long before the hold's end.
-    while (share.update(5.0, now))
-        now += kVBlank;
-    EXPECT_NEAR(now - from, 5.0 + GpuShare::kGoAfter, 0.1);
+    EXPECT_TRUE(share.mayQueue(0u));
+    EXPECT_TRUE(share.mayQueue(1u));
+    EXPECT_FALSE(share.mayQueue(2u));
 }
 
-TEST(GpuShare, AfterALongTimeWithoutAHoldTheNextIsShort)
+TEST(GpuShare, AFewLateVBlanksChangeNothing)
 {
     GpuShare share;
     double now = 100.0;
     share.reset(now);
-    run(share, now, 120.0, 12.0);
-    while (share.update(1.0, now))
-        now += kVBlank;
-    run(share, now, GpuShare::kWentWell + 1.0, 1.0);
-    ASSERT_TRUE(share.update(12.0, now));
-    const double from = now;
-    while (share.update(12.0, now))
-        now += kVBlank;
-    EXPECT_NEAR(now - from, GpuShare::kFirstHold, 2.0 * kVBlank);
+    EXPECT_EQ(run(share, now, 60.0, 0), 0);
+    EXPECT_EQ(run(share, now, 60.0, 10), 0);
+    EXPECT_TRUE(share.mayQueue(1u));
+}
+
+TEST(GpuShare, FirstOnePictureLessThenNone)
+{
+    GpuShare share;
+    double now = 100.0;
+    share.reset(now);
+    for (uint32_t i = 0; i < GpuShare::kOften; ++i)
+        EXPECT_FALSE(share.update(true, now += kVBlank));
+    EXPECT_TRUE(share.mayQueue(0u));
+    EXPECT_FALSE(share.mayQueue(1u));
+    for (uint32_t i = 1; i < GpuShare::kOften; ++i)
+        EXPECT_FALSE(share.update(true, now += kVBlank));
+    EXPECT_TRUE(share.update(true, now += kVBlank));
+}
+
+TEST(GpuShare, OnePictureIsEnoughThenTwoAgainAfterACalmTime)
+{
+    GpuShare share;
+    double now = 100.0;
+    share.reset(now);
+    run(share, now, 0.12, 1);
+    ASSERT_FALSE(share.mayQueue(1u));
+    EXPECT_EQ(run(share, now, GpuShare::kCalm - 1.0, 0), 0);
+    EXPECT_FALSE(share.mayQueue(1u));
+    EXPECT_EQ(run(share, now, 2.0, 0), 0);
+    EXPECT_TRUE(share.mayQueue(1u));
+}
+
+TEST(GpuShare, AGpuThatNeverKeepsUpIsHeldLongerEachTime)
+{
+    GpuShare share;
+    double now = 100.0;
+    share.reset(now);
+    double expected = GpuShare::kFirstHold;
+    for (int i = 0; i < 6; ++i)
+    {
+        EXPECT_NEAR(nextHold(share, now), expected, 2.0 * kVBlank) << "hold " << i;
+        expected = std::min(GpuShare::kLongestHold, expected * 2.0);
+    }
+    // It kept up for a long time: the next one is short again.
+    run(share, now, GpuShare::kWentWell + 1.0, 0);
+    EXPECT_NEAR(nextHold(share, now), GpuShare::kFirstHold, 2.0 * kVBlank);
 }

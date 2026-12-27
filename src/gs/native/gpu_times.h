@@ -2,9 +2,10 @@
 //
 // Two timestamps around the work, both taken when everything before them is
 // done, so work still in the queue from before does not count. The results
-// come some frames later. A command buffer with timestamps must be submitted,
-// never discarded: Granite waits for every one it wrote when the frame context
-// comes round again. THREADS: the renderer's.
+// come some frames later. A GPU may slow its clock down when it has little
+// to do: the same work then takes it longer. A command buffer with timestamps
+// must be submitted, never discarded: Granite waits for every one it wrote when
+// the frame context comes round again. THREADS: the renderer's.
 
 #pragma once
 
@@ -56,15 +57,9 @@ namespace ben10::native
 
         void add(Kind kind, double ms)
         {
-            Time &t = m_times[kind];
-            t.sum += ms;
-            ++t.count;
-            // About the last half second of VBlanks.
-            t.recent = ++t.seen <= 30u ? t.recent + (ms - t.recent) / double(t.seen) : t.recent + (ms - t.recent) / 30.0;
+            m_times[kind].sum += ms;
+            ++m_times[kind].count;
         }
-
-        // The mean of the last ones, in ms; 0 before there are enough.
-        double recent(Kind kind) const { return m_times[kind].seen >= 30u ? m_times[kind].recent : 0.0; }
 
         // The mean since the last call, in ms, for the log.
         double takeMean(Kind kind)
@@ -94,8 +89,6 @@ namespace ben10::native
         };
         struct Time
         {
-            double recent = 0.0;
-            uint32_t seen = 0;
             double sum = 0.0;
             uint32_t count = 0;
         };

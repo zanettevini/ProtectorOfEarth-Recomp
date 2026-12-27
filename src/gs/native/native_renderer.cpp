@@ -930,6 +930,7 @@ namespace ben10::native
                     m_device->wait_idle();
                 m_cmd.reset();
                 forgetSmooth();
+                m_vblankFence.reset();
                 m_times.forget();
                 m_edges.reset();
                 m_surfaces.clear();
@@ -1098,10 +1099,12 @@ namespace ben10::native
                 endPass();
                 closeVertexBuffer();
                 m_times.end(*m_cmd, GpuTimes::VBlank);
+                // Not finished with the VBlank before (gpu_share.h).
+                const bool late = m_vblankFence && !m_vblankFence->wait_timeout(0);
+                m_vblankFence.reset();
+                m_device->submit(m_cmd, &m_vblankFence);
                 if (m_snapshotPending && !m_snapshotFence)
-                    m_device->submit(m_cmd, &m_snapshotFence);
-                else
-                    m_device->submit(m_cmd);
+                    m_snapshotFence = m_vblankFence;
                 m_cmd.reset();
                 if (!m_ended.empty())
                     finishFrames();
@@ -1112,7 +1115,7 @@ namespace ben10::native
                 }
                 m_times.collect(*m_device);
                 if (m_smooth)
-                    shareGpu();
+                    shareGpu(late || motionSeconds() - m_vblankTime > 0.9 * SmoothClock::kVBlank);
                 evictUnused();
             }
 
@@ -1147,24 +1150,21 @@ namespace ben10::native
             }
 
             // The game's draws first (gpu_share.h).
-            void shareGpu()
+            void shareGpu(bool late)
             {
                 const bool was = m_share.held();
-                const double ms = m_times.recent(GpuTimes::VBlank);
-                if (m_share.update(ms, motionSeconds()) == was)
+                if (m_share.update(late, motionSeconds()) == was)
                     return;
-                if (was)
-                    m_times.forget(); // measured with little to do: the next hold needs new ones
-                std::fprintf(stderr, "[smooth] the GPU needs %.1f ms for a VBlank of the game: %s\n", ms,
-                             was ? "pictures between its frames again" : "no pictures between its frames for now");
+                std::fprintf(stderr, "[smooth] %s\n",
+                             was ? "pictures between the game's frames again"
+                                 : "the GPU does not keep up: no pictures between the game's frames for now");
             }
 
             bool smoothWants(double time) override
             {
                 while (!m_picturesQueued.empty() && m_picturesQueued.front()->wait_timeout(0))
                     m_picturesQueued.pop_front();
-                if (!GpuShare::mayQueue(uint32_t(m_picturesQueued.size()),
-                                        m_times.recent(GpuTimes::Picture) + m_times.recent(GpuTimes::Show)))
+                if (!m_share.mayQueue(uint32_t(m_picturesQueued.size())))
                     return false;
                 float share = 0.0f;
                 const GameFrame *frame = frameAt(time, share);
@@ -3647,6 +3647,7 @@ namespace ben10::native
             SmoothStats m_smoothReported; // at the last smoothLine()
             GpuShare m_share;                             // findings/83
             std::deque<Vulkan::Fence> m_picturesQueued;   // drawn, not finished by the GPU
+            Vulkan::Fence m_vblankFence;                  // of the last VBlank's draws
 
             GpuTimes m_times;
             EdgeSmoother m_edges;

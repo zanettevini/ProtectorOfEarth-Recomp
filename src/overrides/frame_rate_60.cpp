@@ -100,6 +100,7 @@ namespace ben10::frame_rate_60
     PaceRule g_rule;
     constexpr double kRuleKeptSeconds = 60.0;     // a level set up sooner after the last one keeps its rule
     double g_ruleSince = -1.0;                    // when g_rule was last started anew, seconds since g_clockZero
+    unsigned g_settingsSeen = 0;                  // settings::changes() the rule was started with
     uint32_t g_fallbacks = 0;
     uint32_t g_resumes = 0;
     bool g_fallback = true;                       // BEN10_60FPS_FALLBACK=0 (tests): never fall back
@@ -212,6 +213,15 @@ namespace ben10::frame_rate_60
         // A mode with the 30 fps base (2) gets the 60 fps one; checked on
         // every tick, since FUN_0012e808 sets it again when a mode starts.
         const uint32_t base = FAST_READ32(kBaseInterval);
+        // Another resolution, anti-aliasing...: the holds and failed tries were
+        // the old setting's. After 4x4 anti-aliasing was tried in full screen,
+        // a level stayed at 30 for half a minute with a light one (findings/83).
+        if (const unsigned changes = settings::changes(); changes != g_settingsSeen)
+        {
+            g_settingsSeen = changes;
+            g_rule = PaceRule{};
+            g_ruleSince = std::chrono::duration<double>(Clock::now() - g_clockZero).count();
+        }
         if (base == 2u)
         {
             g_sixtyMode = true;

@@ -59,6 +59,10 @@ namespace ben10::settings
     // at the next start.
     bool change(const Option &option, const std::string &value);
 
+    // How many times change() was called: what was learnt about the PC's
+    // speed before a change may not hold after it. Any thread.
+    unsigned changes();
+
     // A part of the port that can change `variable` while the game runs.
     // Called on the game thread (the PC Settings screen runs inside a native
     // call of the pause script), so an applier that touches the window or

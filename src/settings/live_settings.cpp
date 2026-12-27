@@ -77,6 +77,7 @@ namespace ben10::settings
         // order relative to this file's: the containers are made on first
         // use; the mutex and the atomic are constant-initialised.
         std::mutex g_lock;
+        std::atomic<unsigned> g_changes{0u};
 
         std::map<std::string, Applier> &appliers()
         {
@@ -196,10 +197,13 @@ namespace ben10::settings
                 applier = it->second;
         }
         const bool now = applier && applier(value);
+        g_changes.fetch_add(1u, std::memory_order_release);
         std::fprintf(stderr, "[pc-settings] %s = %s (%s)%s\n", option.key, value.c_str(), option.variable,
                      now ? "" : ": from the next start");
         return now;
     }
+
+    unsigned changes() { return g_changes.load(std::memory_order_acquire); }
 
     void registerApplier(const char *variable, Applier applier)
     {
