@@ -17,6 +17,12 @@
   running at 60, so its physics and speed stay the same; the renderer draws
   the frames in between. The picture comes about one game frame later
   (findings/82, `BEN10_SMOOTH_MOTION`, patch 0128).
+- **Light anti-aliasing (SMAA)**: PC Settings > Graphics > Anti-Aliasing.
+  It smooths the edges of the finished picture instead of drawing 4 or 16
+  times the pixels as 2x2 and 4x4 do, which stay for GPUs with time to
+  spare. New installs start with it (findings/83, `antialiasing = smaa`).
+- **Smooth Motion no longer slows the game down** when the GPU has no time
+  left: the game's own frames go first (findings/83).
 - **Controllers have a thread of their own**: one that disconnects or comes
   back no longer stops the game and the picture for 0.1 to 0.2 seconds
   (findings/81, patch 0127).

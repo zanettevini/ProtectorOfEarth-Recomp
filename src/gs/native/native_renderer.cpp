@@ -32,6 +32,7 @@
 
 #include "diagnostics/hitch_log.h"
 #include "gs/native/gap_closer.h"
+#include "gs/native/gpu_share.h"
 #include "gs/native/motion_worker.h"
 #include "gs/native/pipeline_store.h"
 #include "gs/native/smooth_clock.h"
@@ -46,6 +47,8 @@
 // After every header that can reach ps2_runtime.h: Granite's logging.hpp
 // includes <windows.h>, whose EXCEPTION_* macros break ps2_runtime.h's enum.
 #include "../../host/vulkan_log_filter.h"
+#include "gs/native/edge_smoother.h"
+#include "gs/native/gpu_times.h"
 
 #include "present_frag.h"
 #include "present_vert.h"
@@ -804,6 +807,7 @@ namespace ben10::native
             float scaleY = 0.0f;
             uint32_t superSampling = 1;
             float mipBias = 0.0f;
+            bool smoothEdges = false;
         };
         ScaleRequest &scaleRequest()
         {
@@ -909,10 +913,11 @@ namespace ben10::native
 
                 const auto &props = m_device->get_gpu_properties();
                 char text[256];
-                std::snprintf(text, sizeof(text), "%s, Vulkan %u.%u.%u, scale %.2f x %.2f, super-sampling %ux%u",
+                std::snprintf(text, sizeof(text), "%s, Vulkan %u.%u.%u, scale %.2f x %.2f, super-sampling %ux%u%s",
                               props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
                               VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion),
-                              m_outputScaleX, m_outputScaleY, m_superSampling, m_superSampling);
+                              m_outputScaleX, m_outputScaleY, m_superSampling, m_superSampling,
+                              m_options.smoothEdges ? ", SMAA" : "");
                 m_description = text;
                 return true;
             }
@@ -925,6 +930,8 @@ namespace ben10::native
                     m_device->wait_idle();
                 m_cmd.reset();
                 forgetSmooth();
+                m_times.forget();
+                m_edges.reset();
                 m_surfaces.clear();
                 m_textures.clear();
                 m_replacedTextures.clear();
@@ -941,6 +948,8 @@ namespace ben10::native
             {
                 m_device->wait_idle();
                 forgetSmooth();
+                m_times.forget();
+                m_share.reset(motionSeconds());
                 m_surfaces.clear();
                 m_imagePool.clear();
                 m_outputScaleX = std::max(0.25f, scale);
@@ -1031,13 +1040,22 @@ namespace ben10::native
                         const float scaleY = request.scaleY > 0.0f ? request.scaleY : request.scale;
                         const uint32_t ssaa = request.superSampling;
                         const float bias = request.mipBias;
+                        const bool smoothEdges = request.smoothEdges;
                         lock.unlock();
+                        if (smoothEdges != m_options.smoothEdges)
+                        {
+                            m_options.smoothEdges = smoothEdges;
+                            m_edges.reset();
+                            std::fprintf(stderr, "[gs-native] VBlank %llu: SMAA %s from now on\n",
+                                         static_cast<unsigned long long>(frame.vblank), smoothEdges ? "on" : "off");
+                        }
                         if (scale != m_outputScaleX || scaleY != m_outputScaleY || ssaa != m_superSampling ||
                             bias != m_lodBias)
                             switchScale(frame.vblank, scale, ssaa, bias, scaleY);
                     }
                 }
                 m_cmd = m_device->request_command_buffer();
+                m_times.begin(*m_cmd);
                 if (!m_retired.empty())
                     poolRetired();
                 openVertexBuffer(frame.vertices.size());
@@ -1079,6 +1097,7 @@ namespace ben10::native
                 }
                 endPass();
                 closeVertexBuffer();
+                m_times.end(*m_cmd, GpuTimes::VBlank);
                 if (m_snapshotPending && !m_snapshotFence)
                     m_device->submit(m_cmd, &m_snapshotFence);
                 else
@@ -1091,6 +1110,9 @@ namespace ben10::native
                     m_device->next_frame_context();
                     ++m_contextNumber;
                 }
+                m_times.collect(*m_device);
+                if (m_smooth)
+                    shareGpu();
                 evictUnused();
             }
 
@@ -1121,11 +1143,29 @@ namespace ben10::native
 
             bool smoothing() const override
             {
-                return m_smooth && !m_frames.empty() && m_vblankNumber <= m_lastGameFrame + SmoothClock::kMostVBlanks;
+                return m_smooth && !m_share.held() && !m_frames.empty() && m_vblankNumber <= m_lastGameFrame + SmoothClock::kMostVBlanks;
+            }
+
+            // The game's draws first (gpu_share.h).
+            void shareGpu()
+            {
+                const bool was = m_share.held();
+                const double ms = m_times.recent(GpuTimes::VBlank);
+                if (m_share.update(ms, motionSeconds()) == was)
+                    return;
+                if (was)
+                    m_times.forget(); // measured with little to do: the next hold needs new ones
+                std::fprintf(stderr, "[smooth] the GPU needs %.1f ms for a VBlank of the game: %s\n", ms,
+                             was ? "pictures between its frames again" : "no pictures between its frames for now");
             }
 
             bool smoothWants(double time) override
             {
+                while (!m_picturesQueued.empty() && m_picturesQueued.front()->wait_timeout(0))
+                    m_picturesQueued.pop_front();
+                if (!GpuShare::mayQueue(uint32_t(m_picturesQueued.size()),
+                                        m_times.recent(GpuTimes::Picture) + m_times.recent(GpuTimes::Show)))
+                    return false;
                 float share = 0.0f;
                 const GameFrame *frame = frameAt(time, share);
                 return frame && !(frame->serial == m_shownFrame && m_shownShare >= 1.0f);
@@ -1508,6 +1548,7 @@ namespace ben10::native
                     m_device->submit_discard(m_cmd); // no memory: the picture stays
                     return;
                 }
+                m_times.begin(*m_cmd);
                 Vertex *out = nullptr;
                 const uint32_t base = allocateVertices(uint32_t(shown.size()), out);
                 if (share >= 1.0f || frame.motion.from.size() != shown.size())
@@ -1563,7 +1604,9 @@ namespace ben10::native
                 }
                 endPass();
                 closeVertexBuffer();
-                m_device->submit(m_cmd);
+                m_times.end(*m_cmd, GpuTimes::Picture);
+                m_picturesQueued.emplace_back();
+                m_device->submit(m_cmd, &m_picturesQueued.back());
                 m_cmd.reset();
                 m_device->next_frame_context();
                 ++m_contextNumber;
@@ -1581,6 +1624,7 @@ namespace ben10::native
                 m_twins.clear();
                 m_twinTargets.clear();
                 m_retired.clear();
+                m_picturesQueued.clear();
                 m_copying = m_whole = false;
                 m_showTwins = false;
                 m_keepShown = nullptr;
@@ -1593,6 +1637,7 @@ namespace ben10::native
                 if (m_smooth == m_smoothWanted)
                     return;
                 m_smooth = m_smoothWanted;
+                m_share.reset(motionSeconds());
                 forgetSmooth();
             }
 
@@ -1679,6 +1724,7 @@ namespace ben10::native
                 const uint32_t outHeight = std::max(1u, uint32_t(std::lround(h * m_outputScaleY)));
 
                 m_cmd = m_device->request_command_buffer();
+                m_times.begin(*m_cmd);
                 PresentConstants pc = {};
                 Vulkan::ImageHandle images[2];
                 for (uint32_t i = 0; i < 2; ++i)
@@ -1737,7 +1783,8 @@ namespace ben10::native
                 }
                 Vulkan::RenderPassInfo rp;
                 rp.num_color_attachments = 1;
-                rp.color_attachments[0] = &m_output->get_view();
+                Vulkan::Image *raw = m_options.smoothEdges ? m_edges.begin(*m_device, *m_cmd, outWidth, outHeight) : nullptr;
+                rp.color_attachments[0] = raw ? &raw->get_view() : &m_output->get_view();
                 rp.store_attachments = 1u;
                 m_cmd->begin_render_pass(rp);
                 m_cmd->set_quad_state();
@@ -1750,6 +1797,9 @@ namespace ben10::native
                 m_cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
                 m_cmd->draw(3);
                 m_cmd->end_render_pass();
+                if (raw)
+                    m_edges.finish(*m_cmd, *m_output);
+                m_times.end(*m_cmd, GpuTimes::Show);
                 m_cmd->image_barrier(*m_output, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -1884,7 +1934,9 @@ namespace ben10::native
                     slot.image = m_device->create_image(info);
                     if (!slot.image)
                     {
-                        m_device->submit_discard(m_cmd);
+                        // Submitted, not discarded: Granite waits for the
+                        // timestamps in it (gpu_times.h).
+                        m_device->submit(m_cmd);
                         failed = true;
                         return false;
                     }
@@ -1892,7 +1944,7 @@ namespace ben10::native
                     if (!handleValid(memory))
                     {
                         slot.image.reset();
-                        m_device->submit_discard(m_cmd);
+                        m_device->submit(m_cmd);
                         failed = true;
                         return false;
                     }
@@ -1960,17 +2012,20 @@ namespace ben10::native
                 return true;
             }
 
-            std::string statsLine() const override
+            std::string statsLine() override
             {
+                const double vblank = m_times.takeMean(GpuTimes::VBlank);
+                const double picture = m_times.takeMean(GpuTimes::Picture);
+                const double show = m_times.takeMean(GpuTimes::Show);
                 char text[1024];
                 std::snprintf(text, sizeof(text),
-                              "%llu draws (%llu joined to the one before), %llu passes (%llu for another target, %llu for a "
+                              "GPU %.2f ms a VBlank, %.2f ms a picture between frames, %.2f ms to show one; %llu draws (%llu joined to the one before), %llu passes (%llu for another target, %llu for a "
                               "depth buffer), %zu surfaces (%llu MB, %llu images made, %llu freed for memory), %zu textures "
                               "(%llu decoded, %llu unchanged after an upload, %llu found again), %llu uploads that changed "
                               "nothing, %llu depth "
                               "clears drawn as colour, %llu draws without their depth buffer, %llu blend "
                               "equations approximated, %llu feedback draws from a copy, %llu feedback draws skipped",
-                              static_cast<unsigned long long>(m_stats.draws),
+                              vblank, picture, show, static_cast<unsigned long long>(m_stats.draws),
                               static_cast<unsigned long long>(m_stats.drawsJoined),
                               static_cast<unsigned long long>(m_stats.passes),
                               static_cast<unsigned long long>(m_stats.passesForTarget),
@@ -3590,6 +3645,11 @@ namespace ben10::native
             float m_shownShare = 0.0f;
             SmoothStats m_smoothStats;
             SmoothStats m_smoothReported; // at the last smoothLine()
+            GpuShare m_share;                             // findings/83
+            std::deque<Vulkan::Fence> m_picturesQueued;   // drawn, not finished by the GPU
+
+            GpuTimes m_times;
+            EdgeSmoother m_edges;
 
             std::vector<std::shared_ptr<Surface>> m_surfaces;
             std::vector<Vulkan::ImageHandle> m_imagePool; // images of ended surfaces
@@ -3649,7 +3709,7 @@ namespace ben10::native
         };
     }
 
-    void requestScale(float scale, float scaleY, uint32_t superSampling, float mipBias)
+    void requestScale(float scale, float scaleY, uint32_t superSampling, float mipBias, bool smoothEdges)
     {
         ScaleRequest &request = scaleRequest();
         std::lock_guard<std::mutex> lock(request.lock);
@@ -3658,6 +3718,7 @@ namespace ben10::native
         request.scaleY = scaleY;
         request.superSampling = superSampling;
         request.mipBias = mipBias;
+        request.smoothEdges = smoothEdges;
     }
 
     void requestPictureOptions(bool mergeCircuits, bool sixteenBitBuffers)

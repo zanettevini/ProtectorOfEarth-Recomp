@@ -592,6 +592,33 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
         set(BEN10_NATIVE_SHADER_OUT "${CMAKE_BINARY_DIR}/native_shaders")
         file(MAKE_DIRECTORY "${BEN10_NATIVE_SHADER_OUT}")
         set(BEN10_NATIVE_SHADER_HEADERS)
+        # SMAA (findings/83): its shader and its two tables come with Granite.
+        # The tables' files are a 64-byte header (magic, type, format, width,
+        # height...) and the texels: written as C arrays.
+        set(BEN10_SMAA_SHADER_DIR "${BEN10_GRANITE_DIR}/assets/shaders/post")
+        set(BEN10_SMAA_TEXT "// Written by CMakeLists.txt from Granite's assets/textures/smaa.\n#pragma once\n#include <cstdint>\n")
+        foreach(spec "area.gtx|Area|160|560|179200" "search.gtx|Search|64|16|1024")
+            string(REPLACE "|" ";" parts "${spec}")
+            list(GET parts 0 table_file)
+            list(GET parts 1 table_name)
+            list(GET parts 2 table_width)
+            list(GET parts 3 table_height)
+            list(GET parts 4 table_bytes)
+            set(table_file "${BEN10_GRANITE_DIR}/assets/textures/smaa/${table_file}")
+            file(SIZE "${table_file}" table_size)
+            math(EXPR table_expected "${table_bytes} + 64")
+            if(NOT table_size EQUAL table_expected)
+                message(FATAL_ERROR "${table_file}: ${table_size} bytes, ${table_expected} expected")
+            endif()
+            file(READ "${table_file}" table_hex OFFSET 64 HEX)
+            string(REPEAT "[0-9a-f]" 64 table_line)
+            string(REGEX REPLACE "(${table_line})" "\\1\n" table_hex "${table_hex}")
+            string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," table_hex "${table_hex}")
+            string(APPEND BEN10_SMAA_TEXT
+                "constexpr uint32_t kSmaa${table_name}Width = ${table_width}u, kSmaa${table_name}Height = ${table_height}u;\n"
+                "constexpr uint8_t kSmaa${table_name}[${table_bytes}] = {${table_hex}};\n")
+        endforeach()
+        file(CONFIGURE OUTPUT "${BEN10_NATIVE_SHADER_OUT}/smaa_textures.h" CONTENT "${BEN10_SMAA_TEXT}" @ONLY)
         # name;source;variable;extra defines
         # name;source;variable;extra defines (sources in src/gs/native/shaders,
         # or src/host/shaders for the window's presenter)
@@ -602,6 +629,12 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
                 "prim_frag_tex|prim.frag|kPrimFragTextured|-DTEXTURED"
                 "present_vert|present.vert|kPresentVert|"
                 "present_frag|present.frag|kPresentFrag|"
+                "smaa_edges_vert|smaa.vert|kSmaaEdgesVert|-DSMAA_PASS=0"
+                "smaa_edges_frag|smaa.frag|kSmaaEdgesFrag|-DSMAA_PASS=0"
+                "smaa_weights_vert|smaa.vert|kSmaaWeightsVert|-DSMAA_PASS=1"
+                "smaa_weights_frag|smaa.frag|kSmaaWeightsFrag|-DSMAA_PASS=1"
+                "smaa_blend_vert|smaa.vert|kSmaaBlendVert|-DSMAA_PASS=2"
+                "smaa_blend_frag|smaa.frag|kSmaaBlendFrag|-DSMAA_PASS=2"
                 "blit_vert|host:blit.vert|kBlitVert|"
                 "blit_frag|host:blit.frag|kBlitFrag|")
             string(REPLACE "|" ";" parts "${spec}")
@@ -617,10 +650,11 @@ if(BEN10_BUILD_GAME AND BEN10_GENERATED_SOURCES)
             set(out_file "${BEN10_NATIVE_SHADER_OUT}/${out_name}.h")
             add_custom_command(OUTPUT "${out_file}"
                 COMMAND $<TARGET_FILE:glslang-standalone> -V --target-env vulkan1.1
-                        -I${BEN10_NATIVE_SHADER_DIR} ${defines} --vn ${variable}
+                        -I${BEN10_NATIVE_SHADER_DIR} -I${BEN10_SMAA_SHADER_DIR} ${defines} --vn ${variable}
                         -o "${out_file}" "${shader_dir}/${source}"
                 DEPENDS glslang-standalone "${shader_dir}/${source}"
                         "${BEN10_NATIVE_SHADER_DIR}/prim_constants.glsl"
+                        "${BEN10_NATIVE_SHADER_DIR}/smaa_common.glsl"
                 COMMENT "SPIR-V: ${out_name}"
                 VERBATIM)
             list(APPEND BEN10_NATIVE_SHADER_HEADERS "${out_file}")

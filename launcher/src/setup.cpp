@@ -1523,7 +1523,7 @@ void Setup::setChannel(const std::string &channel)
 }
 
 // The settings of a first start: the game's 16:9 widescreen mode at 60 fps,
-// 3x resolution (1920x1344) with 2x2 anti-aliasing, sharp textures, no
+// 3x resolution (1920x1344) with light anti-aliasing (SMAA), sharp textures, no
 // anti-flicker blur, full colour, borderless fullscreen. The game itself
 // (settings_file.cpp) starts with every option off, as on a PS2; the
 // launcher writes this file once, when there is none, and never again:
@@ -1548,8 +1548,9 @@ const char *const kFirstSettings =
     "# Resolution as a multiple of the PS2's 640x448 (3 is 1920x1344), or screen.\n"
     "scale = 3\n"
     "\n"
-    "# Anti-aliasing: 2 draws at twice the resolution and averages (1: off).\n"
-    "antialiasing = 2\n"
+    "# Anti-aliasing: smaa smooths the edges of the picture (light), 1 is off;\n"
+    "# 2 and 4 draw 4 and 16 times the pixels and average them (much GPU work).\n"
+    "antialiasing = smaa\n"
     "\n"
     "# Sharper textures at a higher resolution.\n"
     "mip_bias = auto\n"

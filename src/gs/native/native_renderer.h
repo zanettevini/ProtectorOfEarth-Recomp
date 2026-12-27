@@ -36,6 +36,9 @@ namespace ben10::native
         // superSampling and each output pixel averages superSampling x
         // superSampling samples (1 = off; 2 and 4 are the usual values).
         uint32_t superSampling = 1;
+        // Light anti-aliasing instead: the finished picture's edges smoothed
+        // (SMAA, edge_smoother.h, findings/83).
+        bool smoothEdges = false;
         // Mip levels added to the level the GS would pick (negative:
         // sharper textures; -log2(scale) keeps the PS2's texel-to-pixel
         // ratio at a higher resolution). 0 is the PS2's choice.
@@ -73,10 +76,10 @@ namespace ben10::native
 
     // Another resolution while the game runs (the PC Settings menu,
     // findings/41): the renderer takes it at its next frame (output scale,
-    // super-sampling factor, mip bias), as BEN10_NATIVE_SCALE_FROM does;
+    // super-sampling factor, mip bias, SMAA), as BEN10_NATIVE_SCALE_FROM does;
     // its surfaces start again from GS memory. Any thread.
     // scaleY 0: the same as scale.
-    void requestScale(float scale, float scaleY, uint32_t superSampling, float mipBias);
+    void requestScale(float scale, float scaleY, uint32_t superSampling, float mipBias, bool smoothEdges);
 
     // The two picture options of the PC Settings menu while the game runs:
     // the CRT circuits merged (anti-flicker) and the 16-bit buffers kept at
@@ -146,11 +149,13 @@ namespace ben10::native
         virtual void smoothVBlank(const uint64_t (&regs)[15], double time) = 0;
 
         // Whether the pictures come from drawSmooth(): the game made a frame
-        // it can take apart in the last few VBlanks. Otherwise (a loading
-        // screen drawn some other way) present() shows the VBlank's picture.
+        // it can take apart in the last few VBlanks, and the GPU has time for
+        // them (gpu_share.h). Otherwise (a loading screen drawn some other
+        // way) present() shows the VBlank's picture.
         virtual bool smoothing() const = 0;
 
-        // Whether the picture of host time `time` differs from the last one.
+        // Whether the picture of host time `time` differs from the last one
+        // and the GPU can take it now.
         virtual bool smoothWants(double time) = 0;
 
         // Draws the picture of host time `time`; the next present() or
@@ -195,6 +200,6 @@ namespace ben10::native
         virtual void closing() = 0;
 
         // One line of counters for the log.
-        virtual std::string statsLine() const = 0;
+        virtual std::string statsLine() = 0;
     };
 }

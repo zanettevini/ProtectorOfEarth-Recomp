@@ -27,6 +27,8 @@
 //                                 so it reaches the screen pixel for pixel;
 //                                 follows the window when it changes
 //                                 (findings/43)
+//   BEN10_NATIVE_SSAA=smaa        light anti-aliasing: the finished picture's
+//                                 edges smoothed (edge_smoother.h)
 //   BEN10_NATIVE_SSAA=<n>         anti-aliasing: drawn at n times the scale,
 //                                 n x n samples averaged per pixel (2-4)
 //   BEN10_NATIVE_MIP_BIAS=<n>|auto  mip levels added to the GS's choice
@@ -823,7 +825,10 @@ namespace ben10::native
                 options.scaleY = 0.0f;
             }
             if (const char *ssaa = std::getenv("BEN10_NATIVE_SSAA"); ssaa && *ssaa)
-                options.superSampling = static_cast<uint32_t>(std::clamp(std::atoi(ssaa), 1, 4));
+            {
+                options.smoothEdges = std::strcmp(ssaa, "smaa") == 0;
+                options.superSampling = static_cast<uint32_t>(std::clamp(std::atoi(ssaa), 1, 4)); // 1 for "smaa"
+            }
             // BEN10_NATIVE_MIP_BIAS=<levels> or "auto" (-log2 of the scale:
             // textures as sharp, relative to the pixels, as on the PS2).
             if (const char *bias = std::getenv("BEN10_NATIVE_MIP_BIAS"); bias && *bias)
@@ -841,7 +846,7 @@ namespace ben10::native
         {
             RendererOptions options;
             readScale(options);
-            requestScale(options.scale, options.scaleY, options.superSampling, options.mipBias);
+            requestScale(options.scale, options.scaleY, options.superSampling, options.mipBias, options.smoothEdges);
             return true;
         }
 
@@ -901,7 +906,7 @@ namespace ben10::native
             readScale(options);
             std::fprintf(stderr, "[gs-native] picture area %ux%u: drawn at that size (BEN10_NATIVE_SCALE=screen)\n",
                          width, height);
-            requestScale(options.scale, options.scaleY, options.superSampling, options.mipBias);
+            requestScale(options.scale, options.scaleY, options.superSampling, options.mipBias, options.smoothEdges);
         }
 
     }
@@ -967,9 +972,10 @@ namespace ben10::native
         ps2_shutdown::add([] { g_installation->closing(); });
         std::fprintf(stderr,
                      "[gs-native] the native renderer is ready (decision D19): scale %s (BEN10_NATIVE_SCALE), "
-                     "super-sampling %ux%u (BEN10_NATIVE_SSAA), %s (BEN10_NATIVE_SHARP), %s (BEN10_NATIVE_FULL_COLOUR)\n",
+                     "super-sampling %ux%u%s (BEN10_NATIVE_SSAA), %s (BEN10_NATIVE_SHARP), %s (BEN10_NATIVE_FULL_COLOUR)\n",
                      screenScale() ? "of the screen's picture area" : std::to_string(options.scale).c_str(),
-                     options.superSampling, options.superSampling, options.mergeCircuits ? "CRT circuits merged as on the PS2" : "one CRT circuit",
+                     options.superSampling, options.superSampling, options.smoothEdges ? ", SMAA" : "",
+                     options.mergeCircuits ? "CRT circuits merged as on the PS2" : "one CRT circuit",
                      options.sixteenBitBuffers ? "16-bit display buffer dithered as on the PS2" : "full colour");
         return true;
     }

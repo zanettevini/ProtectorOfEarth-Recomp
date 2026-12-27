@@ -66,7 +66,7 @@ namespace ben10::option_table
                                                {"165", "165 FPS"}, {"240", "240 FPS"}, {"max", "Unlimited"}};
     inline constexpr Choice kPictureFilter[] = {{"auto", "Automatic"}, {"nearest", "Sharp"}, {"linear", "Smooth"}};
     inline constexpr Choice kScale[] = {{"screen", "Screen"}, {"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"4", "4x"}, {"6", "6x"}};
-    inline constexpr Choice kSsaa[] = {{"1", "Off"}, {"2", "2x2"}, {"4", "4x4"}};
+    inline constexpr Choice kSsaa[] = {{"1", "Off"}, {"smaa", "SMAA"}, {"2", "2x2"}, {"4", "4x4"}};
     inline constexpr Choice kMipBias[] = {{"0", "Off"}, {"auto", "On"}};
     inline constexpr Choice kPad[] = {{"0", "Pad 1"}, {"1", "Pad 2"}, {"2", "Pad 3"}, {"3", "Pad 4"}};
     inline constexpr Choice kCursorHide[] = {{"3000", "On"}, {"0", "Off"}};
@@ -105,7 +105,8 @@ namespace ben10::option_table
         // ---- Graphics
         {"scale", "BEN10_NATIVE_SCALE", "Graphics", "Resolution", "The screen's, or a multiple of the PS2's 640x448", "1",
          BEN10_CHOICES(kScale), kMenu | kGame},
-        {"antialiasing", "BEN10_NATIVE_SSAA", "Graphics", "Anti-Aliasing", "Draws larger and averages", "1", BEN10_CHOICES(kSsaa),
+        {"antialiasing", "BEN10_NATIVE_SSAA", "Graphics", "Anti-Aliasing",
+         "SMAA is light; 2x2 and 4x4 draw 4 and 16 times the pixels", "1", BEN10_CHOICES(kSsaa),
          kMenu | kGame},
         {"mip_bias", "BEN10_NATIVE_MIP_BIAS", "Graphics", "Sharp Textures", "At a higher resolution", "0", BEN10_CHOICES(kMipBias),
          kMenu | kGame},
