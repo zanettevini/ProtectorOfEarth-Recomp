@@ -55,21 +55,32 @@ is found again by what does not move:
   distance; S/Q and T/Q are the model's own, multiples of 1/4096, the same in
   every frame. Untextured ones: by colour.
 
-Several can look alike (a model drawn twice, particles): first the one after
-the previous triangle's match, if it moved like it; else the nearest from where
-the previous motion leads. Then one motion for each point, shared by every
-triangle with a corner there: neighbours stay joined, and a wall drawn twice
-moves as one. A triangle without a match (it faced away a frame ago) follows
-the points it shares, else its mesh. When under 40% of a frame is found (a
-camera cut, another screen) nothing moves and the frame is shown as it is.
+Many look alike: tiles, black outlines with one coordinate, enemies of one
+model, particles. So the sure ones come first and guide the rest:
+
+1. looks that are there once in each frame, and pieces of alike triangles that
+   are as long in both frames and move as one;
+2. their neighbours in the order of drawing, which a mesh keeps;
+3. from those, how the picture moves around each place at each depth;
+4. what is left, in three rounds, the best fits first; when two fit alike,
+   none.
+
+Each point then has one motion, by the vote of its triangles, so neighbours
+stay joined. A triangle whose corners would come from two different things goes
+its own way: no triangle is ever stretched further than one that turns or
+comes closer. What has no match follows its points, its mesh, or the picture
+around it; the HUD (no depth test) stays. When under 40% of a frame is found
+(a camera cut, another screen) nothing moves and the frame is shown as it is.
 Clears and copies of whole buffers never move.
 
 Position, depth, colour and S, T, Q go straight from one place to the other.
 S/Q stays exact on the way, so textures do not swim.
 
-It runs on a thread of its own ("Motion"): 4.5 ms for 88,000 vertices on the
+It runs on a thread of its own ("Motion"): 9 ms for 88,000 vertices on the
 2-core test machine; an average frame of the maintainer's last long session
-had some 50,000.
+had some 50,000. The search among alike triangles, the slow part, has a limit
+for each frame, and when the thread still falls behind, frames go without motion
+until it has caught up.
 
 ## 4. When each picture is shown (`smooth_clock.h`, `native_install.cpp`)
 
@@ -108,8 +119,8 @@ the display copy, the background's clear; the camera moves and turns.
 - **Pace**, the real thread code fed at 60: 120.0 and 144.0 pictures a second
   for those limits, the middle gap 8.34 and 6.94 ms, 98% of them within 2.5 ms
   of that; a display of 144 Hz took 139.9; from a game at 30, 144.0.
-- ThreadSanitizer: nothing in the port's code. ctest: 236 of 236, 12 of them new
-  (`test_frame_motion.cpp`). Windows: syntax checked (GCC and Clang, MinGW).
+- ThreadSanitizer: nothing in the port's code (the first version). ctest: 244 of 244,
+  20 of them for this (`test_frame_motion.cpp`). Windows: syntax checked (GCC and Clang, MinGW).
   That missed a build failure with Microsoft's headers: Granite includes
   `<windows.h>` only for them, and it clashes with `ThreadNaming.h`. For files
   that include Granite the check needs `-DSTRICT -include windows.h`, which
@@ -117,15 +128,57 @@ the display copy, the background's clear; the camera moves and turns.
 
 ## 6. Not checked
 
-- **The game.** How many of its triangles are found, and what is wrong in
-  effects, is for the first session: the `[smooth]` line says how many
-  pictures, triangles found, moved with a neighbour, not moved.
+- The second version of the matching (s.7) in the game.
+- How it looks in other levels, with two players, in the bosses' effects.
   `BEN10_SMOOTH_SAVE=logs/motion` keeps the worst pair of frames of every two
   seconds (vertices only) to look at here.
-- Pictures straight from the GPU to the window: lavapipe cannot export
-  memory, so only the path through the CPU ran. The code is the same but for
-  which image is copied.
 - Known to be shown at the new frame's place at once: scrolling textures
-  (their coordinates change; they follow their neighbours, if any), numbers
-  that change on the HUD.
-- The GPU's extra work: a whole frame's drawing for each picture.
+  (their coordinates change; they follow what is around them), numbers that
+  change on the HUD.
+- Particles that all look the same: one in five to seven may start from
+  another's place when many are close together.
+- Whether the picture repeated for one frame now and then (57 times in 55 s of
+  play in the recording, never twice in a row) is the recorder's or ours: the
+  log had over 300 pictures a second at the time.
+
+## 7. First session on Windows (2026-12-26, 9f13801)
+
+Radeon RX 6750 XT, Ryzen 7 5700X, 1080p, Close Gaps on, "Unlimited".
+
+| | pictures a second | the game |
+|---|---|---|
+| Level 35 | 580 to 840 | 60.0 |
+| Level 55 (recorded at the same time) | 305 to 340 | 60.0 |
+| Menus and map | 910 to 950 | 60 |
+
+The game never waited for the renderer, no frame was cut in a level's play but
+at its start, 92 to 99% of the triangles were found. Presentation went straight
+from the GPU.
+
+The recording showed what the first version of the matching did wrong, for
+one frame at a time: olive and red sheets stretched between robots of one
+model, black slivers from outlines and ground decals, scenery torn while the
+camera shook. It took, among triangles of the same looks, the nearest one, and
+let the first match decide for a shared point.
+
+A scene with a known truth (tiled ground, rocks and outlines that share their
+coordinates, five close enemies of one model, particles, a camera that shakes)
+gave it numbers. Share of triangles over 3 pixels from the truth, strongest
+shake:
+
+| | first version | now |
+|---|---|---|
+| ground | 63% | 2.0% |
+| rocks | 4.6% | 0.1% |
+| outlines | 34% | 2.7% |
+| enemies | 15% | 0.4% |
+| particles | 53% | 19% |
+| stretched | 16% | 0.2% |
+
+An independent review of the code found ten more things, all fixed: frames
+that could pile up when the matching was slow, a depth below zero for scenery
+that just came into view, the twins' memory taken from the game's surfaces,
+an image given back while a kept frame knew it, two waits of the window that
+could stop waiting, a queue at shutdown, a name `<windows.h>` defines, and in the new matching a
+limit that left part of the work out and a step that grew with the square of
+the pieces.

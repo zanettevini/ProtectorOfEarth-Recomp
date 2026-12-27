@@ -1166,12 +1166,14 @@ namespace ben10::native
                 char text[320];
                 std::snprintf(text, sizeof(text),
                               "%llu pictures of %llu game frames (%llu not shown, %llu cuts), %.1f%% of the triangles found in "
-                              "the frame before, %.1f%% moved with a neighbour, %.1f%% not moved, shown %.1f ms and a frame late",
+                              "the frame before, %.1f%% moved with a neighbour, %.1f%% not moved, shown %.1f ms and a frame late, "
+                              "%llu MB",
                               static_cast<unsigned long long>(now.pictures - was.pictures),
                               static_cast<unsigned long long>(now.frames - was.frames),
                               static_cast<unsigned long long>(now.skipped - was.skipped),
                               static_cast<unsigned long long>(now.cuts - was.cuts), share(now.matched - was.matched),
-                              share(now.followed - was.followed), share(now.still - was.still), m_clock.margin() * 1000.0);
+                              share(now.followed - was.followed), share(now.still - was.still), m_clock.margin() * 1000.0,
+                              static_cast<unsigned long long>(twinBytes() >> 20));
                 m_smoothReported = now;
                 return text;
             }
@@ -1367,11 +1369,13 @@ namespace ben10::native
                 m_keepShown = frame.motion.shown.data() + frame.motion.shown.size() - r.count;
                 // What never moves: clears and copies of whole buffers.
                 const bool fixed = r.fill || displayed(k.fbp) || (k.sprite && (!k.tme || r.source));
+                // Without a depth test: drawn on the screen (findings/33 s.3).
+                const bool flat = !((k.test >> 16) & 1u) || ((k.test >> 17) & 3u) == 1u;
                 std::vector<MotionRun> &runs = frame.motion.runs;
                 if (!runs.empty() && runs.back().state == m_stateNumber && runs.back().fixed == fixed)
                     runs.back().count += r.count;
                 else
-                    runs.push_back({uint32_t(frame.motion.vertices.size() - r.count), r.count, m_stateNumber, k.tme != 0u, fixed});
+                    runs.push_back({uint32_t(frame.motion.vertices.size() - r.count), r.count, m_stateNumber, k.tme != 0u, fixed, flat});
             }
 
             // Whether a kept frame samples `surface` without drawing into it.
@@ -1411,6 +1415,7 @@ namespace ben10::native
                         ensureAttachment(surface);
                         m_imagePool.push_back(surface.image);
                     }
+                    surface.image.reset();
                     m_retired.erase(m_retired.begin() + std::ptrdiff_t(i));
                 }
             }
@@ -1438,7 +1443,6 @@ namespace ben10::native
                     made->fbw = real.fbw;
                     made->width = real.width;
                     made->height = real.height;
-                    makeRoom(imageBytes(made->width, made->height, made->depth));
                     auto info = Vulkan::ImageCreateInfo::render_target(
                         made->width, made->height, made->depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT);
                     if (!made->depth)
@@ -2152,6 +2156,14 @@ namespace ben10::native
                 for (const auto &image : m_imagePool)
                     total += imageBytes(image->get_width(), image->get_height(),
                                         image->get_format() == VK_FORMAT_D32_SFLOAT);
+                return total;
+            }
+
+            // Smooth Motion's own images, apart from the budget: what the
+            // game's surfaces keep must not depend on the option.
+            uint64_t twinBytes() const
+            {
+                uint64_t total = 0;
                 for (const auto &s : m_twins)
                     if (s->image)
                         total += imageBytes(s->width, s->height, s->depth);
@@ -2176,6 +2188,11 @@ namespace ben10::native
                 m_imagePool.clear();
                 m_replacedTextures.clear();
                 m_replacedBytes = 0u;
+                // Smooth Motion's twins the last pictures did not use: before
+                // any surface of the game's (drawFrame makes them again).
+                m_twins.erase(std::remove_if(m_twins.begin(), m_twins.end(),
+                                             [&](const std::shared_ptr<Surface> &s) { return s->lastUse + 2u < m_frameNumber; }),
+                              m_twins.end());
                 total = surfaceBytes();
                 while (needed == UINT64_MAX || total + needed > m_surfaceBudget)
                 {
@@ -2216,6 +2233,7 @@ namespace ben10::native
                     if (surface->sampled)
                         ensureAttachment(*surface);
                     m_imagePool.push_back(surface->image);
+                    surface->image.reset(); // a kept frame may still know the surface: the image is another's now
                 }
                 m_surfaces.erase(std::remove_if(m_surfaces.begin(), m_surfaces.end(),
                                                 [&](const std::shared_ptr<Surface> &s) { return s.get() == surface; }),
@@ -2231,7 +2249,7 @@ namespace ben10::native
                                                 [&](const std::shared_ptr<Surface> &s) { return now - s->lastUse > 600u; }),
                                  m_surfaces.end());
                 m_twins.erase(std::remove_if(m_twins.begin(), m_twins.end(),
-                                             [&](const std::shared_ptr<Surface> &s) { return now - s->lastUse > 600u; }),
+                                             [&](const std::shared_ptr<Surface> &s) { return now - s->lastUse > 30u; }),
                               m_twins.end());
                 for (auto it = m_textures.begin(); it != m_textures.end();)
                 {

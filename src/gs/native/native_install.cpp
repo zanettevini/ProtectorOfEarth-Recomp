@@ -288,8 +288,7 @@ namespace ben10::native
                 if (m_smoothRate.load(std::memory_order_relaxed) == 0 || !m_active.load(std::memory_order_acquire))
                     return;
                 std::unique_lock<std::mutex> lock(m_pictureLock);
-                m_pictureReady.wait_for(lock, std::chrono::milliseconds(milliseconds),
-                                        [this] { return m_publishedSlot >= 0 || m_pictureSerial != m_takenSerial; });
+                m_pictureReady.wait_for(lock, std::chrono::milliseconds(milliseconds), [this] { return notTaken(); });
             }
 
             void releaseShared(uint32_t slot, intptr_t doneHandle) override
@@ -553,11 +552,13 @@ namespace ben10::native
                                          "(BEN10_SMOOTH_MOTION)\n", rate);
             }
 
-            // The window has not taken the last picture yet.
+            // The window has not taken the last picture yet (m_pictureLock held).
+            bool notTaken() const { return m_gpuNewest ? m_publishedSlot >= 0 : m_pictureSerial != m_takenSerial; }
+
             bool pictureWaiting()
             {
                 std::lock_guard<std::mutex> lock(m_pictureLock);
-                return m_gpuNewest ? m_publishedSlot >= 0 : m_pictureSerial != m_takenSerial;
+                return notTaken();
             }
 
             // Waits for a VBlank's work (true: in `job`) or for the time of
@@ -576,7 +577,7 @@ namespace ben10::native
                         m_queued.fetch_sub(1u, std::memory_order_relaxed);
                         return true;
                     }
-                    if (!m_smoothOn || !renderer.smoothing())
+                    if (!m_smoothOn || !m_active.load(std::memory_order_acquire) || !renderer.smoothing())
                     {
                         m_workReady.wait(lock, [&] {
                             return !m_queue.empty() || m_smoothRate.load(std::memory_order_acquire) != m_smoothApplied;
@@ -752,8 +753,15 @@ namespace ben10::native
                     m_smoothRate.store(rate, std::memory_order_release);
                 }
                 m_workReady.notify_one();
-                // The window's loop: at the pictures' pace, not at its own.
-                g_ps2HostLoopsPerSecond.store(rate != 0 ? 2000u : 240u, std::memory_order_relaxed);
+                limitWindowLoop();
+            }
+
+            // The window's loop: at the pictures' pace while they set it
+            // (waitForPicture), else at its own.
+            void limitWindowLoop()
+            {
+                const bool paced = m_active.load(std::memory_order_acquire) && m_smoothRate.load(std::memory_order_acquire) != 0;
+                g_ps2HostLoopsPerSecond.store(paced ? 2000u : 240u, std::memory_order_relaxed);
             }
 
             // Another renderer draws (false) or this one again (true). Game
@@ -761,6 +769,7 @@ namespace ben10::native
             void setActive(bool active)
             {
                 m_active.store(active, std::memory_order_release);
+                limitWindowLoop();
                 if (active)
                 {
                     // The picture shown last was this renderer's before it
@@ -895,11 +904,6 @@ namespace ben10::native
             requestScale(options.scale, options.scaleY, options.superSampling, options.mipBias);
         }
 
-    }
-
-    void nameThisThread(const char *name)
-    {
-        ThreadNaming::SetCurrentThreadName(name);
     }
 
     void registerAppliers()

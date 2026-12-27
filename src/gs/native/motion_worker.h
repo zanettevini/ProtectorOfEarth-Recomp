@@ -1,9 +1,11 @@
 // motion_worker.h: compares a game frame with the one before it, on a thread of its own (Smooth Motion, findings/82).
 //
 // WHAT IT IS FOR
-//   Finding where each vertex came from (frame_motion.h) takes about a
-//   millisecond in a heavy frame. The renderer's thread draws meanwhile;
-//   it takes a frame once `ready` is set.
+//   Finding where each vertex came from (frame_motion.h) takes some
+//   milliseconds in a heavy frame. The renderer's thread draws meanwhile;
+//   it takes a frame once `ready` is set. When the worker falls behind,
+//   frames go without motion until it has caught up, so the picture stays
+//   within a few frames of the game.
 //
 // WHO OWNS WHAT
 //   The renderer keeps every MotionFrame it has pushed, and the one before
@@ -36,7 +38,7 @@
 
 namespace ben10::native
 {
-    // This thread's name for profilers and debuggers (native_install.cpp). Not
+    // This thread's name for profilers and debuggers (native_recorder.cpp). Not
     // through ThreadNaming.h here: it declares a few Windows functions itself,
     // and native_renderer.cpp also gets <windows.h> from Granite when built
     // with Microsoft's headers (the two do not go together).
@@ -85,7 +87,8 @@ namespace ben10::native
                         nameThisThread("Motion");
                         loop();
                     });
-                m_queue.push_back({before, now, farthest});
+                // Two may come at once (finishFrames()); more waiting: behind.
+                m_queue.push_back({m_queue.size() >= 2u ? nullptr : before, now, farthest});
             }
             m_work.notify_one();
         }
@@ -102,6 +105,7 @@ namespace ben10::native
             {
                 std::lock_guard<std::mutex> lock(m_lock);
                 m_quit = true;
+                m_queue.clear(); // finish() must not wait for them
             }
             m_work.notify_one();
             if (m_thread.joinable())

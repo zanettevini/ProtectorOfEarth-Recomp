@@ -17,7 +17,7 @@
 //     last frames.
 //
 // Seconds everywhere; no threads, no clock of its own (tests/runtime/
-// test_smooth_clock.cpp).
+// test_frame_motion.cpp).
 
 #pragma once
 

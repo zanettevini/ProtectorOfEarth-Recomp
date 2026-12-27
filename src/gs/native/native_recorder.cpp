@@ -78,6 +78,13 @@ namespace ben10::native
         }
     }
 
+    // For motion_worker.h, which cannot include ThreadNaming.h.
+    void nameThisThread(const char *name);
+    void nameThisThread(const char *name)
+    {
+        ThreadNaming::SetCurrentThreadName(name);
+    }
+
     Recorder::Recorder() : m_memory(std::make_unique<GSCpuBackend>())
     {
         m_mirrorThread = std::thread([this] {
