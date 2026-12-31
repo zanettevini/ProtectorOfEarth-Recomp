@@ -56,11 +56,17 @@ MILESTONES = [
     ("Boot", "done",
      "loads the 8 IOP modules and its data, runs past 3,000 frames once the runtime's own data left the game's heap (findings/15 s.15)"),
     ("First frame", "done",
-     "the memory card warning, drawn by the game under Xvfb, Linux (findings/15 s.16); not compared with PCSX2 yet"),
+     "the memory card warning, drawn by the game under Xvfb, Linux (findings/15 s.16); not compared with PCSX2"),
     ("Main menu", "done",
      "memory card found (libmc bound), save created, title screen and main menu (findings/18)"),
-    ("Playable level", "in progress",
-     "many levels played on Windows by the maintainer, Mount Rushmore and the Oil Derrick boss among them (findings/61, 64), after the first two (findings/20 s.43); 60 fps option (findings/35), the game's own 16:9 widescreen (findings/36), any resolution with anti-aliasing (findings/34, 37); the whole game not played through yet"),
+    ("Playable levels", "done",
+     "first the opening levels (findings/20 s.43), then busy ones and bosses, Mount Rushmore and the Oil Derrick among them (findings/61, 64); movies, sound and saves work (findings/23-26, 78)"),
+    ("60 fps", "done",
+     "levels at 60 without falling back to 30, boss fights included, measured on Windows (findings/74, 83); more frames than that are drawn between the game's own (Smooth Motion, findings/82)"),
+    ("The whole game", "done",
+     "played from start to end on Windows by the maintainer; not compared scene by scene with a PS2"),
+    ("An install without compiling", "done",
+     "Windows releases bring the finished program (0.1.3, findings/84)"),
 ]
 
 # -----------------------------------------------------------------------------

@@ -16,6 +16,10 @@ They are listed here in the order they were taken.
 | `09-first-level-combo.png` | Ben attacking in the first level (the HUD shows the combo name), after the pad fix ([findings/20](../../findings/20-vu1-census-and-gs-thread.md) s.9) | Linux, Xvfb, the game's 640x448 area cut out of the window |
 | `10-first-level-heatblast-fight.png` | Heatblast (after an Omnitrix transformation) fighting Vilgax drones in the first level ([findings/20](../../findings/20-vu1-census-and-gs-thread.md) s.10) | same |
 | `11-first-level-widescreen.png` | The first level in the game's own 16:9 mode: the 3D sees more at the sides, the HUD keeps its shape ([findings/36](../../findings/36-widescreen.md)) | Linux, Xvfb, native renderer, the 640x360 picture cut out of the window |
+| `12-null-void-heatblast.jpg` | Heatblast between two enemies in the Null Void, late in the game ([findings/82](../../findings/82-pictures-between-the-games-frames.md) s.7) | Windows, native renderer at 1920x1080, 16:9, a frame of a screen recording (2026-12-26) |
+| `13-null-void-armageddon.jpg` | The same fight: Heatblast's "Armageddon", with fire, smoke and lightning at once | same |
+| `14-first-level-1080p.jpg` | The first level again, at the screen's resolution (compare with 06); the thin line in the sky is KNOWN_ISSUES B31 | Windows, native renderer at 1920x1080, 16:9, a screenshot (2026-12-20) |
+| `15-world-map.jpg` | The world map with every region open | as 12, the edges cut to leave the mouse cursor out |
 
 ## Whose work this is
 
@@ -29,7 +33,7 @@ or endorsed by any of them.
 The screenshots are here only to show what the port can run so far,
 published with the maintainer's approval (decision D13). They are not a
 substitute for the game: no game files are included in this repository,
-and the port is built from a copy of the disc you own.
+and the port takes the game's files from a copy of the disc you own.
 
 ## Rules for adding one
 

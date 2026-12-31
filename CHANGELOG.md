@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.3: nothing to compile
+## 0.1.3 (2026-12-31): nothing to compile
 
 - **The game comes ready-made.** Install downloads the finished program
   (about 19 MB), checks it and is done: a few minutes and about 4 GB instead

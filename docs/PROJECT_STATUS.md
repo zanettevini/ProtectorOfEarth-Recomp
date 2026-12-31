@@ -1,5 +1,15 @@
 # Project status
 
+**Now (2026-12-31, 0.1.3): the game is playable from start to end** (the
+maintainer, on Windows), at 60 fps, in widescreen and at the screen's
+resolution; every PS2 piece on the README's board is the port's own code (28 of
+28); Windows releases bring the finished program. Open: the small problems in
+[KNOWN_ISSUES.md](KNOWN_ISSUES.md), a comparison with a PS2, a Linux release.
+What follows is the history up to December 2026, oldest state first; later work
+is in [CHANGELOG.md](../CHANGELOG.md) and the findings.
+
+## How it started
+
 **Phases 0 and 1: done. Phase 2 (recompiler): in progress. Phase 7 (first
 execution): started.** The game's code is translated, compiles, links and
 starts running on Linux and on Windows (MSVC Release, findings/19); the boot gets through SIF, RPC, CD init, the IOP

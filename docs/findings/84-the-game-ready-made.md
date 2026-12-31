@@ -52,9 +52,12 @@ one. The development channel still builds.
   stops for another commit, a changed file, this PC's folder in the program, a
   version already out, a newer `main`; a newer document alone does not stop it.
 
+- The release 0.1.3 itself (2026-12-31): the tool ran on Windows; its two files
+  have the size and SHA-256 of the manifest, the program says 0.1.3 (2153e05)
+  and has no folder of the PC in it, and the release's launcher installed them
+  under Wine.
+
 ## 4. Not tested
 
-- The tool on Windows PowerShell 5.1, and Visual Studio's real redistributable
-  folder.
 - The install on Windows with its own curl and tar, from a real release.
 - What antivirus programs say about an unsigned program that was downloaded.
