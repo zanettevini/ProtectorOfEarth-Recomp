@@ -280,7 +280,7 @@ struct Window
 
     // The banner: the starfield, a line above the title, the title and a line
     // below it.
-    void banner(float height, bool ready)
+    void banner(float height, bool ready, bool readyMade)
     {
         const ImVec2 p = ImGui::GetCursorScreenPos();
         const float width = ImGui::GetContentRegionAvail().x;
@@ -306,7 +306,9 @@ struct Window
 
         const std::string eyebrowText = std::string("NATIVE PC PORT") + kDot + "PLAYSTATION 2";
         const char *title = "Protector of Earth";
-        const char *line = ready ? "Recompiled from your own disc and built on this PC."
+        const char *line = ready && readyMade ? "A native PC game, with the levels, models and sound of your own disc."
+                           : readyMade ? "Choose your own disc's image and press Install: it takes a few minutes."
+                           : ready ? "Recompiled from your own disc and built on this PC."
                                  : "Built on this PC from your own disc: the first time takes 20 to 60 minutes "
                                    "and about 20 GB.";
         // A short banner (Details open) gets smaller text and margins.
@@ -577,6 +579,18 @@ struct Window
             const SDL_DialogFileFilter filter{"PS2 disc image (*.iso)", "iso"};
             SDL_ShowOpenFileDialog(onIsoPicked, nullptr, window, &filter, 1, nullptr, false);
         }
+        if (s.readyMade)
+        {
+            const std::string size = s.downloadBytes ? " (" + std::to_string((s.downloadBytes + 500000u) / 1000000u) + " MB)" : "";
+            stepLine(s.built, "The game", s.built ? "installed" : "to download" + size);
+            ui::mutedText("The program comes ready-made; its levels, models and sound come from your disc.");
+            ui::endCard();
+            ImGui::SameLine(0.0f, gap);
+            ui::beginCard("##folder", ImVec2(avail - left - gap, height), k, true);
+            installFolder(s, true);
+            ui::endCard();
+            return;
+        }
         stepLine(s.toolsReady, "Build tools", s.toolsReady ? "installed" : "to install");
         if (!s.toolsReady && s.canInstallTools && rightButton("Install them", !s.busy, bw))
         {
@@ -619,17 +633,21 @@ struct Window
             launcher::openWithSystem(s.root);
         if (s.freeGb >= 0.0)
         {
-            const bool low = beforeInstall && s.freeGb < 20.0;
+            const int needed = s.readyMade ? 4 : 20; // the disc's files; the tools and the build
+            const bool low = beforeInstall && s.freeGb < double(needed);
             char t[96];
-            std::snprintf(t, sizeof t, "%.0f GB free there%s", s.freeGb, low ? ": the first install needs about 20 GB" : "");
+            std::snprintf(t, sizeof t, "%.0f GB free there", s.freeGb);
+            if (low)
+                std::snprintf(t, sizeof t, "%.0f GB free there: the first install needs about %d GB", s.freeGb, needed);
             ui::colouredText(low ? ui::kRed : ui::kMuted, t);
         }
 #ifdef _WIN32
-        if (s.root.size() > Setup::kLongRootWarning)
+        if (!s.readyMade && s.root.size() > Setup::kLongRootWarning)
             ui::colouredText(ui::kRed, "This path is long: the build can fail on Windows' path length limit. A short "
                                        "folder such as C:\\Games\\Ben10 is safer.");
 #endif
-        ui::mutedText(beforeInstall ? "The game, its source and its build go here; the launcher can stay anywhere."
+        ui::mutedText(beforeInstall && s.readyMade ? "The game goes here; the launcher can stay anywhere."
+                      : beforeInstall ? "The game, its source and its build go here; the launcher can stay anywhere."
                                     : "Choosing another folder moves nothing: the launcher uses what is there. To "
                                       "move this install, move its folder and choose it here.");
     }
@@ -651,7 +669,7 @@ struct Window
             const float cards = ready ? u(176.0f) : std::max(u(260.0f), availH * 0.5f);
             bannerH = std::clamp(availH - row - cards - gap * 2.0f, u(170.0f), u(460.0f));
         }
-        banner(bannerH, ready);
+        banner(bannerH, ready, s.readyMade);
         ImGui::Dummy(ImVec2(0.0f, gap - ImGui::GetStyle().ItemSpacing.y * 2.0f));
         actionRow(s, ready);
         ImGui::Dummy(ImVec2(0.0f, gap - ImGui::GetStyle().ItemSpacing.y * 2.0f));
@@ -704,7 +722,7 @@ struct Window
         ImGui::SameLine(0.0f, gap);
         ui::beginCard("##channel", ImVec2(w, h), k, true);
         ui::cardLabel("CHANNEL", fonts);
-        ui::mutedText("Release is tested. Development has the newest changes and can break more often.");
+        ui::mutedText("Release is tested. Development has the newest changes, is built on this PC and can break more often.");
         int channel = s.channel == "release" ? 0 : 1;
         const char *const labels[] = {"Release", "Development"};
         if (ui::segmented("##channel", channel, labels, 2, !s.busy && !s.running))
@@ -721,7 +739,7 @@ struct Window
         if (ui::button("Check now", !s.busy))
             setup.refresh();
         ImGui::SameLine();
-        if (ui::button("Build again", !s.busy && !s.running))
+        if (ui::button(s.readyMade ? "Install again" : "Build again", !s.busy && !s.running))
         {
             setup.rebuild();
             showLog = true;
@@ -950,7 +968,7 @@ struct Window
 #ifdef LAUNCHER_PREVIEW
     // Builds with -DLAUNCHER_PREVIEW=ON show made-up states for screenshots
     // of the window without an install: BEN10_LAUNCHER_PREVIEW = ready, busy,
-    // error, setup or pending; BEN10_LAUNCHER_PAGE = settings, controls or report.
+    // error, setup, download or pending; BEN10_LAUNCHER_PAGE = settings, controls or report.
     static const char *previewMode()
     {
         const char *m = std::getenv("BEN10_LAUNCHER_PREVIEW");
@@ -965,7 +983,13 @@ struct Window
         s.wantedRef = "v0.1.0";
         s.root = "C:\\Users\\Player\\Games\\Protector of Earth Recomp";
         s.freeGb = 412.0;
-        s.discReady = s.toolsReady = s.sourceReady = s.built = m != "setup";
+        s.discReady = s.toolsReady = s.sourceReady = s.built = m != "setup" && m != "download";
+        if (m == "download") // before the install, with a ready-made game
+        {
+            s.readyMade = s.toolsReady = s.sourceReady = true;
+            s.downloadBytes = 19100000u;
+            s.discPath.clear();
+        }
         s.busy = m == "busy";
         s.error.clear();
         s.updateNote.clear();

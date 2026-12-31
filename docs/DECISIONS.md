@@ -379,7 +379,8 @@ Each decision: what, why, alternatives, and status
 
 ## D20. Releases are a setup kit: a launcher builds the port from the player's disc
 
-- **Date**: 2026-12-16. **Decided by**: the maintainer.
+- **Date**: 2026-12-16. **Decided by**: the maintainer. **Changed by D24**:
+  since 0.1.3 a Windows release brings the finished program.
 - **What**: a release is the source at a tag plus a launcher
   (`launcher/`, C++ with SDL3, Windows first). The launcher reads the
   player's own disc image, checks it and takes the files the port needs,
@@ -470,3 +471,35 @@ Each decision: what, why, alternatives, and status
   instead of time (findings/35 s.12, s.14), so every rate would need its own
   round of finding and fixing, and the VIF1 worker does not fit in the time.
 - **Price**: the picture is one game frame and some milliseconds later.
+
+## D24. Windows releases bring the finished game program
+
+- **Date**: 2026-12-31. **Decided by**: the maintainer. Changes D20 for the
+  release channel on Windows.
+- **What**: a release has the game's program already built
+  (`ProtectorOfEarthRecomp-<version>-game-windows.tar.gz`) and a manifest
+  (`game-windows.txt`). The launcher downloads it (about 19 MB), checks its
+  size and SHA-256 and unpacks it into `program/`: no build tools, no source,
+  nothing compiled. The player's own disc still gives every file of the game,
+  and only the supported one (its executable's SHA-1) is accepted.
+- **Why**: the first install took 20 to 60 minutes and about 20 GB (Visual
+  Studio's tools, downloads, the build), and each step could fail on somebody
+  else's PC. Mind over Recomp, Zelda 64: Recompiled and Unleashed Recompiled
+  ship their programs the same way.
+- **What it costs, known when it was decided**: the program is the game's own
+  code, translated. D20 kept that out of releases. The rights to the game are
+  its owners', and they can object to the program being offered. It also holds
+  GPL-3.0 (PS2Recomp) and LGPL-3.0 (paraLLEl-GS) code: the licences and the
+  address of the exact source go with it, but the generated C++ is not
+  published, only the means to make it from the disc.
+- **What does not change**: nothing from the disc, and nothing generated from
+  it, is ever in the **repository** (AGENTS.md s.2). The program is only a file
+  of a release, uploaded by the maintainer.
+- **How it is made**: `tools/release/make_game_package.bat`, on a PC that
+  built the game (the build needs the disc's executable, so GitHub's machines
+  cannot). It refuses a build that is not the source on `main`.
+- **Still built on the PC**: the development channel, Linux, and a release
+  without the two files.
+- **Instead of**: a kit with the engine's libraries and a small compiler, the
+  game's code compiled on the player's PC (some minutes, nothing of the game
+  given out; offered and not chosen).

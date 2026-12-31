@@ -1,8 +1,10 @@
 # launcher/
 
-The launcher a release ships (decision D20): a small program, with no game
-code or data in it, that builds Protector of Earth Recomp on the player's
-machine from their own disc and starts it.
+The launcher a release ships: a small program, with no game code or data in
+it, that installs Protector of Earth Recomp with the files of the player's own
+disc and starts it. On Windows' release channel it downloads the finished
+program (decision D24); on the development channel, on Linux and for a release
+without one it builds the port (decision D20).
 
 | File | What |
 |---|---|
@@ -13,6 +15,7 @@ machine from their own disc and starts it.
 | `cmake/embed_files.cmake` | builds the fonts and the window's icon into the executable (one file, nothing next to it) |
 | `launcher.rc` | the .exe's icon on Windows (`assets/icons/launcher.ico`, the project's own drawing; `tools/launcher_icon/make_icon.py` makes it from the SVG) |
 | `src/setup.h`, `setup.cpp` | the work, on a worker thread: the disc, the build tools, the source, the build, the game; the install folder's layout is in `setup.h` |
+| `src/ready_made.h`, `ready_made.cpp` | the finished program of a release: its manifest (`game-windows.txt`), the download, the AVX2 check (findings/84) |
 | `src/iso9660.h`, `iso9660.cpp` | reads the disc image's files without mounting it |
 | `src/process.h`, `process.cpp` | runs git, winget, CMake and the game (Windows and POSIX) |
 | `src/sha1.h` | SHA-1 of the executable, to recognise the supported disc (USA 1.01) |
@@ -36,6 +39,8 @@ Windows' limit is 260); every program the launcher starts gets Git's
 1. **Disc**: reads the `.iso` (ISO 9660), checks that `SLUS_216.61` has
    the supported SHA-1 (`ac2ef382...`, USA 1.01) and copies every file of
    the disc into `game/`. An interrupted copy resumes.
+   With a **ready-made** game the only other step is the download into
+   `program/` (findings/84 s.2); steps 2 to 4 are for a build.
 2. **Tools** (Windows): Git, Python 3, Visual Studio 2022 Build Tools
    with the C++ tools and clang-cl (decision D16, found with `vswhere`),
    and CMake and Ninja (Visual Studio's own when it has "C++ CMake tools",
@@ -94,7 +99,9 @@ The Windows launcher from Linux: add
 `.github/workflows/launcher.yml` builds it with MSVC and attaches it to a
 draft release for a `v*` tag.
 
-For tests, `BEN10_LAUNCHER_ROOT` chooses another install folder,
+For tests, `BEN10_LAUNCHER_PROGRAM_URL` is the address of a folder with a
+ready-made game's two files (it also turns ready-made games on outside
+Windows); `BEN10_LAUNCHER_ROOT` chooses another install folder,
 `BEN10_LAUNCHER_BUILD_TYPE` and `BEN10_LAUNCHER_CMAKE_ARGS` change the
 build (Linux), and `ben10_launcher --setup <disc.iso> [--channel
 development] [--install-folder <folder>]` runs the whole setup without a
@@ -105,7 +112,7 @@ can point at it).
 
 Screenshots of the window's states without an install: configure with
 `-DLAUNCHER_PREVIEW=ON` (never for a release) and start it with
-`BEN10_LAUNCHER_PREVIEW` = `ready`, `busy`, `error` or `setup` (made-up
+`BEN10_LAUNCHER_PREVIEW` = `ready`, `busy`, `error`, `setup` or `download` (made-up
 states and sessions), `BEN10_LAUNCHER_PAGE` = `settings` or `report`, and
 `BEN10_LAUNCHER_SHOT=<file.bmp>` to save the window after a few frames and
 quit (under `xvfb-run` on Linux).

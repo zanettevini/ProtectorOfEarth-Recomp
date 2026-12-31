@@ -1,8 +1,8 @@
 # launcher/CMakeLists.txt: the launcher (decision D20), a project of its own.
 #
-# The launcher is what a release ships: a small program with no game code in
-# it. It builds the port on the player's machine from their disc and starts
-# it (src/setup.h). It is built on its own, not as part of the game's build:
+# The launcher is what players start: a small program with no game code in it.
+# It installs the finished game of a release (decision D24) or builds the port
+# from the player's disc, and starts it (src/setup.h). It is built on its own, not as part of the game's build:
 #   cmake -S launcher -B out/build/launcher-app -G Ninja -DCMAKE_BUILD_TYPE=Release
 #   cmake --build out/build/launcher-app
 # SDL3 (zlib licence) and Dear ImGui (MIT) are downloaded at configure time,
@@ -62,6 +62,7 @@ add_executable(ben10_launcher WIN32
     "${CMAKE_CURRENT_BINARY_DIR}/embedded_fonts.cpp"
     src/setup.cpp
     src/process.cpp
+    src/ready_made.cpp
     src/iso9660.cpp
     src/report.cpp
     src/log_seal.cpp

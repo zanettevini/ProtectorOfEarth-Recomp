@@ -5,6 +5,7 @@
 
 #include "iso9660.h"
 #include "sha1.h"
+#include "sha256.h"
 
 #include <algorithm>
 #include <cctype>
@@ -163,6 +164,21 @@ std::string fileSha1(const fs::path &p)
         h.update(buf.data(), size_t(f.gcount()));
     }
     return h.hex();
+}
+
+std::string fileSha256(const fs::path &p)
+{
+    std::ifstream f(p, std::ios::binary);
+    if (!f)
+        return {};
+    Sha256 h;
+    std::vector<char> buf(1 << 20);
+    while (f)
+    {
+        f.read(buf.data(), std::streamsize(buf.size()));
+        h.update(buf.data(), size_t(f.gcount()));
+    }
+    return Sha256::hex(h.finish());
 }
 
 // A Ninja progress line ("[12/345] Building CXX ...") as a fraction.
@@ -400,6 +416,7 @@ void Setup::loadState()
     std::string line;
     m_snap.channel = "release";
     m_releaseTag.clear();
+    m_programVersion.clear();
     while (std::getline(f, line))
     {
         const size_t eq = line.find('=');
@@ -417,6 +434,8 @@ void Setup::loadState()
             m_builtCommit = v;
         else if (k == "release")
             m_releaseTag = v;
+        else if (k == "program")
+            m_programVersion = v;
     }
     m_snap.wantedRef = m_snap.channel == "release" ? m_releaseTag : "main";
 }
@@ -434,6 +453,7 @@ void Setup::saveState()
       << "disc = " << disc << "\n"
       << (m_channelChosen ? "channel = " + channel + "\n" : std::string())
       << (m_releaseTag.empty() ? std::string() : "release = " + m_releaseTag + "\n")
+      << (m_programVersion.empty() ? std::string() : "program = " + m_programVersion + "\n")
       << "built = " << m_builtCommit << "\n";
 }
 
@@ -490,8 +510,16 @@ std::string Setup::logsFolder() const { return utf8(pathFromUtf8(m_root) / "logs
 std::string Setup::reportsFolder() const { return utf8(pathFromUtf8(m_root) / "reports"); }
 std::string Setup::settingsFile() const { return utf8(pathFromUtf8(m_root) / "ben10_poe.ini"); }
 std::string Setup::buildFolder() const { return utf8(pathFromUtf8(m_root) / "source" / "out" / "build" / "launcher"); }
+std::string Setup::programFolder() const { return utf8(pathFromUtf8(m_root) / "program"); }
+
 std::string Setup::executablePath() const
 {
+    if (m_useProgram)
+#ifdef _WIN32
+        return utf8(pathFromUtf8(programFolder()) / "ben10_poe.exe");
+#else
+        return utf8(pathFromUtf8(programFolder()) / "ben10_poe");
+#endif
 #ifdef _WIN32
     return utf8(pathFromUtf8(buildFolder()) / "ben10_poe.exe");
 #else
@@ -527,12 +555,31 @@ std::string Setup::headCommit()
 
 void Setup::refresh()
 {
-    post([this] { detect(); });
+    post([this]
+         {
+             m_manifestAsked = false;
+             detect();
+         });
 }
 
 void Setup::detect()
 {
     setTask("Checking what is installed");
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_snap.freeGb = freeGbAt(m_root);
+        m_snap.readyMade = false;
+        m_snap.downloadBytes = 0;
+    }
+    m_useProgram = false;
+    // The disc's files: the executable with the supported hash.
+    const fs::path elf = pathFromUtf8(m_root) / "game" / "SLUS_216.61";
+    const bool discReady = pathExists(elf) && pathExists(pathFromUtf8(m_root) / "game" / "GAME.WAD") && fileSha1(elf) == kElfSha1;
+    if (readyMadeWanted())
+    {
+        detectReadyMade(discReady);
+        return;
+    }
     std::vector<Tool> tools;
     bool canInstall = false;
     // The output's first line of a command, if it ran well.
@@ -713,9 +760,6 @@ void Setup::detect()
     for (const Tool &t : tools)
         log("   " + t.name + ": " + (t.path.empty() ? t.detail : t.detail));
 
-    // The disc's files: the executable with the supported hash.
-    const fs::path elf = pathFromUtf8(m_root) / "game" / "SLUS_216.61";
-    const bool discReady = pathExists(elf) && pathExists(pathFromUtf8(m_root) / "game" / "GAME.WAD") && fileSha1(elf) == kElfSha1;
     // The source at the wanted version, and a build of it.
     const std::string head = toolsReady ? headCommit() : std::string();
     std::string wantedCommit;
@@ -746,7 +790,6 @@ void Setup::detect()
         m_snap.built = built;
         m_snap.previousBuild = !built && discReady && !m_builtCommit.empty() && haveExe;
         m_snap.wasBuilt = !m_builtCommit.empty();
-        m_snap.freeGb = freeGbAt(m_root);
     }
     log(std::string("   disc files: ") + (discReady ? "ready" : "missing") + "; source " +
         (ref.empty() ? std::string("(newest release)") : ref) + ": " +
@@ -820,7 +863,15 @@ void Setup::checkUpdates()
     }
     std::string note;
     bool isLauncher = false;
-    if (channel == "release")
+    int have[3], out[3];
+    if (channel == "release" && m_manifestResult == Fetch::Ok && !m_releaseTag.empty())
+    {
+        // Built here, and the newest release has the finished game: the
+        // update is that.
+        if (parseVersion(m_manifest.version, out) && parseVersion(m_releaseTag, have) && newer(out, have))
+            note = "Version " + m_manifest.version + " is out.";
+    }
+    else if (channel == "release")
     {
         // Any release at all? Before the first one (test launchers), the
         // development channel, unless the player chose a channel.
@@ -1099,6 +1150,234 @@ bool Setup::stepTools()
          "g++), then press Check again.");
     return false;
 #endif
+}
+
+// ---- The finished game (ready_made.h) ------------------------------------------
+
+// The release channel takes the finished game of the newest release. The
+// source is built instead when that release has none, on the development
+// channel, and while a game built here is what is installed (an update then
+// brings the finished one).
+bool Setup::readyMadeWanted()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_snap.channel != "release" || !readyMadeSupported())
+        {
+            m_manifestResult = Fetch::None;
+            return false;
+        }
+    }
+    if (!m_manifestAsked)
+    {
+        setTask("Looking for the newest version");
+        m_manifestWhy.clear();
+        m_manifestResult = fetchReadyMade(m_manifest, m_manifestWhy, &m_cancel);
+        m_manifestAsked = true;
+        log(m_manifestResult == Fetch::Ok     ? "   newest version: " + m_manifest.version + ", ready-made (" +
+                                                std::to_string(m_manifest.size / 1000000u) + " MB)"
+            : m_manifestResult == Fetch::None ? std::string("   the newest version has no ready-made game: it is built here")
+                                              : "   could not look for the newest version: " + m_manifestWhy);
+    }
+    std::error_code ec;
+    if (!m_programVersion.empty())
+        return true;
+    if (!m_builtCommit.empty() && fs::is_regular_file(pathFromUtf8(buildFolder()) /
+#ifdef _WIN32
+                                                          "ben10_poe.exe",
+#else
+                                                          "ben10_poe",
+#endif
+                                                      ec))
+        return false;
+    // Without a connection too: nothing can be built then either, and the
+    // build tools must not be installed because of a lost connection.
+    return m_manifestResult != Fetch::None;
+}
+
+void Setup::detectReadyMade(bool discReady)
+{
+    m_useProgram = true;
+    std::error_code ec;
+    const bool installed = !m_programVersion.empty() && fs::is_regular_file(pathFromUtf8(executablePath()), ec);
+    std::string note;
+    bool isLauncher = false;
+    if (installed && m_manifestResult == Fetch::Ok)
+    {
+        int out[3], have[3], need[3], own[3];
+        if (parseVersion(m_manifest.version, out) && parseVersion(m_programVersion, have) && newer(out, have))
+        {
+            isLauncher = parseVersion(m_manifest.launcher, need) && parseVersion(LAUNCHER_VERSION, own) && newer(need, own);
+            note = "Version " + m_manifest.version +
+                   (isLauncher ? " is out and needs a newer launcher: download it from the releases page." : " is out.");
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_snap.readyMade = true;
+        m_snap.downloadBytes = m_manifestResult == Fetch::Ok ? m_manifest.size : 0;
+        m_snap.tools.clear();
+        m_snap.toolsReady = m_snap.sourceReady = true;
+        m_snap.discReady = discReady;
+        m_snap.built = installed;
+        m_snap.previousBuild = m_snap.wasBuilt = false;
+        m_snap.wantedRef = installed                         ? "v" + m_programVersion
+                           : m_manifestResult == Fetch::Ok ? "v" + m_manifest.version
+                                                           : std::string();
+        m_snap.updateNote = note;
+        m_snap.updateIsLauncher = isLauncher;
+    }
+    log(std::string("   disc files: ") + (discReady ? "ready" : "missing") + "; ready-made game: " +
+        (installed ? m_programVersion : std::string("not installed")));
+}
+
+bool Setup::stepProgram()
+{
+    if (m_manifestResult != Fetch::Ok)
+    {
+        m_manifestAsked = false; // the connection may be back
+        readyMadeWanted();
+    }
+    if (m_manifestResult != Fetch::Ok)
+    {
+        fail("Could not download the game: " + (m_manifestWhy.empty() ? std::string("the newest version has no ready-made game") : m_manifestWhy) +
+             ". Check the internet connection and try again.");
+        return false;
+    }
+    const ReadyMade game = m_manifest;
+    int need[3], own[3];
+    if (parseVersion(game.launcher, need) && parseVersion(LAUNCHER_VERSION, own) && newer(need, own))
+    {
+        fail("Version " + game.version + " needs a newer launcher: download it from the releases page.");
+        return false;
+    }
+    if (game.disc != kElfSha1)
+    {
+        fail("Version " + game.version + " is for another disc than this launcher knows: download the newest launcher.");
+        return false;
+    }
+    const fs::path root = pathFromUtf8(m_root);
+    const fs::path downloads = root / "program.download", fresh = root / "program.new", old = root / "program.old";
+    const fs::path archive = downloads / game.file, program = root / "program";
+    // The program is about four times its download; some room to spare.
+    const double needGb = double(game.size) * 6.0 / (1024.0 * 1024.0 * 1024.0) + 0.1;
+    const double free = freeGbAt(m_root);
+    if (free >= 0.0 && free < needGb)
+    {
+        char text[120];
+        std::snprintf(text, sizeof text, "Not enough space in the install folder: %.1f GB needed, %.1f GB free.", needGb, free);
+        fail(text);
+        return false;
+    }
+    std::error_code ec;
+    fs::create_directories(downloads, ec);
+    const auto whole = [&]
+    {
+        std::error_code e;
+        return fs::file_size(archive, e) == game.size && !e && fileSha256(archive) == game.sha256;
+    };
+    // Twice: what is left of an interrupted download can be damaged; then it
+    // starts over.
+    bool ok = whole();
+    for (int attempt = 0; attempt < 2 && !ok; ++attempt)
+    {
+        const auto left = fs::file_size(archive, ec);
+        if (attempt > 0 || (!ec && left >= game.size))
+            fs::remove(archive, ec);
+        setTask("Downloading the game (" + game.version + ")", 0.0f);
+        const Command get = downloadReadyMade(game, utf8(downloads));
+        log("> curl " + get.args.back());
+        std::string last;
+        const int code = runCommand(get, [&](const std::string &l)
+                                    {
+                                        float f;
+                                        if (curlProgress(l, f))
+                                        {
+                                            std::lock_guard<std::mutex> lock(m_mutex);
+                                            m_snap.progress = f;
+                                        }
+                                        else if (l.find_first_not_of("#=O- \t") != std::string::npos)
+                                        {
+                                            last = trim(l);
+                                            log("   " + last);
+                                        }
+                                    },
+                                    &m_cancel);
+        if (m_cancel)
+        {
+            fail("Cancelled. The download goes on from here the next time.");
+            return false;
+        }
+        if (code == 33 || code == 36) // it cannot go on where the last one stopped
+        {
+            log("   starting the download over");
+            continue;
+        }
+        if (code != 0)
+        {
+            fail("Downloading the game failed (" + (last.empty() ? "curl error " + std::to_string(code) : last) +
+                 "). Check the internet connection and try again: it goes on where it stopped.");
+            return false;
+        }
+        setTask("Checking the download");
+        ok = whole();
+        if (!ok)
+            log("   the download is damaged (its size or SHA-256 is not the release's)");
+    }
+    if (!ok)
+    {
+        fs::remove(archive, ec);
+        fail("The game's download is damaged twice in a row. Try again later; if it stays, an antivirus or a proxy changes it.");
+        return false;
+    }
+    setTask("Installing the game");
+    std::string why;
+    if (!removeTree(fresh, why) || !removeTree(old, why))
+    {
+        fail("Could not clear an old folder: " + why + ". Close the game and any window using that folder, then try again.");
+        return false;
+    }
+    fs::create_directories(fresh, ec);
+    const std::string exe =
+#ifdef _WIN32
+        "ben10_poe.exe";
+#else
+        "ben10_poe";
+#endif
+    if (run(unpackReadyMade("../program.download/" + game.file, utf8(fresh))) != 0 || !fs::is_regular_file(fresh / exe, ec))
+    {
+        removeTree(fresh, why);
+        fail("Unpacking the game failed: the disk may be full, or an antivirus took " + exe + " away. See the log.");
+        return false;
+    }
+    // The new folder takes the old one's place; if it cannot, the old one
+    // comes back.
+    const bool had = pathExists(program);
+    if (had)
+    {
+        fs::rename(program, old, ec);
+        if (ec)
+        {
+            removeTree(fresh, why);
+            fail("Could not replace the old version (" + ec.message() + "). Close the game and try again.");
+            return false;
+        }
+    }
+    fs::rename(fresh, program, ec);
+    if (ec)
+    {
+        const std::string reason = ec.message();
+        if (had)
+            fs::rename(old, program, ec);
+        fail("Could not put the new version in place (" + reason + "). Close any window using the folder and try again.");
+        return false;
+    }
+    m_programVersion = game.version;
+    saveState();
+    if (!removeTree(old, why) || !removeTree(downloads, why))
+        log("note: " + why);
+    log("   the game " + game.version + " is installed (source " + game.commit.substr(0, 7) + ")");
+    return true;
 }
 
 bool Setup::stepSource()
@@ -1441,6 +1720,12 @@ void Setup::installAll()
          {
              Snapshot s = current();
              const auto saveLog = [this] { saveSetupLog(); };
+             if (!processorHasAvx2())
+             {
+                 fail("This PC's processor has no AVX2 instructions, which the game needs (processors from about 2015 on have them).");
+                 saveLog();
+                 return;
+             }
              if (!s.discReady)
              {
                  if (s.discPath.empty() || !stepDisc(s.discPath))
@@ -1450,6 +1735,18 @@ void Setup::installAll()
                      saveLog();
                      return;
                  }
+             }
+             if (s.readyMade && readyMadeWanted())
+             {
+                 stepProgram();
+                 detect();
+                 saveLog();
+                 return;
+             }
+             if (s.readyMade) // it turned out to have none
+             {
+                 detect();
+                 s = current();
              }
              if (!s.toolsReady)
              {
@@ -1492,7 +1789,8 @@ void Setup::update()
 {
     post([this]
          {
-             if (stepSource() && stepBuild(false))
+             const bool finished = current().readyMade || (current().channel == "release" && m_manifestResult == Fetch::Ok);
+             if (finished ? stepProgram() : stepSource() && stepBuild(false))
                  log("   updated");
              detect();
              saveSetupLog();
@@ -1503,7 +1801,9 @@ void Setup::rebuild()
 {
     post([this]
          {
-             if (stepSource())
+             if (current().readyMade)
+                 stepProgram();
+             else if (stepSource())
                  stepBuild(true);
              detect();
              saveSetupLog();

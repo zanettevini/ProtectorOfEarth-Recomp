@@ -41,8 +41,10 @@ the maintainer in another language is fine; the repository is English only.
 
 ## 2. Legal: no game data in the repository (hard)
 
-Everyone builds the port from their own copy of the game. The repository holds
-only the project's own code, notes and art.
+The repository holds only the project's own code, notes and art. (A Windows
+**release** also offers the finished program, uploaded by the maintainer:
+decision D24. That changes nothing here: neither the program nor anything
+generated from the disc is ever committed.)
 
 - Never commit or paste: `*.iso`, `*.bin`, `*.chd`, the game's ELF
   (`SLUS_*`, `SLES_*`), `*.IRX` modules from the disc, BIOS files, anything

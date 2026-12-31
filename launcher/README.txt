@@ -2,16 +2,14 @@ Protector of Earth Recomp - launcher
 =====================================
 
 An unofficial native PC port of Ben 10: Protector of Earth (PlayStation 2).
-This download has no part of the game in it. The launcher builds the port
-on your computer from YOUR OWN copy of the game.
+The launcher installs it with the files of YOUR OWN copy of the game.
 
 You need
 --------
 - Windows 10 or 11, 64-bit, with an internet connection for the setup.
 - Your disc of Ben 10: Protector of Earth, USA version (SLUS-21661), as a
   .iso image (a dump of your own disc). Other regions are not supported.
-- About 20 GB of free disk space (the build tools included), and 20 to 60
-  minutes for the first setup.
+- About 4 GB of free disk space.
 - A graphics card with Vulkan 1.3 drivers.
 - A processor with AVX2 (most from 2015 on).
 
@@ -19,15 +17,13 @@ How to install
 --------------
 1. Unzip this folder anywhere and start ben10_launcher.exe.
 2. The game installs into the launcher's folder unless you press
-   "Change..." next to "Install folder" and choose another one. Pick a
-   short path on a drive with about 20 GB free (for example
-   C:\Games\Ben10): very long paths can break the build on Windows.
+   "Change..." next to "Install folder" and choose another one (for
+   example C:\Games\Ben10).
 3. Press "Choose .iso..." and pick your disc image. The launcher checks it
    and copies the game's files into the "game" folder.
-4. Press "Install". The launcher installs what it needs to build the game
-   (Git, Python and Visual Studio 2022 Build Tools, through winget;
-   Windows asks for permission for Visual Studio), downloads the port's
-   source code and builds it. "Show details" shows what it is doing.
+4. Press "Install". The launcher downloads the game's program (about
+   19 MB) and checks it. If the connection is lost, press it again: it
+   goes on where it stopped.
 5. Press "Play".
 
 The first start uses widescreen, 60 fps, 3x resolution (1920x1344) with
@@ -44,20 +40,30 @@ game\saves   your saves (memory cards); keep a copy before updating.
              its folder into mc0
 logs         one log per game session, and setup.log
 reports      the bug reports you sent
-source       the port's source code and its build
+program      the game's program
+source       only on the Development channel: the port's source and build
 
 Updates
 -------
 The launcher tells you when a new version is out: press "Update now" and
-it downloads and builds it (much faster than the first time). Only when a
+it installs it. If something goes wrong, the version you had stays. If
+your game was built on your PC (versions before 0.1.3), the update brings
+the ready-made one. Only when a
 version needs a newer launcher does it say so: then download the new
 launcher from the releases page, unzip it over this folder, start it and
 press "Install". Your saves and the game's files are always kept. Choosing another install folder in
 "Options" moves nothing: to move an install, move its folder, then
 choose it there.
 
+The "Development" channel (Options) has the newest changes and builds them
+on your computer: it installs Git, Python and Visual Studio 2022 Build
+Tools and needs about 20 GB, a short install path, and 20 to 60 minutes
+the first time.
+
 Problems
 --------
+If an antivirus removes ben10_poe.exe from the "program" folder, restore
+it there, or press "Install again" in "Options".
 Press "Report a bug" (next to "Logs folder"; in "Options" before the
 game is installed), choose the session where it happened and say what
 you saw. The report goes to the project's private Discord channel with
@@ -74,4 +80,5 @@ If the setup itself failed, send logs\setup.log with a description here:
 https://github.com/zanettevini/ProtectorOfEarth-Recomp/issues
 
 Ben 10 and Protector of Earth belong to their owners. This project is not
-affiliated with them; it contains none of their code or data.
+affiliated with them. The game's levels, models, sound and other files are
+not included: they come from your own disc.

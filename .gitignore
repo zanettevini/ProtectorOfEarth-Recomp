@@ -34,7 +34,10 @@ SLES_*
 /generated/*
 !/generated/README.md
 
-# Builds
+# Builds, and the finished program for a release (decision D24)
+ben10_poe.exe
+*-game-windows.tar.gz
+/release/
 /out/
 /build/
 cmake-build-*/

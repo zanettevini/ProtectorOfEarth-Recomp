@@ -24,9 +24,10 @@ and compile.
 | Ghidra | 12.1.x | the function list (only to make it again) |
 | ghidra-emotionengine-reloaded | the same version as Ghidra | PS2 CPU support in Ghidra (only to make the function list again) |
 
-Players do not need any of this by hand: the launcher (`launcher/`,
-decision D20) installs Git, Python and the Visual Studio Build Tools and
-builds the game for them.
+Players do not need any of this: on Windows the launcher installs the
+finished program of a release (decision D24). On its development channel the
+launcher installs Git, Python and the Visual Studio Build Tools and builds
+the game (decision D20).
 
 Linux (Ubuntu/Debian): the libraries SDL3 needs for the window, the
 gamepads and the sound (SDL3 is downloaded and built by CMake; findings/38):
@@ -419,3 +420,20 @@ Expected result: all pass and 1 shows as disabled
 | `inlining failed ... target specific option mismatch` (GCC/Clang) | SSE4 flags missing | `CMakeLists.txt` already sets `-march=x86-64-v2`; check `BEN10_ARCH_FLAGS` was not cleared from the cache |
 | `ben10_poe: generated/default/ is empty` | codegen has not run | step 5, `ben10_codegen`, then configure again |
 | `C1002: compiler is out of heap space` on `generated/vu1/vu1_native_*.cpp` (MSVC), or the machine slows down while those compile | too many translated VU1 files compiling at once (findings/21 s.6) | configure prints `Translated VU1 code: at most N files compile at once`; lower it with `-DBEN10_VU1_COMPILE_JOBS=2` (Ninja generators only) |
+
+## 9. Making a release (maintainer)
+
+1. `VERSION.txt` and `CHANGELOG.md` hold the new version, and everything is on
+   `main`.
+2. In an install on the launcher's **Development** channel, press **Update
+   now** and play the build.
+3. Double-click `source\tools\release\make_game_package.bat` in that install.
+   It makes `release\<version>\` with `game-windows.txt` and
+   `ProtectorOfEarthRecomp-<version>-game-windows.tar.gz` (and `keep\`, which
+   stays at home), or says why not.
+4. On GitHub, a new release with the tag `v<version>` on `main`: drag both files
+   into it **before** publishing. Without them the launcher builds the source.
+5. The workflow adds the launcher's `.zip` some minutes later.
+
+`$OldestLauncher` in the tool is the oldest launcher that can install the
+package. `launcher/REQUIRED_LAUNCHER.txt` is the same for building from source.

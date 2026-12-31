@@ -22,10 +22,10 @@
 <br>
 
 > [!WARNING]
-> **In development: first preview, 0.1.2.** The game is played on Windows from its menus through many of its levels and boss fights, at 60 fps, in widescreen and at high resolutions as options. It has not been played through to the end yet. The release is a launcher that builds the game on your computer from your own disc. See the milestones below.
+> **In development: first preview, 0.1.3.** The game is played on Windows from its menus through many of its levels and boss fights, at 60 fps, in widescreen and at high resolutions as options. It has not been played through to the end yet. The release is a launcher that installs the game with the files of your own disc. See the milestones below.
 
 > [!IMPORTANT]
-> **No game files are included.** You need your own disc of *Ben 10: Protector of Earth* (PS2, **USA**, SLUS-21661) dumped to an `.iso`. The game is built on your computer from it.
+> **No game files are included.** You need your own disc of *Ben 10: Protector of Earth* (PS2, **USA**, SLUS-21661) dumped to an `.iso`: the levels, models, sound and everything else come from it.
 
 ## 📖 About
 
@@ -100,7 +100,9 @@ Not counted: 42 EE kernel syscalls (threads, semaphores, interrupts), already tr
 
 ## 📥 Installing
 
-On Windows, the **launcher** does everything: download it from the [Releases](https://github.com/zanettevini/ProtectorOfEarth-Recomp/releases) page, unzip it in a folder of its own, start `ben10_launcher.exe`, choose your `.iso` and press **Install**. It checks your disc, copies the game's files, installs the build tools (Git, Python, Visual Studio 2022 Build Tools with clang-cl, through winget), downloads this source and builds the game on your computer, then **Play** starts it. The first setup takes 20 to 60 minutes and about 20 GB of disk. **Update now** builds a newer version (only what changed is compiled again); while an update is not built yet, Play still starts the version you had.
+On Windows, the **launcher** does everything: download it from the [Releases](https://github.com/zanettevini/ProtectorOfEarth-Recomp/releases) page, unzip it in a folder of its own, start `ben10_launcher.exe`, choose your `.iso` and press **Install**. It checks your disc, copies the game's files, downloads the finished program (about 19 MB) and checks it, then **Play** starts it. It takes a few minutes and about 4 GB of disk, and needs no other programs. **Update now** installs a newer version; if that fails, the one you had stays.
+
+The **Development** channel (Settings) has the newest changes and builds them on your computer: it installs the build tools (Git, Python, Visual Studio 2022 Build Tools with clang-cl, through winget), 20 to 60 minutes and about 20 GB the first time.
 
 - **Settings**: the install folder and the update channel (Release, or Development for the newest changes), the game's options (**Game** tab) and switches for testing and diagnostics (**Experimental** tab). The game's own **PC Settings**, in its pause and options menus, has the game's options too.
 - **Controls**: any key or gamepad button for each PS2 button and stick direction.
@@ -202,4 +204,4 @@ The full list is in [CREDITS.md](CREDITS.md).
 - The code in this repository is licensed under the **[GNU General Public License v3.0](LICENSE)**, the same as PS2Recomp, which it links against.
 - The patches in `patches/ps2recomp/` modify PS2Recomp's code and stay under its license (GPL-3.0).
 
-<sub>This is an unofficial fan project for game preservation. It is not affiliated with, endorsed by, or sponsored by D3 Publisher, High Voltage Software, Cartoon Network or Sony. *Ben 10* is a trademark of its respective owners. This repository contains no game code, assets or data: you need your own legally obtained copy of the game.</sub>
+<sub>This is an unofficial fan project for game preservation. It is not affiliated with, endorsed by, or sponsored by D3 Publisher, High Voltage Software, Cartoon Network or Sony. *Ben 10* is a trademark of its respective owners. This repository contains no game code, assets or data. The finished program in the releases is the game's code translated for the PC (decision D24 in [docs/DECISIONS.md](docs/DECISIONS.md)), without any of its files: you need your own legally obtained copy of the game.</sub>

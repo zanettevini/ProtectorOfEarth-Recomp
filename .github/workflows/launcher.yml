@@ -1,9 +1,9 @@
 # launcher.yml: builds the launcher (decision D20) and, for a version tag,
 # puts it in a draft release.
 #
-# The launcher is the only program a release ships: it has no game code in
-# it (it builds the port on the player's machine from their disc). On every
-# push that changes launcher/ it is built for Windows and Linux as a check;
+# The launcher itself has no game code in it. The finished game (decision
+# D24) is not made here: its build needs the disc (docs/01-building.md s.9).
+# On every push that changes launcher/ it is built for Windows and Linux as a check;
 # on a tag vX.Y.Z the Windows build is zipped and attached to a draft
 # release, which the maintainer reviews and publishes by hand.
 

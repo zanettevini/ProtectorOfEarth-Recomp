@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.1.3: nothing to compile
+
+- **The game comes ready-made.** Install downloads the finished program
+  (about 19 MB), checks it and is done: a few minutes and about 4 GB instead
+  of 20 to 60 minutes and 20 GB, with no Visual Studio, Git or Python. Your
+  own disc still gives the game's files. A game built on your PC keeps
+  working, and its next update brings the ready-made one. The Development
+  channel still builds on your PC (decision D24, findings/84).
+- **The launcher checks the processor first** (AVX2), and an interrupted
+  download goes on where it stopped.
 
 - **Saves are always whole.** Closing or crashing the game while it saves
   can no longer damage a save: the old or the new one is there at the next

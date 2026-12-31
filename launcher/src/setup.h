@@ -6,6 +6,9 @@
 // the launcher):
 //   game/            the files copied from the player's disc, and the saves
 //                    (game/saves, findings/18), kept across updates
+//   program/         the finished game from a release (ready_made.h, decision
+//                    D24): the release channel on Windows has this instead of
+//                    source/ and needs no build tools
 //   source/          the project's source (git) at the newest release this
 //                    launcher can build (release channel) or main, its
 //                    build in source/out/build/launcher/; source/game is a
@@ -22,6 +25,7 @@
 #pragma once
 
 #include "process.h"
+#include "ready_made.h"
 
 #include <atomic>
 #include <ctime>
@@ -82,6 +86,11 @@ public:
                                       // (empty: the newest release, not chosen yet)
         std::string updateNote;       // a newer version, if one was found
         bool updateIsLauncher = false; // the newer version needs a new launcher
+        // The game comes finished from the release (ready_made.h): no tools
+        // and no source; toolsReady and sourceReady are true, `built` is
+        // whether it is installed.
+        bool readyMade = false;
+        uint64_t downloadBytes = 0;    // its download (0: not known)
     };
     Snapshot snapshot();
     // Log lines from index `from` on (the window keeps its index).
@@ -93,7 +102,7 @@ public:
     void installTools();                   // winget (Windows)
     void installAll();                     // every missing step in order
     void update();                         // newest source of the channel, rebuild
-    void rebuild();                        // build again from scratch of the build folder
+    void rebuild();                        // build again from scratch of the build folder (ready-made: download it again)
     void setChannel(const std::string &channel);
     // Another install folder: nothing is moved; the launcher uses what is
     // there (an install, or nothing yet) and remembers the choice.
@@ -133,6 +142,14 @@ private:
     bool stepTools();
     bool stepSource();
     bool stepBuild(bool clean);
+    // The finished game of the newest release into program/.
+    bool stepProgram();
+    // Asks for the newest release's manifest unless it was already asked
+    // since refresh(); false when the source has to be built instead.
+    bool readyMadeWanted();
+    // detect() for the finished game.
+    void detectReadyMade(bool discReady);
+    std::string programFolder() const;
     bool linkGame();
     void checkUpdates();
     // The newest release tag in source/ whose launcher/REQUIRED_LAUNCHER.txt
@@ -164,6 +181,13 @@ private:
     std::string m_builtCommit;    // from launcher.ini
     std::string m_cmakePath;      // Windows: the CMake and Ninja the build uses
     std::string m_ninjaPath;
+    // Ready-made (worker thread, but m_useProgram).
+    std::string m_programVersion; // the installed program/'s version (launcher.ini)
+    ReadyMade m_manifest;         // the newest release's
+    bool m_manifestAsked = false;
+    Fetch m_manifestResult = Fetch::None;
+    std::string m_manifestWhy;    // why it failed
+    std::atomic<bool> m_useProgram{false}; // PLAY starts program/'s, not a build
     std::string m_releaseTag;     // the release the source is at (launcher.ini)
     std::string m_repository;     // kRepositoryUrl, or BEN10_LAUNCHER_REPO (tests)
     bool m_channelChosen = false; // the channel was set in launcher.ini or by the player
