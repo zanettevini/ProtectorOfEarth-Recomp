@@ -56,8 +56,13 @@ one. The development channel still builds.
   have the size and SHA-256 of the manifest, the program says 0.1.3 (2153e05)
   and has no folder of the PC in it, and the release's launcher installed them
   under Wine.
+- The install of 0.1.3 on Windows from the release's page works, reported by the
+  maintainer (2026-12-31; no log read). That PC also builds the port, so it has
+  the build tools already.
 
 ## 4. Not tested
 
-- The install on Windows with its own curl and tar, from a real release.
+- An install on a Windows PC that never had the build tools.
+- An update from one ready-made version to the next (the first will be the
+  release after 0.1.3).
 - What antivirus programs say about an unsigned program that was downloaded.
