@@ -2,6 +2,8 @@
 // See native_recorder.h for what it is for and native_frame.h for the format.
 
 #include "gs/native/native_recorder.h"
+
+#include "runtime/ps2_draw_source.h"
 #include "gs/native/vertex_conversion.h"
 #include "ThreadNaming.h"
 
@@ -231,6 +233,22 @@ namespace ben10::native
                 v[0].rgba = v[1].rgba = v[2].rgba;
             }
         }
+        if (m_frame.named)
+        {
+            // The front end is on this thread, in the packet of this primitive.
+            const auto &from = ps2_draw_source::tl;
+            TriangleName name;
+            name.source = static_cast<uint32_t>(from.packet >> 32);
+            name.kick = static_cast<uint8_t>(from.packet);
+            name.packet = static_cast<uint8_t>(from.packets);
+            name.number = static_cast<uint16_t>(from.vertex);
+            m_frame.names.push_back(name);
+            if (sprite)
+            {
+                name.number |= 0x8000u; // its second triangle
+                m_frame.names.push_back(name);
+            }
+        }
         recordDraw(s, first, count);
     }
 
@@ -436,6 +454,7 @@ namespace ben10::native
         std::lock_guard<ShortLock> lock(m_lock);
         out.clear();
         std::swap(out, m_frame);
+        m_frame.named = ps2_draw_source::g_wanted.load(std::memory_order_relaxed);
         m_haveLastKey = false;
     }
 

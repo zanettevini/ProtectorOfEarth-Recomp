@@ -15,8 +15,8 @@
 //
 // TOOL (BEN10_SMOOTH_SAVE=<folder>)
 //   Every two seconds the pair of frames that was matched worst goes to a
-//   file in that folder (at most kMostFiles): the triangles' places and
-//   texture coordinates, no pictures. It is still what the game drew, so it
+//   file in that folder (at most kMostFiles): the triangles' places,
+//   texture coordinates and names, no pictures. It is still what the game drew, so it
 //   never goes into the repository (AGENTS.md s.2).
 
 #pragma once
@@ -55,9 +55,11 @@ namespace ben10::native
         std::vector<Vertex> vertices; // as the game drew them
         std::vector<Vertex> shown;    // as they are drawn (Close Gaps moves some a little)
         std::vector<MotionRun> runs;
+        std::vector<TriangleName> names; // of the triangles, or not one for each: none
         std::vector<Vertex> from;     // `shown` one frame ago
         MotionStats stats;
         double readyAt = 0.0;         // motionSeconds()
+        double took = 0.0;            // seconds of the worker
         std::atomic<bool> ready{false};
 
         void clear()
@@ -65,9 +67,10 @@ namespace ben10::native
             vertices.clear();
             shown.clear();
             runs.clear();
+            names.clear();
             from.clear();
             stats = MotionStats{};
-            readyAt = 0.0;
+            readyAt = took = 0.0;
             ready.store(false, std::memory_order_relaxed);
         }
     };
@@ -149,9 +152,10 @@ namespace ben10::native
                     user = m_listenerUser;
                 }
                 MotionFrame &now = *job.now;
+                const double started = motionSeconds();
                 if (job.before)
                     now.stats = m_matcher.find(job.before->vertices, job.before->runs, now.vertices, now.runs, job.farthest,
-                                               now.from);
+                                               now.from, &job.before->names, &now.names);
                 else
                 {
                     now.from = now.vertices;
@@ -167,6 +171,7 @@ namespace ben10::native
                 if (!m_folder.empty() && job.before && !now.stats.cut)
                     keepWorst(*job.before, now);
                 now.readyAt = motionSeconds();
+                now.took = now.readyAt - started;
                 now.ready.store(true, std::memory_order_release); // the renderer's from here
                 if (listener)
                     listener(user);
@@ -198,8 +203,10 @@ namespace ben10::native
                     part.clear();
                 put(m_saved[0], before.runs);
                 put(m_saved[0], before.vertices);
+                put(m_saved[0], before.names);
                 put(m_saved[1], now.runs);
                 put(m_saved[1], now.vertices);
+                put(m_saved[1], now.names);
             }
             if (time - m_windowStart < kSaveEvery)
                 return;
@@ -213,7 +220,7 @@ namespace ben10::native
                 const std::string path = (std::filesystem::path(m_folder) / name).string();
                 if (std::FILE *file = std::fopen(path.c_str(), "wb"))
                 {
-                    std::fwrite("B10MOT1\n", 1, 8, file);
+                    std::fwrite("B10MOT2\n", 1, 8, file);
                     for (const std::vector<uint8_t> &part : m_saved)
                         std::fwrite(part.data(), 1, part.size(), file);
                     std::fclose(file);

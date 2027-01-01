@@ -1,5 +1,13 @@
 # Changelog
 
+## Not released yet
+
+- **Smooth Motion** (experimental) no longer guesses which part of the picture
+  is which for the game's models: it knows by where each one is in the game's
+  memory. Black outlines and equal enemies close together should no longer be
+  mixed up, and textures that slide (water, energy) move between the game's
+  frames too. Tried on test scenes only so far (findings/85, patch 0129).
+
 ## 0.1.3 (2026-12-31): nothing to compile
 
 - **The game comes ready-made.** Install downloads the finished program

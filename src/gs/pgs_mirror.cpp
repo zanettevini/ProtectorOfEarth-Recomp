@@ -117,6 +117,7 @@
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/ps2_draw_source.h"
 
 #include <algorithm>
 #include <atomic>
@@ -914,7 +915,8 @@ namespace ben10::pgs_mirror
     // already orders them, and each packet is appended under one lock, so
     // the queue keeps that order. Packets are copied (the arbiter's buffer
     // is reused after the call) into one byte buffer per batch: a size
-    // word, then the bytes, padded to 16.
+    // word and the packet's source (ps2_draw_source.h) in 16 bytes, then
+    // its own, padded to 16.
     class GsFrontEndThread
     {
     public:
@@ -940,6 +942,7 @@ namespace ben10::pgs_mirror
                 const size_t padded = (size_t(sizeBytes) + 15u) & ~size_t(15u);
                 uint8_t *at = m_pending.append(16u + padded);
                 std::memcpy(at, &sizeBytes, sizeof(sizeBytes));
+                std::memcpy(at + 8u, &ps2_draw_source::tl.packet, sizeof(uint64_t)); // (findings/85)
                 std::memcpy(at + 16u, data, sizeBytes);
                 ++m_queued;
                 wake = m_sleeping && m_pending.size() >= kWakeBytes;
@@ -1048,6 +1051,7 @@ namespace ben10::pgs_mirror
                     {
                         uint32_t size = 0;
                         std::memcpy(&size, work.data() + at, sizeof(size));
+                        std::memcpy(&ps2_draw_source::tl.packet, work.data() + at + 8u, sizeof(uint64_t));
                         const uint8_t *packet = work.data() + at + 16u;
                         if (g_switch.gpuFed.load(std::memory_order_relaxed))
                             g_mirror->pushGif(packet, size);

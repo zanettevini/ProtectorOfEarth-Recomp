@@ -61,6 +61,7 @@
 //                                 import it, unless the last run died
 //                                 trying: see kTrialFile; =gpu tries it
 //                                 anyway)
+//   BEN10_SMOOTH_NAMES=0          without the meshes' names (findings/85), to compare
 //   BEN10_SMOOTH_MOTION=<n>|max   pictures between the game's frames, at
 //                                 most n a second (max: as many as the PC
 //                                 draws or the display takes); 0 or unset:

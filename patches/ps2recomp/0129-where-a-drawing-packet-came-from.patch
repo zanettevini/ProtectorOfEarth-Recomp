@@ -1,0 +1,428 @@
+From: Protector of Earth Recomp
+Subject: [PATCH] Where in the game's memory a drawing packet came from
+
+Why:
+  Smooth Motion (findings/82) looks for each triangle of a frame in the one
+  before, and the GS's input has no names: equal enemies, outlines and tiles
+  look alike. The game's VIF1 chain knows more. A mesh is a packet that stays
+  where it was loaded, and every frame's chain calls it (DMA tag CALL), so its
+  address names it (findings/85).
+
+The change:
+  A new header, runtime/ps2_draw_source.h, holds the calling thread's state.
+  The chain's walk notes which address each part of the gathered data came
+  from, for data inside a called packet. The VIF1
+  interpreter keeps the address of the last such UNPACK for the next MSCAL or
+  MSCNT, each XGKICK takes it with its number in the run, the GIF arbiter
+  carries it with the packet (8 bytes behind the packet's own) and sets it
+  while the packet is processed, and the GS front end counts packets and
+  vertices.
+  Nothing is noted unless ps2_draw_source::g_wanted is set. What is drawn does
+  not change. ps2_memory.h and ps2_runtime.h stay as they are, so the
+  generated files need not be compiled again.
+
+How it was tested: tests/runtime/test_draw_source.cpp, a chain of the game's
+kind with and without the VIF1 worker. In the game: not yet.
+diff --git a/ps2xRuntime/include/runtime/ps2_draw_source.h b/ps2xRuntime/include/runtime/ps2_draw_source.h
+new file mode 100644
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_draw_source.h
+@@ -0,0 +1,111 @@
++#ifndef PS2_DRAW_SOURCE_H
++#define PS2_DRAW_SOURCE_H
++
++// Where in the game's memory a drawing packet came from.
++//
++// A frame's VIF1 chain is made anew every frame, but the models in it are
++// packets that stay where they were loaded: the chain calls them (DMA tag
++// CALL). The address of such a packet names the mesh, the same in every frame.
++// Data behind a REF tag in the chain itself has no name: nothing says that the
++// game does not write it anew each time.
++// This carries it from the chain to whoever draws:
++//
++//   the chain's walk     notes which address each part of the gathered data
++//                        came from (Part);
++//   the VIF1 interpreter says which of them VU1's next run works on (run);
++//   XGKICK               gives the packet that run's source (kick);
++//   the GIF arbiter      keeps it with the packet and sets `packet` while the
++//                        packet is handed on;
++//   GS::processGIFPacket counts packets and their vertices (packets, vertex).
++//
++// Everything here is the calling thread's own, and nothing changes what is
++// drawn. Off (the default) nothing is noted and every source is 0.
++//
++// Not in ps2_memory.h or ps2_runtime.h, which every generated file includes:
++// only the few files that use it are compiled again.
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace ps2_draw_source
++{
++    // Wanted by someone (any thread may set it; whole chains see one value).
++    inline std::atomic<bool> g_wanted{false};
++
++    // A part of a chain's gathered data: from `offset` on it came from
++    // `address`. 0: from the chain itself, which the game writes every frame.
++    struct Part
++    {
++        uint32_t offset = 0;
++        uint32_t address = 0;
++    };
++
++    struct ThreadState
++    {
++        // The chain being interpreted; null when it has no sources.
++        const std::vector<Part> *parts = nullptr;
++        size_t part = 0;
++        uint32_t unpacked = 0; // the last data for VU1 from a lasting address, since its last run
++        bool ownData = false;  // and after it some from the chain itself
++        uint32_t run = 0;      // what VU1 works on now
++        uint32_t kicks = 0;    // XGKICKs of this run so far
++        uint64_t kick = 0;     // of the XGKICK in progress
++        uint64_t packet = 0;   // of the GIF packet being handed on
++        uint32_t packets = 0;  // GIF packets processed: tells one from the next
++        uint32_t vertex = 0;   // vertices of this packet so far
++    };
++    inline constinit thread_local ThreadState tl;
++
++    // The address the byte at `offset` of the chain's data came from, 0 when
++    // it does not last. Offsets only go up.
++    inline uint32_t addressAt(uint32_t offset)
++    {
++        const std::vector<Part> &parts = *tl.parts;
++        while (tl.part + 1u < parts.size() && parts[tl.part + 1u].offset <= offset)
++            ++tl.part;
++        if (tl.part >= parts.size() || parts[tl.part].offset > offset || parts[tl.part].address == 0u)
++            return 0u;
++        return parts[tl.part].address + (offset - parts[tl.part].offset);
++    }
++
++    // An UNPACK whose VIFcode is at `offset`.
++    inline void onUnpack(uint32_t offset)
++    {
++        if (tl.parts == nullptr)
++            return;
++        if (const uint32_t address = addressAt(offset))
++        {
++            tl.unpacked = address;
++            tl.ownData = false;
++        }
++        else
++            tl.ownData = true;
++    }
++
++    // An MSCAL or MSCNT at `offset` starts VU1. The data names the run; a
++    // program started from a lasting packet without new data, that packet.
++    // A run the chain itself starts on its own data has no name.
++    inline void onRun(uint32_t offset)
++    {
++        if (tl.parts == nullptr)
++        {
++            tl.run = 0u;
++            return;
++        }
++        const uint32_t here = addressAt(offset);
++        tl.run = tl.unpacked == 0u ? here : here == 0u && tl.ownData ? 0u : tl.unpacked;
++        tl.unpacked = 0u;
++        tl.ownData = false;
++        tl.kicks = 0u;
++    }
++
++    // An XGKICK starts. The address and the packet's number in the run.
++    inline void onKick()
++    {
++        tl.kick = tl.run != 0u ? (uint64_t(tl.run) << 32) | ++tl.kicks : 0u;
++    }
++}
++
++#endif
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -2,6 +2,7 @@
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "ps2_log.h"
+ #include "runtime/ps2_memory.h"
++#include "runtime/ps2_draw_source.h"
+ #include <atomic>
+ #include <algorithm>
+ #include <cmath>
+@@ -645,6 +646,8 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     if (!data || sizeBytes < 16 || !m_backend)
+         return;
++    ++ps2_draw_source::tl.packets;
++    ps2_draw_source::tl.vertex = 0u;
+ 
+     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
+         return;
+@@ -1536,6 +1539,7 @@ void GS::vertexKick(bool drawing)
+ {
+     ++m_vtxCount;
+     ++m_vtxIndex;
++    ++ps2_draw_source::tl.vertex;
+ 
+     PS2_IF_AGRESSIVE_LOGS({
+         const uint32_t debugIndex = s_debugGsVertexKickCount.fetch_add(1, std::memory_order_relaxed);
+diff --git a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
+--- a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
++++ b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
+@@ -1,7 +1,15 @@
+ #include "runtime/gs/ps2_gif_arbiter.h"
++#include "runtime/ps2_draw_source.h"
+ #include <algorithm>
+ #include <cstring>
+ 
++namespace
++{
++    // After its bytes, each queued packet's buffer has the packet's source
++    // (ps2_draw_source.h): it stays with them through the sort.
++    constexpr size_t kSourceBytes = sizeof(uint64_t);
++}
++
+ GifArbiter::GifArbiter(ProcessPacketFn processFn)
+     : m_processFn(std::move(processFn))
+ {
+@@ -30,7 +38,11 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
+     pkt.pathId = pathId;
+     pkt.path2DirectHl = (pathId == GifPathId::Path2) && path2DirectHl;
+     pkt.path3Image = (pathId == GifPathId::Path3) && isImagePacket(data, sizeBytes);
++    const uint64_t source = pathId == GifPathId::Path1 ? ps2_draw_source::tl.kick : 0u;
++    const auto *sourceBytes = reinterpret_cast<const uint8_t *>(&source);
++    pkt.data.reserve(sizeBytes + kSourceBytes);
+     pkt.data.assign(data, data + sizeBytes);
++    pkt.data.insert(pkt.data.end(), sourceBytes, sourceBytes + kSourceBytes);
+ }
+ 
+ void GifArbiter::drain()
+@@ -57,11 +69,14 @@ void GifArbiter::drain()
+     for (size_t i = 0; i < m_count; ++i)
+     {
+         const GifArbiterPacket &pkt = m_queue[i];
+-        if (!pkt.data.empty())
++        if (pkt.data.size() > kSourceBytes)
+         {
+-            m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
++            const size_t bytes = pkt.data.size() - kSourceBytes;
++            std::memcpy(&ps2_draw_source::tl.packet, pkt.data.data() + bytes, kSourceBytes);
++            m_processFn(pkt.data.data(), static_cast<uint32_t>(bytes));
+         }
+     }
++    ps2_draw_source::tl.packet = 0u;
+     // Buffers kept for reuse, except unusually large ones.
+     constexpr size_t kMaxKeptBytes = 4u * 1024u * 1024u;
+     for (size_t i = 0; i < m_count; ++i)
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime/ps2_memory.h"
++#include "runtime/ps2_draw_source.h"
+ #include "runtime/ps2_stall.h"
+ #include "runtime/ps2_address.h"
+ #include "runtime/gs/gs_frontend.h"
+@@ -9,7 +10,9 @@
+ #include <limits>
+ #include <stdexcept>
+ #include <algorithm>
++#include <mutex>
+ #include <string>
++#include <utility>
+ #include <vector>
+ #include <cstdio>
+ #include <chrono>
+@@ -242,6 +245,61 @@ namespace
+ }
+ 
+ // Helpers for GS VRAM addressing (PSMCT32 path).
++// The sources of the chains that wait for the VIF1 worker, by the address of
++// their data, which stays the same while the buffer is handed on
++// (ps2_draw_source.h). Not a member of PendingTransfer: that is in a header
++// every generated file includes.
++namespace
++{
++    std::mutex g_chainSourcesMutex;
++    std::vector<std::pair<const uint8_t *, std::vector<ps2_draw_source::Part>>> g_chainSources;
++
++    void keepChainSources(const uint8_t *data, std::vector<ps2_draw_source::Part> &&parts)
++    {
++        std::lock_guard<std::mutex> lock(g_chainSourcesMutex);
++        for (auto &kept : g_chainSources)
++            if (kept.first == data) // its chain was never interpreted, and the buffer is used again
++            {
++                kept.second = std::move(parts);
++                return;
++            }
++        if (g_chainSources.size() >= 64u) // chains that were never interpreted
++            g_chainSources.erase(g_chainSources.begin());
++        g_chainSources.emplace_back(data, std::move(parts));
++    }
++
++    // While it lives, the VIF1 interpreter on this thread finds the sources
++    // of the chain it reads.
++    class ChainSourcesInUse
++    {
++    public:
++        explicit ChainSourcesInUse(const uint8_t *data)
++        {
++            {
++                std::lock_guard<std::mutex> lock(g_chainSourcesMutex);
++                for (size_t i = 0; i < g_chainSources.size(); ++i)
++                    if (g_chainSources[i].first == data)
++                    {
++                        m_parts = std::move(g_chainSources[i].second);
++                        g_chainSources.erase(g_chainSources.begin() + static_cast<std::ptrdiff_t>(i));
++                        m_found = true;
++                        break;
++                    }
++            }
++            ps2_draw_source::tl.parts = m_found ? &m_parts : nullptr;
++            ps2_draw_source::tl.part = 0u;
++            ps2_draw_source::tl.unpacked = 0u;
++        }
++        ~ChainSourcesInUse() { ps2_draw_source::tl.parts = nullptr; }
++        ChainSourcesInUse(const ChainSourcesInUse &) = delete;
++        ChainSourcesInUse &operator=(const ChainSourcesInUse &) = delete;
++
++    private:
++        std::vector<ps2_draw_source::Part> m_parts;
++        bool m_found = false;
++    };
++}
++
+ static inline uint32_t gs_vram_offset(uint32_t basePage, uint32_t x, uint32_t y, uint32_t fbw)
+ {
+     // basePage is in 2048-byte units; fbw is in blocks of 64 pixels.
+@@ -1453,6 +1511,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                     // HUD's last panels, the pause menu) never reached the GS.
+                     const int kMaxChainTags = 1 << 20;
+                     std::vector<uint8_t> chainBuf = takeChainBuffer(true);
++                    // Where each part of a VIF1 chain came from (ps2_draw_source.h).
++                    const bool noteSources = channelBase == 0x10009000u &&
++                                             ps2_draw_source::g_wanted.load(std::memory_order_relaxed);
++                    std::vector<ps2_draw_source::Part> chainParts;
++                    auto noteSource = [&](uint32_t address)
++                    {
++                        if (!noteSources)
++                            return;
++                        const auto offset = static_cast<uint32_t>(chainBuf.size());
++                        if (!chainParts.empty() && (chainParts.back().offset == offset || (chainParts.back().address | address) == 0u))
++                            chainParts.back().address = address;
++                        else
++                            chainParts.push_back({offset, address});
++                    };
+ 
+                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+                     {
+@@ -1552,6 +1624,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                         uint32_t dataAddr = 0;
+                         bool hasPayload = (tagQwc > 0);
+                         bool endChain = false;
++                        // A tag inside a called packet is a part of it; the
++                        // others are the frame's own list.
++                        const bool inCalled = asp != 0u;
+ 
+                         switch (id)
+                         {
+@@ -1618,10 +1693,16 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                         }
+ 
+                         if (transferTagData)
++                        {
++                            noteSource(inCalled && !tagInSPR ? physTag + 8u : 0u);
+                             appendVifTagData(currentTagAddr);
++                        }
+ 
+                         if (hasPayload)
++                        {
++                            noteSource(inCalled && !isScratchpad(dataAddr) ? translateAddress(dataAddr) : 0u);
+                             appendData(dataAddr, tagQwc);
++                        }
+                         if (irq && tieEnabled)
+                             endChain = true;
+                         if (endChain)
+@@ -1647,6 +1728,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+ 
+                     if (!chainBuf.empty())
+                     {
++                        if (noteSources)
++                            keepChainSources(chainBuf.data(), std::move(chainParts));
+                         PendingTransfer pt;
+                         pt.fromScratchpad = false;
+                         pt.srcAddr = 0;
+@@ -1942,6 +2025,7 @@ void PS2Memory::processPendingTransfers()
+     {
+         if (!p.chainData.empty())
+         {
++            const ChainSourcesInUse sources(p.chainData.data());
+             processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+         }
+         else if (p.qwc > 0)
+@@ -2229,7 +2313,10 @@ void PS2Memory::vif1WorkerLoop()
+         try
+         {
+             for (const auto &p : job.transfers)
++            {
++                const ChainSourcesInUse sources(p.chainData.data());
+                 processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
++            }
+             if (m_gifArbiter)
+                 m_gifArbiter->drain();
+         }
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -1,6 +1,7 @@
+ // Based on Blackline Interactive implementation
+ #include <algorithm>
+ #include "runtime/ps2_memory.h"
++#include "runtime/ps2_draw_source.h"
+ #include <cstring>
+ 
+ enum VIFCmd : uint8_t
+@@ -491,6 +492,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
+             vif1_regs.stat ^= (1u << 7); // toggle DBF
+ 
++            ps2_draw_source::onRun(pos - 4u);
+             if (m_vu1MscalCallback)
+                 m_vu1MscalCallback(startPC, runTop, runItop);
+             continue;
+@@ -509,6 +511,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
+             vif1_regs.stat ^= (1u << 7); // toggle DBF
+ 
++            ps2_draw_source::onRun(pos - 4u);
+             if (m_vu1MscntCallback)
+                 m_vu1MscntCallback(runTop, runItop);
+             continue;
+@@ -595,6 +598,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+         {
+             uint8_t vn = (opcode >> 2) & 0x3;
+             uint8_t vl = opcode & 0x3;
++            ps2_draw_source::onUnpack(pos - 4u);
+             const bool maskEnable = (opcode & 0x10u) != 0u;
+             int components = vn + 1;
+             int bitsPerComponent = 32;
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -2,6 +2,7 @@
+ #include "runtime/gs/ps2_gif_arbiter.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/ps2_memory.h"
++#include "runtime/ps2_draw_source.h"
+ #include "ps2_vu1_detail.h"
+ 
+ #include <algorithm>
+@@ -586,6 +587,7 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
+     m_xgkick.resetControl();
+     m_xgkick.active = true;
+     m_xgkick.sourceAddress = sourceAddress;
++    ps2_draw_source::onKick();
+     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
+     m_xgkick.issueCycle = m_cycle;
+     m_xgkickNextCycle = m_cycle + 1u; // its credit reaches two at the next cycle

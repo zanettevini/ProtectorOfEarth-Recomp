@@ -47,6 +47,17 @@ namespace ben10::native
     };
     static_assert(sizeof(Vertex) == 36, "the vertex layout in native_renderer.cpp assumes 36 bytes");
 
+    // Which triangle of the game's models this is, the same in every frame
+    // (Smooth Motion, findings/85): the mesh by its address in the game's
+    // memory, which packet VU1 made of it, and its last vertex in that packet.
+    struct TriangleName
+    {
+        uint32_t source = 0; // 0: none (drawn from what the game writes anew each frame)
+        uint8_t kick = 0;
+        uint8_t packet = 0;  // another one than that of the packet before
+        uint16_t number = 0;
+    };
+
     // The draw state of one draw: everything the renderer needs to pick
     // the buffers, the pipeline and the texture. Compared bytewise to merge
     // consecutive draws, so every field is set (no padding left
@@ -141,6 +152,8 @@ namespace ben10::native
         std::vector<Vertex> vertices;
         std::vector<DrawKey> keys;
         std::vector<uint8_t> data;
+        std::vector<TriangleName> names; // one for every three vertices when `named`
+        bool named = false;
         uint64_t vblank = 0;
 
         void clear()
@@ -149,6 +162,7 @@ namespace ben10::native
             vertices.clear();
             keys.clear();
             data.clear();
+            names.clear();
         }
         bool empty() const { return commands.empty(); }
     };

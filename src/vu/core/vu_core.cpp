@@ -5,6 +5,7 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_draw_source.h"
 #include "vu/core/vu_core_detail.h"
 #include <algorithm>
 #include <atomic>
@@ -615,6 +616,7 @@ void Core::startXgkick(uint32_t qwordAddress)
     m_xgkick.resetControl();
     m_xgkick.active = true;
     m_xgkick.sourceAddress = sourceAddress;
+    ps2_draw_source::onKick(); // which mesh this is (findings/85)
     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
     m_xgkick.issueCycle = m_cycle;
     m_xgkickNextCycle = m_cycle + 1u; // its credit reaches two at the next cycle

@@ -20,6 +20,7 @@ using ben10::native::MotionMatcher;
 using ben10::native::MotionRun;
 using ben10::native::MotionStats;
 using ben10::native::SmoothClock;
+using ben10::native::TriangleName;
 using ben10::native::Vertex;
 
 namespace
@@ -30,6 +31,7 @@ namespace
     {
         std::vector<Vertex> vertices;
         std::vector<MotionRun> runs;
+        std::vector<TriangleName> names; // when the test has any: one for each triangle
 
         void run(uint64_t state, bool textured = true, bool fixed = false)
         {
@@ -393,12 +395,14 @@ namespace
         float s[3] = {}, t[3] = {};
         Kind kind = kGround;
         bool oneSided = false;
+        TriangleName name; // the mesh in the game's memory, and the triangle's number in it
     };
 
     class Level
     {
     public:
-        explicit Level(uint32_t seed) : m_seed(seed), m_random(seed)
+        // `crowd`: how many of the one model, close together.
+        explicit Level(uint32_t seed, int crowd = 2) : m_seed(seed), m_crowd(crowd), m_random(seed)
         {
             for (int z = 0; z < 24; ++z)
                 for (int x = -12; x < 12; ++x)
@@ -414,9 +418,10 @@ namespace
                 const float x = within(-14, 14), y = within(0, 1), z = within(4, 30);
                 rocks.push_back({{x, y, z}, within(0.6f, 2.5f)});
             }
+            // Six rocks share a mesh; an outline is its rock's mesh again.
             for (const Kind kind : {kRocks, kOutlines})
-                for (const Rock &rock : rocks)
-                    boulder(rock.at, rock.size, 10, kind);
+                for (size_t i = 0; i < rocks.size(); ++i)
+                    boulder(rocks[i].at, rocks[i].size, 10, kind, 0x00800000u + uint32_t(i % 3u) * 0x1000u);
             m_still = m_solids.size();
         }
 
@@ -435,6 +440,7 @@ namespace
             placeModels(float(time));
             for (size_t i = 0; i < m_solids.size(); ++i)
                 solid(frame, camera, m_solids[i], last, was[i]);
+            m_name = TriangleName{};
             frame.scene.run(kParticles);
             for (int i = 0; i < 80; ++i)
                 particle(frame, camera, last, i, time);
@@ -463,17 +469,22 @@ namespace
             frame.scene.vertices.push_back(now);
             frame.before.push_back(before);
             ++frame.scene.runs.back().count;
+            if (frame.scene.vertices.size() % 3u == 0u)
+                frame.scene.names.push_back(m_name);
         }
 
         void tile(float x, float z, float size)
         {
             const Place a{x, 0, z}, b{x + size, 0, z}, c{x, 0, z + size}, d{x + size, 0, z + size};
-            m_solids.push_back({{a, b, c}, {0, 1, 0}, {0, 0, 1}, kGround, false});
-            m_solids.push_back({{b, d, c}, {1, 1, 0}, {0, 1, 1}, kGround, false});
+            // One mesh of a tile, drawn for each of them.
+            m_solids.push_back({{a, b, c}, {0, 1, 0}, {0, 0, 1}, kGround, false, {0x00700000u, 1, ++m_packets, 3}});
+            m_solids.push_back({{b, d, c}, {1, 1, 0}, {0, 1, 1}, kGround, false, {0x00700000u, 1, m_packets, 4}});
         }
 
-        void boulder(const Place &centre, float size, int sides, Kind kind)
+        void boulder(const Place &centre, float size, int sides, Kind kind, uint32_t mesh)
         {
+            uint16_t number = 2;
+            ++m_packets;
             const bool outline = kind == kOutlines;
             const auto place = [&](int i, int j) {
                 const float round = float(i) * 6.28318f / float(sides), up = float(j) * 6.28318f / float(sides) - 1.5708f;
@@ -483,9 +494,10 @@ namespace
                              centre.z + r * std::cos(up) * std::sin(round)};
             };
             const auto side = [&](const Place &a, const Place &b, const Place &c, float s, float t) {
-                Solid solid{{a, b, c}, {s, s + 0.25f, s}, {t, t, t + 0.25f}, kind, true};
+                Solid solid{{a, b, c}, {s, s + 0.25f, s}, {t, t, t + 0.25f}, kind, true, {}};
                 if (outline) // the same shape, a little larger and inside out, all black
-                    solid = {{a, c, b}, {}, {}, kind, true};
+                    solid = {{a, c, b}, {}, {}, kind, true, {}};
+                solid.name = {mesh, 1, m_packets, ++number};
                 m_solids.push_back(solid);
             };
             for (int j = 0; j < sides / 2; ++j)
@@ -499,11 +511,20 @@ namespace
         void placeModels(float time)
         {
             m_solids.resize(m_still);
-            for (int i = 0; i < 2; ++i)
+            for (int i = 0; i < m_crowd; ++i)
             {
+                if (m_crowd > 2)
+                {
+                    // Shoulder to shoulder, each at its own pace.
+                    const float n = float(i), step = time * (0.25f + 0.03f * n) + n;
+                    boulder({(n - 0.5f * float(m_crowd)) * 0.9f + 0.5f * std::sin(step), 1.0f + 0.25f * std::sin(step * 2.0f),
+                             5.0f + 0.4f * float(i % 3) + 0.3f * std::cos(step)},
+                            0.7f, 8, kModels, 0x00900000u);
+                    continue;
+                }
                 const Place at{(i ? 2.0f : -2.0f) + std::sin(time * 0.2f + float(i)), 1.0f + 0.3f * std::sin(time * 0.5f + float(i)),
                                6.0f + float(i)};
-                boulder(at, 0.7f, 8, kModels);
+                boulder(at, 0.7f, 8, kModels, 0x00900000u);
             }
         }
 
@@ -543,6 +564,7 @@ namespace
                 return;
             if (frame.scene.runs.empty() || frame.scene.runs.back().state != now.kind)
                 frame.scene.run(now.kind);
+            m_name = now.name;
             for (int i = 0; i < 3; ++i)
                 add(frame, v[i], w[i]);
         }
@@ -571,6 +593,9 @@ namespace
         }
 
         uint32_t m_seed;
+        int m_crowd;
+        TriangleName m_name; // of the triangles being added
+        uint8_t m_packets = 0;
         std::mt19937 m_random;
         std::vector<Solid> m_solids;
         size_t m_still = 0;
@@ -583,19 +608,20 @@ namespace
         double percent() const { return seen ? 100.0 * wrong / seen : 0.0; }
     };
 
-    std::array<Count, kKinds> shakenLevels(float shake)
+    std::array<Count, kKinds> shakenLevels(float shake, bool names = false, int crowd = 2)
     {
         std::array<Count, kKinds> counts;
         for (uint32_t seed = 1; seed <= 6; ++seed)
         {
-            Level level(seed);
+            Level level(seed, crowd);
             MotionMatcher matcher;
             for (int time = 1; time < 8; ++time)
             {
                 const Level::Frame before = level.at(time - 1, shake), now = level.at(time, shake);
                 std::vector<Vertex> from;
                 const MotionStats stats = matcher.find(before.scene.vertices, before.scene.runs, now.scene.vertices,
-                                                       now.scene.runs, 128.0f, from);
+                                                       now.scene.runs, 128.0f, from, names ? &before.scene.names : nullptr,
+                                                       names ? &now.scene.names : nullptr);
                 EXPECT_FALSE(stats.cut);
                 for (const MotionRun &run : now.scene.runs)
                     for (uint32_t i = run.first; i < run.first + run.count; i += 3u)
@@ -616,9 +642,9 @@ namespace
                     }
             }
         }
-        const char *names[kKinds] = {"", "ground", "rocks", "outlines", "models", "particles", "hud"};
+        const char *kinds[kKinds] = {"", "ground", "rocks", "outlines", "models", "particles", "hud"};
         for (size_t kind = kGround; kind < kKinds; ++kind)
-            std::printf("  shake %.1f, %s: %.2f%% of %u wrong\n", double(shake), names[kind], counts[kind].percent(), counts[kind].seen);
+            std::printf("  shake %.1f, %s%s: %.2f%% of %u wrong\n", double(shake), names ? "by name, " : "", kinds[kind], counts[kind].percent(), counts[kind].seen);
         return counts;
     }
 
@@ -652,6 +678,227 @@ TEST(FrameMotion, ALevelWithACameraThatShakesALittle)
 TEST(FrameMotion, ALevelWithACameraThatShakesHard)
 {
     expectAtMost(shakenLevels(1.0f), 0.8, 0.2, 0.8, 0.3, 14.0);
+}
+
+// The same levels with the meshes' names (findings/85), the same meaning of
+// the numbers, measured on 2026-12-31. Outlines gain most (0.4% before). The
+// ground has one mesh of two triangles for every tile: its name says little.
+TEST(FrameMotion, ANamedLevelWithACameraThatShakesHard)
+{
+    expectAtMost(shakenLevels(0.0f, true), 0.1, 0.1, 0.1, 0.1, 12.0);
+    expectAtMost(shakenLevels(1.0f, true), 0.5, 0.1, 0.1, 0.1, 14.0);
+}
+
+TEST(FrameMotion, ACrowdOfOneModel)
+{
+    shakenLevels(1.0f, false, 7); // what it was without names, to compare
+    expectAtMost(shakenLevels(0.0f, true, 7), 0.1, 0.1, 0.1, 0.7, 14.0);
+    expectAtMost(shakenLevels(1.0f, true, 7), 0.5, 0.1, 0.1, 0.7, 14.0);
+}
+
+// Names that are other ones in every frame (a mesh written to two buffers in
+// turn) change nothing.
+TEST(FrameMotion, NamesThatDoNotLastAreNoHarm)
+{
+    Level level(3);
+    Level::Frame before = level.at(4, 0.5f), now = level.at(5, 0.5f);
+    for (TriangleName &name : now.scene.names)
+        if (name.source != 0u)
+            name.source += 0x01000000u;
+    std::vector<Vertex> without, with;
+    MotionMatcher matcher;
+    matcher.find(before.scene.vertices, before.scene.runs, now.scene.vertices, now.scene.runs, 128.0f, without);
+    const MotionStats stats = matcher.find(before.scene.vertices, before.scene.runs, now.scene.vertices, now.scene.runs, 128.0f,
+                                           with, &before.scene.names, &now.scene.names);
+    EXPECT_EQ(stats.byName, 0u);
+    EXPECT_EQ(stats.newNames, stats.named);
+    ASSERT_EQ(with.size(), without.size());
+    EXPECT_EQ(std::memcmp(with.data(), without.data(), with.size() * sizeof(Vertex)), 0);
+}
+
+// Another camera in the same place: the same meshes, and yet a cut.
+TEST(FrameMotion, AnotherCameraOnTheSameMeshesIsACut)
+{
+    Scene before, now;
+    before.run(1);
+    now.run(1);
+    for (int i = 0; i < 400; ++i)
+    {
+        const float x = float(i % 20) * 30.0f, y = float(i / 20) * 20.0f, s = float(i % 20) * 0.5f, t = float(i / 20) * 0.5f;
+        before.triangle(project(x, y, 20, s, t), project(x + 30, y, 20, s + 0.5f, t), project(x, y + 20, 20, s, t + 0.5f));
+        // From the other side: left is right, and nearer.
+        now.triangle(project(620 - 2 * x, 2 * y - 100, 10, s, t), project(560 - 2 * x, 2 * y - 100, 10, s + 0.5f, t),
+                     project(620 - 2 * x, 2 * y - 60, 10, s, t + 0.5f));
+        before.names.push_back({0x00800000u + uint32_t(i / 40) * 64u, 1, uint8_t(i / 40), uint16_t(i % 40 + 3)});
+        now.names.push_back(before.names.back());
+    }
+    std::vector<Vertex> from;
+    MotionMatcher matcher;
+    EXPECT_TRUE(matcher.find(before.vertices, before.runs, now.vertices, now.runs, 128.0f, from, &before.names, &now.names).cut);
+}
+
+namespace
+{
+    // A river of one mesh whose texture has gone on by `slid`.
+    Scene river(float x, float slid, uint32_t leftOut = ~0u, uint32_t added = 0u)
+    {
+        Scene scene;
+        scene.run(1);
+        uint32_t number = 2u + added;
+        for (uint32_t i = 0; i < 20u; ++i)
+        {
+            const float s = float(i) * 0.25f + slid, left = x + 20.0f * float(i);
+            for (const bool second : {false, true})
+            {
+                ++number;
+                if (number - added == leftOut)
+                    continue;
+                if (second)
+                    scene.triangle(project(left + 20, 100, 10, s + 0.25f, 0), project(left + 20, 140, 10, s + 0.25f, 1),
+                                   project(left, 140, 10, s, 1));
+                else
+                    scene.triangle(project(left, 100, 10, s, 0), project(left + 20, 100, 10, s + 0.25f, 0), project(left, 140, 10, s, 1));
+                scene.names.push_back({0x00800000u, 1, 0, uint16_t(number)});
+            }
+        }
+        return scene;
+    }
+}
+
+TEST(FrameMotion, ATextureThatSlidesKeepsSliding)
+{
+    MotionMatcher matcher;
+    std::vector<Vertex> from;
+    const auto startsAt = [&](float before, float now) {
+        const Scene a = river(100, before), b = river(103, now);
+        const MotionStats stats = matcher.find(a.vertices, a.runs, b.vertices, b.runs, 128.0f, from, &a.names, &b.names);
+        EXPECT_EQ(stats.byName, stats.triangles);
+        expectMoved(b, from, 0, from.size(), -3, 0);
+        const float s = from[0].s / from[0].q;
+        for (size_t i = 0; i < from.size(); ++i) // all of it alike
+            EXPECT_NEAR(from[i].s / from[i].q - b.vertices[i].s / b.vertices[i].q, s - now, 1.0e-3f);
+        return s;
+    };
+    EXPECT_NEAR(startsAt(0.50f, 0.53f), 0.50f, 1.0e-3f);
+    EXPECT_NEAR(startsAt(0.98f, 0.01f), -0.02f, 1.0e-3f); // once round: on from there, not all the way back
+    EXPECT_NEAR(startsAt(0.25f, 0.50f), 0.50f, 1.0e-3f);  // the next picture of a flame: at once
+}
+
+// A triangle cut at the screen's edge puts vertices into the packet: the
+// numbers after it are others, the looks are not.
+TEST(FrameMotion, NumbersThatMovedInAPacket)
+{
+    const Scene before = river(100, 0.0f, 9u), now = river(104, 0.0f, ~0u, 5u);
+    std::vector<Vertex> from;
+    MotionMatcher matcher;
+    const MotionStats stats = matcher.find(before.vertices, before.runs, now.vertices, now.runs, 128.0f, from, &before.names, &now.names);
+    EXPECT_EQ(stats.byName, stats.triangles - 1u); // the one that was not there
+    EXPECT_EQ(stats.newNames + stats.refused, 0u);
+    expectMoved(now, from, 0, from.size(), -4, 0);
+}
+
+// As many triangles as before and every number there is in both, but each
+// stands for the next one but one: two were put in at another place.
+TEST(FrameMotion, ClippedAtAnotherPlaceInThePacket)
+{
+    const auto cut = [](float x, uint32_t place) {
+        Scene whole = river(x, 0.0f), scene;
+        scene.run(1);
+        for (uint32_t i = 0; i < 40u; ++i)
+        {
+            if (i == place)
+                for (int extra = 0; extra < 2; ++extra)
+                {
+                    const float s = 7.0f + 0.01f * x + float(extra);
+                    scene.triangle(project(x + 10.0f * float(i), 100, 10, s, 0), project(x + 10.0f * float(i) + 4, 100, 10, s, 1),
+                                   project(x + 10.0f * float(i), 108, 10, s, 2));
+                }
+            scene.triangle(whole.vertices[i * 3u], whole.vertices[i * 3u + 1u], whole.vertices[i * 3u + 2u]);
+        }
+        for (uint32_t i = 0; i < 42u; ++i)
+            scene.names.push_back({0x00800000u, 1, 0, uint16_t(i + 3u)});
+        return scene;
+    };
+    const std::pair<uint32_t, uint32_t> places[] = {{6, 30}, {30, 6}, {0, 40}, {12, 20}};
+    for (const auto &[was, is] : places)
+    {
+        const Scene before = cut(100, was), now = cut(104, is);
+        std::vector<Vertex> from;
+        MotionMatcher matcher;
+        matcher.find(before.vertices, before.runs, now.vertices, now.runs, 128.0f, from, &before.names, &now.names);
+        for (uint32_t i = 0; i < 42u; ++i)
+            if (i != is && i != is + 1u) // the two that are new
+                expectMoved(now, from, i * 3u, 3u, -4, 0);
+    }
+}
+
+// An object that was not there, near where another of its mesh is: it does
+// not take that one's past.
+TEST(FrameMotion, SomethingNewDoesNotTakeAnothersPlace)
+{
+    const auto put = [](Scene &scene, uint32_t mesh, float x, float y) {
+        scene.run(1);
+        for (uint32_t i = 0; i < 16u; ++i)
+        {
+            const float left = x + 6.0f * float(i), s = 0.25f * float(i) + float(mesh);
+            scene.triangle(project(left, y, 10, s, 0), project(left + 6, y, 10, s + 0.25f, 0), project(left, y + 9, 10, s, 1));
+            scene.names.push_back({0x00800000u + mesh * 4096u, 1, uint8_t(scene.runs.size()), uint16_t(i + 3)});
+        }
+    };
+    for (const float gap : {90.0f, 150.0f, 200.0f, 420.0f})
+    {
+        Scene before, now;
+        for (uint32_t i = 0; i < 4u; ++i)
+            put(before, i, 50, 40.0f + 30.0f * float(i));
+        put(before, 9, 60 + gap, 165);
+        for (uint32_t i = 0; i < 4u; ++i)
+            put(before, i, 350, 40.0f + 30.0f * float(i));
+        for (uint32_t i = 0; i < 4u; ++i)
+            put(now, i, 52, 40.0f + 30.0f * float(i));
+        put(now, 9, 60, 165); // new
+        for (uint32_t i = 0; i < 4u; ++i)
+            put(now, i, 352, 40.0f + 30.0f * float(i));
+        put(now, 9, 72 + gap, 165);
+        std::vector<Vertex> from;
+        MotionMatcher matcher;
+        matcher.find(before.vertices, before.runs, now.vertices, now.runs, 128.0f, from, &before.names, &now.names);
+        for (size_t i = 4u * 48u; i < 5u * 48u; ++i)
+        {
+            // Moves as what is around it, between -2 and the other's -12.
+            EXPECT_LT(from[i].x - now.vertices[i].x, -1.8f) << "gap " << gap;
+            EXPECT_GT(from[i].x - now.vertices[i].x, -12.2f) << "gap " << gap;
+        }
+        expectMoved(now, from, 9u * 48u, 48u, -12, 0); // its own way
+    }
+}
+
+// Two of one model pass each other and are drawn in the other order.
+TEST(FrameMotion, EqualObjectsDrawnInAnotherOrder)
+{
+    Scene before, now;
+    const auto put = [](Scene &scene, float x, float y) {
+        const Scene one = river(x, 0.0f);
+        scene.run(1);
+        for (size_t i = 0; i < one.vertices.size(); i += 3u)
+        {
+            Vertex v[3] = {one.vertices[i], one.vertices[i + 1u], one.vertices[i + 2u]};
+            for (Vertex &corner : v)
+                corner.y += y;
+            scene.triangle(v[0], v[1], v[2]);
+            scene.names.push_back(one.names[i / 3u]);
+            scene.names.back().packet = uint8_t(scene.runs.size());
+        }
+    };
+    put(before, 50, 0);
+    put(before, 80, 12);
+    put(now, 77, 14);
+    put(now, 54, 1);
+    std::vector<Vertex> from;
+    MotionMatcher matcher;
+    const MotionStats stats = matcher.find(before.vertices, before.runs, now.vertices, now.runs, 128.0f, from, &before.names, &now.names);
+    EXPECT_EQ(stats.byName, stats.triangles);
+    expectMoved(now, from, 0, from.size() / 2u, 3, -2);
+    expectMoved(now, from, from.size() / 2u, from.size() / 2u, -4, -1);
 }
 
 // The world moves by (-9, 6); in the middle of it something new, in no frame
@@ -724,18 +971,22 @@ TEST(FrameMotion, AnyInputEndsAndKeepsItsSize)
                     corner.rgba = random() % 2u;
                 }
                 s.triangle(v[0], v[1], v[2]);
+                s.names.push_back({uint32_t(random() % 4u * 64u), uint8_t(random() % 2u), uint8_t(random() % 2u), uint16_t(random() % 3u ? i : random())});
             }
         }
         return s;
     };
     MotionMatcher matcher; // one for all: its memory is used again
     std::vector<Vertex> from;
-    for (int round = 0; round < 300; ++round)
+    for (int round = 0; round < 900; ++round)
     {
         const bool strange = round % 2 != 0;
         const Scene before = scene(random() % 120u, strange), now = scene(random() % 120u, strange);
-        const MotionStats stats = matcher.find(before.vertices, before.runs, now.vertices, now.runs, 128.0f, from);
+        const bool names = round % 3 != 0;
+        const MotionStats stats = matcher.find(before.vertices, before.runs, now.vertices, now.runs, 128.0f, from,
+                                               names ? &before.names : nullptr, names ? &now.names : nullptr);
         ASSERT_EQ(from.size(), now.vertices.size());
+        ASSERT_LE(stats.byName + stats.newNames + stats.refused, stats.named);
         ASSERT_LE(stats.matched, stats.triangles);
         ASSERT_EQ(stats.matched + stats.followed + stats.still, stats.cut ? stats.triangles + stats.matched : stats.triangles);
     }
@@ -757,13 +1008,21 @@ TEST(FrameMotion, AHundredThousandAlikeEndInTime)
             scene->triangle(project(x, y, 10, 0, 0), project(x + 2, y, 10, 0, 0), project(x, y + 2, 10, 0, 0));
         }
     }
-    std::vector<Vertex> from;
-    const auto start = std::chrono::steady_clock::now();
-    match(before, now, from);
-    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::printf("  100,000 alike: %.0f ms\n", seconds * 1000.0);
-    EXPECT_LT(seconds, 3.0); // comparing each with each would take minutes
-    EXPECT_EQ(from.size(), now.vertices.size());
+    for (Scene *scene : {&before, &now}) // and 12,500 objects of one mesh
+        for (int i = 0; i < 100000; ++i)
+            scene->names.push_back({0x00800000u, 1, uint8_t(i / 8), uint16_t(i % 8)});
+    for (const bool names : {false, true})
+    {
+        std::vector<Vertex> from;
+        MotionMatcher matcher;
+        const auto start = std::chrono::steady_clock::now();
+        matcher.find(before.vertices, before.runs, now.vertices, now.runs, 128.0f, from, names ? &before.names : nullptr,
+                     names ? &now.names : nullptr);
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::printf("  100,000 alike%s: %.0f ms\n", names ? ", by name" : "", seconds * 1000.0);
+        EXPECT_LT(seconds, 3.0); // comparing each with each would take minutes
+        EXPECT_EQ(from.size(), now.vertices.size());
+    }
 }
 
 TEST(SmoothClock, AnEvenGameGivesEvenPictures)

@@ -8,6 +8,12 @@
 //   triangle of the new frame, the same triangle of the old one.
 //
 // HOW
+//   - Most of the picture is models the game keeps in one place, and the
+//     runtime says which one each triangle is from, and its number in it
+//     (TriangleName, findings/85). Those are matched first, by name; of
+//     several objects with one model each goes with the one it is most like.
+//     What follows is for the rest: the packets the game writes anew every
+//     frame (particles, the HUD).
 //   - A triangle is recognised by what does not move: its draw state (a
 //     number the caller gives, the same for the same state in both frames)
 //     and its texture coordinates. The PS2 sends S, T and Q already divided
@@ -51,6 +57,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace ben10::native
@@ -74,6 +81,11 @@ namespace ben10::native
         uint32_t still = 0;     // no match, not moved
         bool cut = false;       // too little matched: nothing moves
         float largest = 0.0f;   // the longest way of a vertex, PS2 pixels
+        // Names (TriangleName, findings/85), in triangles:
+        uint32_t named = 0;     // that have one
+        uint32_t byName = 0;    // matched by it
+        uint32_t newNames = 0;  // whose mesh was not in the frame before
+        uint32_t refused = 0;   // whose mesh was, but too far or of another shape
     };
 
     // How the picture moves around a place, from the triangles that are sure:
@@ -148,8 +160,8 @@ namespace ben10::native
             uint32_t count = 0;
             Sample samples[kSamples];
         };
-        static int column(float x) { return int(std::clamp((x + 64.0f) * (1.0f / 32.0f), 0.0f, float(kAcross - 1))); }
-        static int row(float y) { return int(std::clamp((y + 64.0f) * (1.0f / 32.0f), 0.0f, float(kDown - 1))); }
+        static int column(float x) { return x == x ? int(std::clamp((x + 64.0f) * (1.0f / 32.0f), 0.0f, float(kAcross - 1))) : 0; }
+        static int row(float y) { return y == y ? int(std::clamp((y + 64.0f) * (1.0f / 32.0f), 0.0f, float(kDown - 1))) : 0; }
         static size_t cellOf(float x, float y) { return size_t(row(y)) * kAcross + size_t(column(x)); }
 
         std::vector<Cell> m_cells;
@@ -162,10 +174,12 @@ namespace ben10::native
         // `from` becomes, for each vertex of `now`, the vertex to start
         // from: position, colour and texture coordinates one frame ago.
         // `farthest`: how far (PS2 pixels) a vertex may have come in this
-        // time.
+        // time. The names of both frames' triangles, when there are any: one
+        // for every three vertices.
         MotionStats find(const std::vector<Vertex> &before, const std::vector<MotionRun> &runsBefore,
                          const std::vector<Vertex> &now, const std::vector<MotionRun> &runsNow, float farthest,
-                         std::vector<Vertex> &from)
+                         std::vector<Vertex> &from, const std::vector<TriangleName> *namesBefore = nullptr,
+                         const std::vector<TriangleName> *namesNow = nullptr)
         {
             MotionStats stats;
             from.assign(now.begin(), now.end());
@@ -174,16 +188,33 @@ namespace ben10::native
             m_farthest = farthest;
             list(before, runsBefore, m_old);
             list(now, runsNow, m_new);
-            index();
             stats.triangles = uint32_t(m_new.size());
             m_match.assign(m_new.size(), kNone);
             m_used.assign(m_old.size(), 0u);
+            bool named = false;
+
+            // 0: the meshes the game names.
+            if (namesBefore && namesNow && namesBefore->size() * 3u == before.size() && namesNow->size() * 3u == now.size())
+            {
+                m_namesBefore = namesBefore->data();
+                m_namesNow = namesNow->data();
+                named = true;
+                nameParts(stats);
+                // The same meshes, seen from somewhere else.
+                if (stats.refused > 64u && stats.refused > stats.byName && stats.refused * 4u > stats.triangles)
+                {
+                    stats.cut = true;
+                    stats.still = stats.triangles;
+                    return stats;
+                }
+            }
+            index();
 
             // 1: once in each frame.
             for (size_t i = 0; i < m_new.size(); ++i)
             {
                 const uint32_t head = m_new[i].head;
-                if (head == kNone || m_old[head].seen != 1u || m_old[head].copies != 1u)
+                if (m_match[i] != kNone || head == kNone || m_old[head].seen != 1u || m_old[head].copies != 1u || m_used[head])
                     continue;
                 if (within(head, i, 2.0f * farthest))
                     take(i, head);
@@ -195,8 +226,29 @@ namespace ben10::native
             // 3: how the picture moves.
             m_field.clear();
             for (size_t i = 0; i < m_new.size(); ++i)
-                if (m_match[i] != kNone && !m_new[i].flat)
+                if (m_match[i] != kNone && !m_new[i].flat && !m_new[i].unclear)
                     learn(i);
+            if (named)
+            {
+                // For the triangles of objects that share their mesh, what was
+                // found so far says how the picture moves, but not which of
+                // the objects each belongs to: one that is seen once in each
+                // frame may be another enemy's.
+                m_guess = m_match;
+                for (size_t i = 0; i < m_new.size(); ++i)
+                    if (m_new[i].many && m_match[i] != kNone)
+                    {
+                        m_used[m_match[i]] = 0u;
+                        m_match[i] = kNone;
+                    }
+                nameObjects(stats);
+                for (size_t i = 0; i < m_new.size(); ++i)
+                    if (m_new[i].many && m_match[i] == kNone && m_new[i].head != kNone && m_guess[i] != kNone && !m_used[m_guess[i]])
+                        take(i, m_guess[i]);
+                for (size_t i = 0; i < m_new.size(); ++i)
+                    if (m_new[i].many && m_match[i] != kNone && !m_new[i].flat && (m_new[i].unclear || m_match[i] != m_guess[i]))
+                        learn(i);
+            }
             size_t sure = countMatches();
             // 4: the rest, the best fits first. Each round's are as good as
             // sure for the next: from the edges of what is known inwards.
@@ -254,6 +306,7 @@ namespace ben10::native
                 const uint32_t first = m_new[i].vertex;
                 const Vertex *here = m_now + first;
                 const Vertex *old = m_match[i] != kNone ? m_before + m_old[m_match[i]].vertex : nullptr;
+                const bool slid = old && m_old[m_match[i]].looks != m_new[i].looks;
                 Motion corner[3];
                 uint32_t known = 0;
                 for (uint32_t v = 0; v < 3u; ++v)
@@ -298,6 +351,8 @@ namespace ben10::native
                     Vertex &out = from[first + v];
                     if (old)
                         out = old[v]; // its colour and texture coordinates
+                    if (slid)
+                        slide(old[0], here[0], here[v], out);
                     out.x = here[v].x + corner[v].dx;
                     out.y = here[v].y + corner[v].dy;
                     out.depth = here[v].depth + corner[v].dz;
@@ -322,6 +377,7 @@ namespace ben10::native
         struct Triangle
         {
             uint64_t looks = 0;
+            uint64_t state = 0;
             float x = 0.0f, y = 0.0f; // its centre
             uint32_t vertex = 0;
             uint32_t next = kNone;  // old: the next one of the same looks
@@ -331,6 +387,8 @@ namespace ben10::native
             uint32_t piece = kNone; //   its first piece (blocks())
             uint32_t pieces = 0;    //   and how many of them
             bool flat = false;
+            bool many = false;      // new: of a mesh there are many of, or whose numbers are unclear
+            bool unclear = false;   // new: the second
         };
 
         // Triangles of the same looks one after another.
@@ -490,6 +548,7 @@ namespace ben10::native
                 {
                     Triangle t;
                     t.looks = signature(&vertices[i], run);
+                    t.state = run.state;
                     t.vertex = i;
                     t.x = (vertices[i].x + vertices[i + 1u].x + vertices[i + 2u].x) * (1.0f / 3.0f);
                     t.y = (vertices[i].y + vertices[i + 1u].y + vertices[i + 2u].y) * (1.0f / 3.0f);
@@ -577,6 +636,525 @@ namespace ben10::native
                 for (uint32_t n = 0; n < piece.length; ++n)
                     if (m_match[piece.first + n] == kNone && !m_used[from + n])
                         take(piece.first + n, from + n);
+            }
+        }
+
+        // ---- by name ----------------------------------------------------
+
+        // The triangles of one packet of one mesh, drawn one after another.
+        struct Part
+        {
+            uint64_t mesh = 0;      // source and kick
+            uint64_t state = 0;
+            uint32_t first = 0;     // in m_old or m_new
+            uint32_t count = 0;
+            uint32_t next = kNone;  // the next one of its mesh
+            uint32_t rank = 0;      // how many of its mesh come before it
+            uint32_t object = 0;
+            bool done = false;
+        };
+
+        // All parts of one mesh, in both frames.
+        struct Mesh
+        {
+            uint64_t mesh = 0;
+            uint32_t old = kNone;   // the first
+            uint32_t olds = 0;
+            uint32_t news = 0;
+        };
+
+        // Objects smaller than this say too little by themselves.
+        static constexpr uint32_t kFewest = 8u;
+        // How far from where the picture's motion puts it an object may have
+        // come, as a share of `farthest`: further, it is another one.
+        static constexpr float kMostAway = 0.4f;
+
+        struct Pairing
+        {
+            float cost = 0.0f;
+            float second = 0.0f;    // the next best one's
+            uint32_t now = 0;
+            uint32_t old = 0;
+        };
+
+        static uint32_t numberOf(const TriangleName *names, const Triangle &t) { return names[t.vertex / 3u].number; }
+
+        static void parts(const std::vector<Triangle> &triangles, const TriangleName *names, std::vector<Part> &out)
+        {
+            out.clear();
+            uint32_t packet = 0;
+            for (uint32_t i = 0; i < triangles.size(); ++i)
+            {
+                const TriangleName &name = names[triangles[i].vertex / 3u];
+                if (name.source == 0u)
+                    continue;
+                const uint64_t mesh = (uint64_t(name.source) << 16) | name.kick;
+                if (out.empty() || out.back().mesh != mesh || out.back().state != triangles[i].state ||
+                    out.back().first + out.back().count != i || name.packet != packet)
+                {
+                    Part part;
+                    part.mesh = mesh;
+                    part.state = triangles[i].state;
+                    part.first = i;
+                    out.push_back(part);
+                }
+                ++out.back().count;
+                packet = name.packet;
+            }
+        }
+
+        uint32_t meshAt(uint64_t mesh, bool add)
+        {
+            size_t at = size_t(mix(0x1B56C4E9D3A5B29Full, mesh));
+            for (;; ++at)
+            {
+                uint32_t &slot = m_meshSlots[at & (m_meshSlots.size() - 1u)];
+                if (slot == kNone)
+                {
+                    if (!add)
+                        return kNone;
+                    slot = uint32_t(m_meshes.size());
+                    m_meshes.push_back({mesh, kNone, 0u, 0u});
+                    return slot;
+                }
+                if (m_meshes[slot].mesh == mesh)
+                    return slot;
+            }
+        }
+
+        // What is drawn together is one thing: parts one after another until
+        // a mesh comes again. (Equal enemies: each starts with the same mesh.)
+        static uint32_t objects(std::vector<Part> &all)
+        {
+            uint32_t object = 0;
+            size_t start = 0;
+            for (size_t p = 0; p < all.size(); ++p)
+            {
+                bool again = p - start >= 32u;
+                for (size_t q = start; q < p && !again; ++q)
+                    again = all[q].mesh == all[p].mesh && all[q].state == all[p].state;
+                if (again)
+                {
+                    ++object;
+                    start = p;
+                }
+                all[p].object = object;
+            }
+            return object + 1u;
+        }
+
+        // The meshes both frames have; those that are there once are matched.
+        void nameParts(MotionStats &stats)
+        {
+            parts(m_old, m_namesBefore, m_oldParts);
+            parts(m_new, m_namesNow, m_newParts);
+            m_meshes.clear();
+            m_meshSlots.assign(std::bit_ceil(std::max<size_t>(64u, m_oldParts.size() * 2u)), kNone);
+            for (size_t q = m_oldParts.size(); q-- > 0;) // backwards: each list in the frame's order
+            {
+                Mesh &mesh = m_meshes[meshAt(m_oldParts[q].mesh, true)];
+                m_oldParts[q].next = mesh.old;
+                mesh.old = uint32_t(q);
+                ++mesh.olds;
+            }
+            m_meshOf.assign(m_newParts.size(), kNone);
+            for (size_t p = 0; p < m_newParts.size(); ++p)
+            {
+                Part &part = m_newParts[p];
+                stats.named += part.count;
+                m_meshOf[p] = m_oldParts.empty() ? kNone : meshAt(part.mesh, false);
+                if (m_meshOf[p] == kNone)
+                {
+                    stats.newNames += part.count;
+                    part.done = true;
+                }
+                else
+                    part.rank = m_meshes[m_meshOf[p]].news++;
+            }
+            for (const Mesh &mesh : m_meshes)
+            {
+                uint32_t rank = 0;
+                for (uint32_t q = mesh.old; q != kNone; q = m_oldParts[q].next)
+                    m_oldParts[q].rank = rank++;
+            }
+            // From here on a triangle of a mesh that both have looks like no
+            // other mesh's.
+            for (size_t p = 0; p < m_newParts.size(); ++p)
+                if (!m_newParts[p].done)
+                    ofMesh(m_new, m_newParts[p]);
+            for (Part &old : m_oldParts)
+                if (m_meshes[meshAt(old.mesh, false)].news != 0u)
+                    ofMesh(m_old, old);
+            // There once in each frame: certain.
+            for (size_t p = 0; p < m_newParts.size(); ++p)
+            {
+                if (m_newParts[p].done)
+                    continue;
+                const Mesh &mesh = m_meshes[m_meshOf[p]];
+                // Unless its numbers and its looks say different things: then
+                // the picture's motion has to tell (nameObjects).
+                const bool once = mesh.olds == 1u && mesh.news == 1u;
+                if (once && numbersHold(m_newParts[p], m_oldParts[mesh.old]))
+                    join(m_newParts[p], m_oldParts[mesh.old], 0.0f, 0.0f, stats);
+                else
+                    for (uint32_t i = m_newParts[p].first; i < m_newParts[p].first + m_newParts[p].count; ++i)
+                    {
+                        m_new[i].many = true;
+                        m_new[i].unclear = once;
+                    }
+            }
+        }
+
+        static void ofMesh(std::vector<Triangle> &triangles, const Part &part)
+        {
+            for (uint32_t i = part.first; i < part.first + part.count; ++i)
+                triangles[i].looks = mix(triangles[i].looks, part.mesh);
+        }
+
+        // Many of a mesh, once it is known how the picture moves: whole
+        // objects first, then what is left of them. Where two fit about as
+        // well (tiles of a floor) it is left to the triangles' own steps,
+        // which go from what is sure outwards.
+        void nameObjects(MotionStats &stats)
+        {
+            m_work = kMostWork;
+            for (size_t p = 0; p < m_newParts.size(); ++p)
+            {
+                Part &part = m_newParts[p];
+                if (part.done)
+                    continue;
+                const Mesh &mesh = m_meshes[m_meshOf[p]];
+                if (mesh.olds != 1u || mesh.news != 1u)
+                    continue;
+                float x = 0.0f, y = 0.0f, z = 0.0f;
+                if (!m_new[part.first].flat)
+                    m_field.at(m_now[m_new[part.first + part.count / 2u].vertex], x, y, z);
+                join(part, m_oldParts[mesh.old], x, y, stats);
+            }
+            const uint32_t newObjects = objects(m_newParts), oldObjects = objects(m_oldParts);
+            // Each pair that is found leaves fewer to choose from.
+            while (pairObjects(newObjects, oldObjects, false, stats))
+            {
+            }
+            pairObjects(newObjects, oldObjects, true, stats);
+            for (size_t p = 0; p < m_newParts.size(); ++p)
+                m_newParts[p].object = uint32_t(p);
+            for (size_t q = 0; q < m_oldParts.size(); ++q)
+                m_oldParts[q].object = uint32_t(q);
+            while (pairObjects(uint32_t(m_newParts.size()), uint32_t(m_oldParts.size()), false, stats))
+            {
+            }
+            pairObjects(uint32_t(m_newParts.size()), uint32_t(m_oldParts.size()), true, stats);
+        }
+
+        // Hundreds of one mesh (grass, tiles): comparing each with each would
+        // leave no time for the rest. Their triangles find their own way.
+        bool tooMany(size_t p) const
+        {
+            const Mesh &mesh = m_meshes[m_meshOf[p]];
+            return mesh.olds * mesh.news > 4096u;
+        }
+
+        // Each new object with the old one it is most like: where it would be
+        // if it moved with the picture around it, and of the same shape.
+        // True when it found some and may find more. `last`: where two fit
+        // about as well the better one is taken, if there is much to go by.
+        bool pairObjects(uint32_t newObjects, uint32_t oldObjects, bool last, MotionStats &stats)
+        {
+            bool found = false, left = false;
+            m_pairings.clear();
+            m_sum.assign(oldObjects, 0.0f);
+            m_count.assign(oldObjects, 0u);
+            m_best.assign(m_newParts.size(), 1.0e9f);
+            m_around.resize(m_newParts.size());
+            m_objectDone.assign(size_t(newObjects) + oldObjects, 0u);
+            for (size_t start = 0; start < m_newParts.size();)
+            {
+                size_t end = start;
+                uint32_t open = 0, size = 0;
+                for (; end < m_newParts.size() && m_newParts[end].object == m_newParts[start].object; ++end)
+                    size += m_newParts[end].done || tooMany(end) ? 0u : m_newParts[end].count;
+                if (size < (last ? 3u * kFewest : kFewest))
+                {
+                    start = end;
+                    continue;
+                }
+                end = start;
+                m_touched.clear();
+                for (; end < m_newParts.size() && m_newParts[end].object == m_newParts[start].object; ++end)
+                {
+                    const Part &part = m_newParts[end];
+                    if (part.done || tooMany(end))
+                        continue;
+                    ++open;
+                    const Mesh &mesh = m_meshes[m_meshOf[end]];
+                    const Vertex &at = m_now[m_new[part.first + part.count / 2u].vertex];
+                    float x = 0.0f, y = 0.0f, z = 0.0f;
+                    if (!m_new[part.first].flat && m_work > kLookAround)
+                    {
+                        m_work -= kLookAround;
+                        m_field.at(at, x, y, z);
+                    }
+                    m_around[end] = {x, y};
+                    for (uint32_t q = mesh.old; q != kNone && m_work > 16u; q = m_oldParts[q].next)
+                    {
+                        const Part &old = m_oldParts[q];
+                        if (old.done)
+                            continue;
+                        // Far off, whatever of it is seen: not worth a look.
+                        --m_work;
+                        float awayX = 0.0f, awayY = 0.0f;
+                        centreMotion(old.first + old.count / 2u, part.first + part.count / 2u, awayX, awayY);
+                        if (std::fabs(awayX - x) + std::fabs(awayY - y) > 3.0f * m_farthest)
+                            continue;
+                        const float cost = costOf(part, old, mesh, x, y);
+                        m_best[end] = std::min(m_best[end], cost);
+                        if (m_count[old.object]++ == 0u)
+                            m_touched.push_back(old.object);
+                        m_sum[old.object] += std::min(cost, 400.0f);
+                    }
+                }
+                const size_t firstPairing = m_pairings.size();
+                float best = 1.0e9f, second = 1.0e9f;
+                for (const uint32_t object : m_touched)
+                {
+                    // A part the other has not counts against it.
+                    const float cost = m_sum[object] / float(m_count[object]) +
+                                       60.0f * float(open - std::min(open, m_count[object])) / float(open);
+                    if (cost < best)
+                        second = std::exchange(best, cost);
+                    else
+                        second = std::min(second, cost);
+                    if (cost < kMostAway * m_farthest) // more is another one, and this one new
+                        m_pairings.push_back({cost, 0.0f, uint32_t(start), object});
+                    m_sum[object] = 0.0f;
+                    m_count[object] = 0u;
+                }
+                for (size_t i = firstPairing; i < m_pairings.size(); ++i)
+                    m_pairings[i].second = m_pairings[i].cost == best ? second : best;
+                start = end;
+            }
+            std::sort(m_pairings.begin(), m_pairings.end(), [](const Pairing &a, const Pairing &b) {
+                return a.cost != b.cost ? a.cost < b.cost : a.now != b.now ? a.now < b.now : a.old < b.old;
+            });
+            for (const Pairing &pairing : m_pairings)
+            {
+                const uint32_t object = m_newParts[pairing.now].object;
+                if (m_objectDone[object] || m_objectDone[newObjects + pairing.old])
+                    continue;
+                if (!last && pairing.cost > 1.5f && pairing.second < 1.6f * pairing.cost)
+                {
+                    left = true;
+                    continue;
+                }
+                m_objectDone[object] = m_objectDone[newObjects + pairing.old] = 1u;
+                for (size_t p = pairing.now; p < m_newParts.size() && m_newParts[p].object == object; ++p)
+                {
+                    if (m_newParts[p].done || tooMany(p))
+                        continue;
+                    uint32_t best = kNone;
+                    for (uint32_t q = m_meshes[m_meshOf[p]].old; q != kNone; q = m_oldParts[q].next)
+                        if (!m_oldParts[q].done && m_oldParts[q].object == pairing.old &&
+                            (best == kNone || (m_oldParts[best].state != m_newParts[p].state && m_oldParts[q].state == m_newParts[p].state)))
+                            best = q;
+                    // Each part must fit by itself too: of two rocks drawn one
+                    // after the other, one may have left the screen.
+                    if (best != kNone && costOf(m_newParts[p], m_oldParts[best], m_meshes[m_meshOf[p]], m_around[p].first,
+                                                m_around[p].second) <= std::min(1.5f * m_best[p] + 6.0f, kMostAway * m_farthest))
+                    {
+                        join(m_newParts[p], m_oldParts[best], m_around[p].first, m_around[p].second, stats);
+                        found = true;
+                    }
+                }
+            }
+            return found && left;
+        }
+
+        // The old part's triangle with this number, or the next one.
+        uint32_t lowerBound(const Part &old, uint32_t number) const
+        {
+            uint32_t low = old.first, high = old.first + old.count;
+            while (low < high)
+            {
+                const uint32_t middle = (low + high) / 2u;
+                if ((numberOf(m_namesBefore, m_old[middle]) & 0x7FFFu) < number)
+                    low = middle + 1u;
+                else
+                    high = middle;
+            }
+            return low;
+        }
+
+        float costOf(const Part &part, const Part &old, const Mesh &mesh, float x, float y)
+        {
+            float cost = unlike(part, old, x, y);
+            if (old.state != part.state)
+                cost += 40.0f; // its outline, its shine
+            if (mesh.olds == mesh.news && old.rank == part.rank)
+                cost *= 0.7f; // drawn in the same order
+            return cost;
+        }
+
+        // How little the old part looks like this one's past: PS2 pixels away
+        // from (x, y) plus the change of shape, over a few of its triangles.
+        float unlike(const Part &part, const Part &old, float x, float y)
+        {
+            float sum = 0.0f;
+            uint32_t seen = 0;
+            const uint32_t step = std::max(1u, part.count / 6u);
+            for (uint32_t n = step / 2u; n < part.count; n += step)
+            {
+                m_work -= std::min(m_work, 1u);
+                const uint32_t i = part.first + n, number = numberOf(m_namesNow, m_new[i]);
+                const uint32_t j = lowerBound(old, number & 0x7FFFu);
+                if (j >= old.first + old.count || numberOf(m_namesBefore, m_old[j]) != number)
+                    continue;
+                float dx = 0.0f, dy = 0.0f, change = 0.0f, size = 0.0f;
+                centreMotion(j, i, dx, dy);
+                shape(j, i, dx, dy, change, size);
+                sum += std::fabs(dx - x) + std::fabs(dy - y) + change;
+                ++seen;
+            }
+            if (seen != 0u)
+                return sum / float(seen);
+            // Other sides of it are seen now.
+            float dx = 0.0f, dy = 0.0f;
+            centreMotion(old.first + old.count / 2u, part.first + part.count / 2u, dx, dy);
+            return 20.0f + std::fabs(dx - x) + std::fabs(dy - y);
+        }
+
+        // The old triangle with the same number for each of a part's, into
+        // `pair`. VU1's programs keep a mesh's vertices in order, and only
+        // skip the drawing of the triangles that face away. Returns how many
+        // look the same and how many do not.
+        std::pair<uint32_t, uint32_t> byNumber(const Part &part, const Part &old, std::vector<uint32_t> &pair) const
+        {
+            pair.assign(part.count, kNone);
+            uint32_t j = old.first, same = 0, other = 0;
+            const uint32_t end = old.first + old.count;
+            for (uint32_t n = 0; n < part.count; ++n)
+            {
+                const uint32_t number = numberOf(m_namesNow, m_new[part.first + n]);
+                while (j < end && (numberOf(m_namesBefore, m_old[j]) & 0x7FFFu) < (number & 0x7FFFu))
+                    ++j;
+                for (uint32_t k = j; k < end && (numberOf(m_namesBefore, m_old[k]) & 0x7FFFu) == (number & 0x7FFFu); ++k)
+                    if (numberOf(m_namesBefore, m_old[k]) == number)
+                    {
+                        pair[n] = k;
+                        ++(m_old[k].looks == m_new[part.first + n].looks ? same : other);
+                        break;
+                    }
+            }
+            return {same, other};
+        }
+
+        bool numbersHold(const Part &part, const Part &old)
+        {
+            const auto [same, other] = byNumber(part, old, m_pair);
+            return other <= same / 4u;
+        }
+
+        // How a pairing looks as a motion: the change of shape, steps between
+        // one triangle and the next, and how far it is from (x, y).
+        float strange(const Part &part, const std::vector<uint32_t> &pair, float x, float y) const
+        {
+            float sum = 0.0f, lastX = x, lastY = y;
+            for (uint32_t n = 0; n < part.count; ++n)
+            {
+                if (pair[n] == kNone)
+                {
+                    sum += 8.0f;
+                    continue;
+                }
+                float dx = 0.0f, dy = 0.0f, change = 0.0f, size = 0.0f;
+                centreMotion(pair[n], part.first + n, dx, dy);
+                shape(pair[n], part.first + n, dx, dy, change, size);
+                sum += std::min(100.0f, change + std::fabs(dx - lastX) + std::fabs(dy - lastY) + std::fabs(dx - x) + std::fabs(dy - y));
+                lastX = dx;
+                lastY = dy;
+            }
+            return sum;
+        }
+
+        // Matches the triangles of a part with those of its past. (x, y): how
+        // the picture moves there.
+        void join(Part &part, Part &old, float x, float y, MotionStats &stats)
+        {
+            part.done = old.done = true;
+            const uint32_t end = old.first + old.count;
+            const auto [same, other] = byNumber(part, old, m_pair);
+            // The looks of many are not their numbers'. Either something was
+            // put in or left out before them (a clipped triangle) and the
+            // numbers are others, or the looks are (a texture that slides over
+            // the mesh, a light). Both ways are tried.
+            if (other > same / 4u)
+            {
+                m_pairInOrder.assign(part.count, kNone);
+                uint32_t j = old.first;
+                for (uint32_t n = 0; n < part.count && j < end; ++n)
+                    for (uint32_t k = j; k < end && k < j + 48u; ++k)
+                        if (m_old[k].looks == m_new[part.first + n].looks)
+                        {
+                            m_pairInOrder[n] = k;
+                            j = k + 1u;
+                            break;
+                        }
+                if (strange(part, m_pairInOrder, x, y) < strange(part, m_pair, x, y))
+                    m_pair.swap(m_pairInOrder);
+            }
+            for (uint32_t n = 0; n < part.count; ++n)
+            {
+                const uint32_t i = part.first + n, k = m_pair[n];
+                if (k == kNone || m_used[k])
+                    continue;
+                float dx = 0.0f, dy = 0.0f, change = 0.0f, size = 0.0f;
+                centreMotion(k, i, dx, dy);
+                shape(k, i, dx, dy, change, size);
+                if (!within(k, i, 2.0f * m_farthest) || !(change <= 6.0f + 0.75f * size))
+                {
+                    ++stats.refused;
+                    continue;
+                }
+                take(i, k);
+                ++stats.byName;
+            }
+            // What is left of the two has no match anywhere else: it faced
+            // away in the other frame.
+            for (uint32_t i = part.first; i < part.first + part.count; ++i)
+                if (m_match[i] == kNone)
+                {
+                    m_new[i].looks = mix(m_new[i].looks, 0xC2B2AE3D27D4EB4Full + i);
+                    m_new[i].head = kNone;
+                }
+            for (uint32_t k = old.first; k < end; ++k)
+                m_used[k] = 1u;
+        }
+
+        // The texture coordinates to start from when they are not the ones
+        // the triangle had (`old0`: its first vertex then): a texture that
+        // slides goes on from there, whole repeats apart; one that jumps (the
+        // next picture of a flame) changes at once.
+        static void slide(const Vertex &old0, const Vertex &now0, const Vertex &now, Vertex &out)
+        {
+            constexpr float kMost = 0.08f; // of the texture, in a frame
+            if (old0.q == 0.0f || now0.q == 0.0f || now.q == 0.0f)
+                return;
+            const float s = now0.s / now0.q - old0.s / old0.q, t = now0.t / now0.q - old0.t / old0.q;
+            const float wholeS = std::nearbyint(s), wholeT = std::nearbyint(t);
+            if (std::fabs(s - wholeS) <= kMost && std::fabs(t - wholeT) <= kMost)
+            {
+                out.s += wholeS * out.q;
+                out.t += wholeT * out.q;
+            }
+            else
+            {
+                out.s = now.s / now.q * out.q;
+                out.t = now.t / now.q * out.q;
+            }
+            if (std::fabs(now0.u - old0.u) + std::fabs(now0.v - old0.v) > 8.0f) // texels
+            {
+                out.u = now.u;
+                out.v = now.v;
             }
         }
 
@@ -793,6 +1371,23 @@ namespace ben10::native
         const Vertex *m_before = nullptr;
         const Vertex *m_now = nullptr;
         float m_farthest = 0.0f;
+        const TriangleName *m_namesBefore = nullptr;
+        const TriangleName *m_namesNow = nullptr;
+        std::vector<Part> m_oldParts;
+        std::vector<Part> m_newParts;
+        std::vector<Mesh> m_meshes;
+        std::vector<uint32_t> m_meshSlots;
+        std::vector<uint32_t> m_meshOf;      // per new part: in m_meshes
+        std::vector<Pairing> m_pairings;
+        std::vector<float> m_sum;            // pairObjects, per old object
+        std::vector<uint32_t> m_count;
+        std::vector<uint32_t> m_touched;
+        std::vector<float> m_best;           //   per new part: the least any old one costs
+        std::vector<std::pair<float, float>> m_around; // and how the picture moves there
+        std::vector<uint8_t> m_objectDone;   // the new ones, then the old ones
+        std::vector<uint32_t> m_pair;        // join
+        std::vector<uint32_t> m_pairInOrder;
+        std::vector<uint32_t> m_guess;       // find
         uint32_t m_work = 0; // left of kMostWork in this round
         std::vector<Piece> m_oldPieces;
         std::vector<Piece> m_newPieces;

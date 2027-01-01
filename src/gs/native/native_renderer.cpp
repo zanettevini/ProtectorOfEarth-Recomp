@@ -36,6 +36,7 @@
 #include "gs/native/motion_worker.h"
 #include "gs/native/pipeline_store.h"
 #include "gs/native/smooth_clock.h"
+#include "runtime/ps2_draw_source.h"
 #include "gs/native/texture_memory.h"
 
 #include "runtime/gs/gs_cpu_backend.h"
@@ -1134,6 +1135,9 @@ namespace ben10::native
             {
                 m_motion.setListener(wake, user);
                 m_smoothWanted = on;
+                // The meshes' names, from the next chain on (findings/85).
+                const char *names = std::getenv("BEN10_SMOOTH_NAMES");
+                ps2_draw_source::g_wanted.store(on && !(names && std::strcmp(names, "0") == 0), std::memory_order_relaxed);
             }
 
             void smoothVBlank(const uint64_t (&regs)[15], double time) override
@@ -1186,6 +1190,12 @@ namespace ben10::native
                     m_smoothStats.matched += m.matched;
                     m_smoothStats.followed += m.followed;
                     m_smoothStats.still += m.cut ? 0u : m.still;
+                    m_smoothStats.named += m.named;
+                    m_smoothStats.byName += m.byName;
+                    m_smoothStats.newNames += m.newNames;
+                    m_smoothStats.refused += m.refused;
+                    m_smoothStats.took += frame->motion.took;
+                    m_smoothStats.longest = std::max(m_smoothStats.longest, frame->motion.took);
                 }
                 ++m_smoothStats.pictures;
                 m_shownFrame = frame->serial;
@@ -1203,18 +1213,23 @@ namespace ben10::native
                 const SmoothStats &was = m_smoothReported;
                 const uint64_t triangles = std::max<uint64_t>(1u, now.triangles - was.triangles);
                 const auto share = [&](uint64_t part) { return 100.0 * double(part) / double(triangles); };
-                char text[320];
+                const double frames = double(std::max<uint64_t>(1u, now.frames - was.frames));
+                char text[512];
                 std::snprintf(text, sizeof(text),
                               "%llu pictures of %llu game frames (%llu not shown, %llu cuts), %.1f%% of the triangles found in "
                               "the frame before, %.1f%% moved with a neighbour, %.1f%% not moved, shown %.1f ms and a frame late, "
-                              "%llu MB",
+                              "%llu MB; names: %.1f%% have one, %.1f%% found by it, %.1f%% new, %.1f%% refused; compared in %.1f ms "
+                              "(longest %.1f)",
                               static_cast<unsigned long long>(now.pictures - was.pictures),
                               static_cast<unsigned long long>(now.frames - was.frames),
                               static_cast<unsigned long long>(now.skipped - was.skipped),
                               static_cast<unsigned long long>(now.cuts - was.cuts), share(now.matched - was.matched),
                               share(now.followed - was.followed), share(now.still - was.still), m_clock.margin() * 1000.0,
-                              static_cast<unsigned long long>(twinBytes() >> 20));
-                m_smoothReported = now;
+                              static_cast<unsigned long long>(twinBytes() >> 20), share(now.named - was.named),
+                              share(now.byName - was.byName), share(now.newNames - was.newNames),
+                              share(now.refused - was.refused), 1000.0 * (now.took - was.took) / frames, 1000.0 * now.longest);
+                m_smoothStats.longest = 0.0;
+                m_smoothReported = m_smoothStats;
                 return text;
             }
 
@@ -1359,7 +1374,7 @@ namespace ben10::native
 
             // Keeps a draw for drawFrame(). m_keepShown: where its vertices go
             // once Close Gaps has moved them.
-            void record(const ResolvedDraw &r, const Vertex *vertices)
+            void record(const ResolvedDraw &r, const Vertex *vertices, const TriangleName *names)
             {
                 m_keepShown = nullptr;
                 if (!m_smooth || !m_whole)
@@ -1406,6 +1421,8 @@ namespace ben10::native
                 frame.draws.push_back(std::move(draw));
                 frame.motion.vertices.insert(frame.motion.vertices.end(), vertices, vertices + r.count);
                 frame.motion.shown.insert(frame.motion.shown.end(), vertices, vertices + r.count);
+                if (names)
+                    frame.motion.names.insert(frame.motion.names.end(), names, names + r.count / 3u);
                 m_keepShown = frame.motion.shown.data() + frame.motion.shown.size() - r.count;
                 // What never moves: clears and copies of whole buffers.
                 const bool fixed = r.fill || displayed(k.fbp) || (k.sprite && (!k.tme || r.source));
@@ -3144,6 +3161,9 @@ namespace ben10::native
             {
                 const DrawKey &k = frame.keys[c.key];
                 const Vertex *vertices = frame.vertices.data() + c.first;
+                const TriangleName *names = frame.named && frame.names.size() * 3u == frame.vertices.size()
+                                                ? frame.names.data() + c.first / 3u
+                                                : nullptr;
                 ++m_stats.draws;
                 tracePixel(frame, c, k, vertices, "draw");
                 if (m_smooth)
@@ -3171,7 +3191,7 @@ namespace ben10::native
                     fill.colourRow = colourRow;
                     fill.count = c.count;
                     fill.fill = true;
-                    record(fill, vertices);
+                    record(fill, vertices, names);
                     issueFill(fill, vertices);
                     // The draw's own depth write, if any, follows below
                     // without a colour target.
@@ -3260,7 +3280,7 @@ namespace ben10::native
                 r.count = c.count;
                 if (k.tme && !sourceSurface)
                     r.texture = texture(k);
-                record(r, vertices);
+                record(r, vertices, names);
                 issue(r, vertices, 0u);
             }
 
@@ -3618,6 +3638,12 @@ namespace ben10::native
                 uint64_t matched = 0;
                 uint64_t followed = 0;
                 uint64_t still = 0;
+                uint64_t named = 0;    // findings/85
+                uint64_t byName = 0;
+                uint64_t newNames = 0;
+                uint64_t refused = 0;
+                double took = 0.0;     // the comparisons, seconds
+                double longest = 0.0;  // since the last line
             };
             bool m_smoothWanted = false;
             bool m_smooth = false;
